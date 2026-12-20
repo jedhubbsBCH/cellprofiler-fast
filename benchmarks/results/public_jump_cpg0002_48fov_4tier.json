@@ -22,6 +22,12 @@
     "gpu_cuda_1": 4.0,
     "gpu_cuda_0": 3.97
   },
+  "speedup_vs_stock_total_e2e": {
+    "stock_cp428": 1.0,
+    "cpu_c99": 3.41,
+    "gpu_cuda_1": 3.45,
+    "gpu_cuda_0": 3.46
+  },
   "runs": {
     "stock_cp428": {
       "docker_image": "cellprofiler/cellprofiler:4.2.8",

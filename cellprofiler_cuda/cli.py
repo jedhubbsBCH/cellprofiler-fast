@@ -102,6 +102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_plt.add_argument("--no-parquet", action="store_true", help="Skip writing Zstandard .parquet single-cell tables")
     p_plt.add_argument("--keep-outlines", action="store_true", help="Keep OverlayOutlines / outline PNG SaveImages enabled")
     p_plt.add_argument("--disable-image-quality", action="store_true", help="Disable MeasureImageQuality modules")
+    p_plt.add_argument("--allow-incomplete-fovs", action="store_true", help="Skip FOVs missing one or more channels instead of failing")
     p_plt.add_argument("--stock", action="store_true", help="Run unpatched stock CellProfiler 4.2.8")
 
     # 2. Run an existing `.cppipe` + `LoadData.csv`
@@ -134,6 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_mld.add_argument("--illum-dir", type=Path, default=None, help="Optional illumination .npy directory for load_data_with_illum.csv")
     p_mld.add_argument("--plate-id", type=str, default=None, help="Optional plate identifier override")
     p_mld.add_argument("--channel-map", type=str, default=None, help="Optional mapping, e.g. 'DNA=1,ER=2,RNA=3,AGP=4,Mito=5'")
+    p_mld.add_argument("--allow-incomplete-fovs", action="store_true", help="Skip FOVs missing one or more channels instead of failing")
     p_mld.add_argument("--no-jump-alias", action="store_true", help="Keep AGP column named OrigAGP instead of JUMP OrigWGPhalloidin")
 
     # 5. Built-in public JUMP-CP benchmark (`--gpu cpu` + CUDA + optional Stock)
@@ -192,6 +194,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             plate_id=args.plate_id,
             channel_map_spec=args.channel_map,
             use_jump_wgphalloidin_alias=not args.no_jump_alias,
+            allow_incomplete_fovs=args.allow_incomplete_fovs,
         )
         print(
             json.dumps(
@@ -222,6 +225,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             write_parquet=not args.no_parquet,
             disable_outlines=not args.keep_outlines,
             disable_image_quality=args.disable_image_quality,
+            allow_incomplete_fovs=args.allow_incomplete_fovs,
         )
         print(
             json.dumps(

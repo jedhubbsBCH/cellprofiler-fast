@@ -78,6 +78,7 @@ def discover_plate_images(
     *,
     plate_id: Optional[str] = None,
     channel_map_spec: Optional[str] = None,
+    allow_incomplete_fovs: bool = False,
 ) -> Tuple[str, List[str], List[Dict[str, object]]]:
     """Scan `input_dir` (or `input_dir/Images`) and return `(plate_id, roles, fov_records)`."""
     input_dir = Path(input_dir).resolve()
@@ -159,12 +160,18 @@ def discover_plate_images(
             canonical_order.append(r)
 
     records: List[Dict[str, object]] = []
+    incomplete_examples: List[str] = []
+    n_incomplete = 0
     for (well, site) in sorted(grouped.keys()):
         rmap = grouped[(well, site)]
-        if not all(r in rmap for r in canonical_order):
+        missing_roles = [r for r in canonical_order if r not in rmap]
+        if missing_roles:
+            n_incomplete += 1
+            if len(incomplete_examples) < 5:
+                incomplete_examples.append(f"{well} site {site} (missing {', '.join(missing_roles)})")
             continue
         rec: Dict[str, object] = {
-            "Metadata_Plate": resolved_plate,
+            "Metadata_Plate": str(resolved_plate),
             "Metadata_Well": well,
             "Metadata_Site": int(site),
         }
@@ -173,6 +180,19 @@ def discover_plate_images(
             chosen_fp = planes[len(planes) // 2][1]
             rec[r] = chosen_fp
         records.append(rec)
+
+    if n_incomplete > 0:
+        detail = "; ".join(incomplete_examples)
+        if not allow_incomplete_fovs:
+            raise ValueError(
+                f"Discovered {n_incomplete} incomplete FOV(s) in {images_dir} missing expected channels "
+                f"(expected {canonical_order}; e.g. {detail}). "
+                "Restore the missing channel TIFFs or pass `--allow-incomplete-fovs` to skip incomplete fields."
+            )
+        print(
+            f"[cp4-cuda] WARNING: Skipping {n_incomplete} incomplete FOV(s) missing channels (e.g. {detail})",
+            flush=True,
+        )
 
     if not records:
         raise ValueError(f"No complete multi-channel FOVs discovered in {images_dir} for roles {canonical_order}")
@@ -187,12 +207,16 @@ def build_load_data_csvs(
     plate_id: Optional[str] = None,
     channel_map_spec: Optional[str] = None,
     use_jump_wgphalloidin_alias: bool = True,
+    allow_incomplete_fovs: bool = False,
 ) -> Tuple[Path, Optional[Path], str, List[str], int]:
     """Generate `load_data_illum.csv` and (when `illum_dir` is provided) `load_data_with_illum.csv`."""
     out_csv_dir = Path(out_csv_dir).resolve()
     out_csv_dir.mkdir(parents=True, exist_ok=True)
     resolved_plate, roles, records = discover_plate_images(
-        input_dir, plate_id=plate_id, channel_map_spec=channel_map_spec
+        input_dir,
+        plate_id=plate_id,
+        channel_map_spec=channel_map_spec,
+        allow_incomplete_fovs=allow_incomplete_fovs,
     )
 
     illum_rows: List[Dict[str, object]] = []

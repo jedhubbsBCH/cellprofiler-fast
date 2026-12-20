@@ -310,6 +310,26 @@ def _append_cp_csv_rewriting_imgnum(
     return False
 
 
+def _preserve_leading_zero_loaddata_strings() -> None:
+    """Prevent CellProfiler 4.2.8 LoadData from coercing zero-padded strings like '000123' to int 123."""
+    import cellprofiler_core.modules.loaddata as _ld_mod
+    import cellprofiler_core.utilities.core.modules.load_data as _ld_util
+    from cellprofiler_core.constants.measurement import COLTYPE_VARCHAR
+
+    orig_fn = _ld_util.get_loaddata_type
+    if getattr(orig_fn, "_cp4_cuda_zero_pad_safe", False):
+        return
+
+    def _safe_get_loaddata_type(x: object) -> str:
+        if isinstance(x, str) and len(x) > 1 and x[0] == "0" and x.isdigit():
+            return COLTYPE_VARCHAR
+        return orig_fn(x)
+
+    _safe_get_loaddata_type._cp4_cuda_zero_pad_safe = True  # type: ignore[attr-defined]
+    _ld_util.get_loaddata_type = _safe_get_loaddata_type
+    _ld_mod.get_loaddata_type = _safe_get_loaddata_type
+
+
 def _analysis_worker_loop(
     worker_id: int,
     task_q: "mp.Queue[Optional[int]]",
@@ -320,6 +340,7 @@ def _analysis_worker_loop(
     _set_single_thread_env()
     import cellprofiler_core.preferences as cpprefs
     cpprefs.set_headless()
+    _preserve_leading_zero_loaddata_strings()
     import cellprofiler_core.pipeline as cppipe
     import cellprofiler_core.utilities.java as cpjava
     from cellprofiler_cuda.kernels.cp_patch import (

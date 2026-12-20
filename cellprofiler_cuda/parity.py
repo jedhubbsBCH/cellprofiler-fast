@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.csv as pacsv
 
 from .runtime_resources import get_mp_context
@@ -21,7 +22,10 @@ _NON_FEATURE_PREFIXES = (
 
 
 def _read_cp_csv_fast(path: Path) -> pd.DataFrame:
-    tbl = pacsv.read_csv(str(path))
+    conv = pacsv.ConvertOptions(
+        column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
+    )
+    tbl = pacsv.read_csv(str(path), convert_options=conv)
     return tbl.to_pandas()
 
 

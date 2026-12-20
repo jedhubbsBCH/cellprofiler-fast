@@ -1,4 +1,4 @@
-"""Bit-exact vectorized NumPy accelerator for pycytominer correlation_threshold (45-71x faster)."""
+"""Bit-exact vectorized NumPy accelerator for pycytominer correlation_threshold (1.0 through 1.8+)."""
 from __future__ import annotations
 
 from typing import List, Sequence, Set, Union
@@ -14,19 +14,34 @@ def fast_correlation_threshold_exclude(
 ) -> Set[str]:
     """Return the exact set of excluded features matching `pycytominer.operations.correlation_threshold` (Pearson).
 
-    Replaces pycytominer's Python row-by-row `pairwise_df.apply(..., axis='columns')` loop
-    with vectorized upper/lower-triangle NumPy indexing while preserving exact column-sum
-    tie-breaking order.
+    Matches both Pycytominer 1.0-1.7.1 (`DataFrame.corr`) and Pycytominer 1.8.0+
+    (`_pearson_with_missing_values` median-centered BLAS correlation on NaN matrices) to 0 ULPs.
     """
     feat_list: List[str] = list(features)
     if len(feat_list) <= 1:
         return set()
     sub = population_df.loc[:, feat_list]
     vals = sub.to_numpy(dtype=np.float64, copy=False)
-    if not (np.any(np.isnan(vals)) or np.any(np.isinf(vals))):
+    has_nan = bool(np.any(np.isnan(vals)))
+    has_inf = bool(np.any(np.isinf(vals)))
+    if not (has_nan or has_inf):
         with np.errstate(divide="ignore", invalid="ignore"):
             cor_arr = np.corrcoef(vals.T)
         data_cor_df = pd.DataFrame(cor_arr, index=sub.columns, columns=sub.columns)
+    elif not has_inf:
+        pearson_missing_fn = None
+        try:
+            from pycytominer.cyto_utils.util import _pearson_with_missing_values as pearson_missing_fn  # type: ignore[attr-defined]
+        except Exception:
+            pearson_missing_fn = None
+        if pearson_missing_fn is not None:
+            data_cor_df = pd.DataFrame(
+                pearson_missing_fn(vals),
+                index=sub.columns,
+                columns=sub.columns,
+            )
+        else:
+            data_cor_df = sub.corr(method="pearson")
     else:
         data_cor_df = sub.corr(method="pearson")
 
@@ -34,7 +49,8 @@ def fast_correlation_threshold_exclude(
     rank_map = variable_cor_sum.get_indexer_for(sub.columns)
     cor_mat = data_cor_df.to_numpy()
     ii, jj = np.tril_indices(cor_mat.shape[0], k=-1)
-    mask = cor_mat[ii, jj] > threshold
+    with np.errstate(invalid="ignore"):
+        mask = cor_mat[ii, jj] > threshold
     if not np.any(mask):
         return set()
     ia, jb = ii[mask], jj[mask]
@@ -49,15 +65,14 @@ def fast_correlation_threshold(
     threshold: float = 0.9,
     method: str = "pearson",
 ) -> List[str]:
-    """Drop-in 45-71x faster replacement for `pycytominer.operations.correlation_threshold`.
+    """Drop-in vectorized replacement for `pycytominer.operations.correlation_threshold`."""
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("threshold variable must be between (0 and 1)")
 
-    Returns the list of excluded feature names in the exact order produced by pycytominer.
-    Falls back to `pycytominer.operations.correlation_threshold` for non-Pearson methods.
-    """
     if method.lower() != "pearson":
         from pycytominer.operations import correlation_threshold
         return correlation_threshold(
-            population_df=population_df,
+            population_df,
             features=features,
             samples=samples,
             threshold=threshold,
@@ -69,14 +84,17 @@ def fast_correlation_threshold(
         work_df = population_df.query(samples)
 
     if features == "infer":
-        feat_cols = [
-            c
-            for c in work_df.columns
-            if not c.startswith("Metadata_") and pd.api.types.is_numeric_dtype(work_df[c])
-        ]
+        try:
+            from pycytominer.cyto_utils.features import infer_cp_features
+            feat_cols = list(infer_cp_features(work_df))
+        except Exception:
+            feat_cols = [
+                c
+                for c in work_df.columns
+                if not c.startswith("Metadata_") and pd.api.types.is_numeric_dtype(work_df[c])
+            ]
     else:
         feat_cols = list(features)
 
-    assert 0.0 <= threshold <= 1.0, "correlation threshold must be between 0 and 1"
     excl = fast_correlation_threshold_exclude(work_df, feat_cols, threshold=threshold)
     return sorted(excl)

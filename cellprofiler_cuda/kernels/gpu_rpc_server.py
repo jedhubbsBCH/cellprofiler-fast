@@ -119,18 +119,18 @@ def _user_cache_dir() -> Path:
     return d
 
 
-def resolve_cuda_so_target() -> Path:
+def resolve_cuda_so_target(force: bool = False) -> Path:
     """Return writable target path for `_cp_cuda_kernels.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
-    if CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
+    if not force and CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
         return CUDA_SO
-    if os.access(CP_ACCEL_DIR, os.W_OK):
+    if os.access(CP_ACCEL_DIR, os.W_OK) and (not CUDA_SO.exists() or os.access(CUDA_SO, os.W_OK)):
         return CUDA_SO
     return _user_cache_dir() / "_cp_cuda_kernels.so"
 
 
 def ensure_cuda_so(force: bool = False) -> Path:
     """Compile multi-architecture _cp_cuda_kernels.so fatbinary on the host via nvcc."""
-    target_so = resolve_cuda_so_target()
+    target_so = resolve_cuda_so_target(force=force)
     if not force and target_so.is_file() and target_so.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
         return target_so
 

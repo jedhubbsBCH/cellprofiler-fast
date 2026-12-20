@@ -94,11 +94,11 @@ def ensure_docker_image() -> None:
     _DOCKER_IMAGE_VERIFIED = True
 
 
-def _resolve_c99_so_target() -> Path:
+def _resolve_c99_so_target(force: bool = False) -> Path:
     """Return writable target path for `_cp_kernels_cp428.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
-    if CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
+    if not force and CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
         return CP_ACCEL_SO
-    if os.access(KERNELS_DIR, os.W_OK):
+    if os.access(KERNELS_DIR, os.W_OK) and (not CP_ACCEL_SO.exists() or os.access(CP_ACCEL_SO, os.W_OK)):
         return CP_ACCEL_SO
     base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     d = base / "cellprofiler-cuda"
@@ -402,7 +402,7 @@ def prepare_runtime_cppipe(
 
 def ensure_cp_accel_so(force: bool = False) -> Path:
     """Compile `_cp_kernels_cp428.so` against the CellProfiler 4.2.8 container glibc/gcc toolchain."""
-    target_so = _resolve_c99_so_target()
+    target_so = _resolve_c99_so_target(force=force)
     if not force and target_so.is_file() and target_so.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
         return target_so
 
@@ -420,8 +420,9 @@ def ensure_cp_accel_so(force: bool = False) -> Path:
             "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
         ]
     else:
-        mounts = ["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"]
-        mounts.extend(["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"])
+        mounts = ["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"]
+        if target_so.parent.resolve() != KERNELS_DIR.resolve():
+            mounts.extend(["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"])
         cmd = [
             "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
             "-e", "HOME=/tmp", *mounts, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
@@ -614,6 +615,11 @@ def _probe_image_dims_from_load_data(df: pd.DataFrame) -> Tuple[int, int]:
     return 1080, 1080
 
 
+def _read_load_data_csv(path: Path) -> pd.DataFrame:
+    """Read a CellProfiler LoadData CSV preserving leading zeros in Metadata_Plate / Metadata_Well / FileName_*."""
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
 def _write_container_load_data_csv(df: pd.DataFrame, dst_csv: Path) -> None:
     if is_windows():
         out_df = df.copy()
@@ -698,12 +704,15 @@ def _merge_single_table_worker(
 ) -> Dict[str, Any]:
     table_name, shard_entries, out_dir_s, write_parquet = args
     out_dir = Path(out_dir_s)
+    csv_conv = pacsv.ConvertOptions(
+        column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
+    )
     dfs: List[pd.DataFrame] = []
     for shard_csv_s, local_to_global in shard_entries:
         p = Path(shard_csv_s)
         if not p.is_file() or p.stat().st_size == 0:
             continue
-        df = pacsv.read_csv(str(p)).to_pandas()
+        df = pacsv.read_csv(str(p), convert_options=csv_conv).to_pandas()
         if df.empty:
             dfs.append(df)
             continue
@@ -766,12 +775,15 @@ def merge_shard_csvs(
             for idx, (_, row) in enumerate(load_data_df[key_cols].iterrows(), start=1):
                 global_lookup[tuple(str(row[c]) for c in key_cols)] = idx
 
+        csv_conv = pacsv.ConvertOptions(
+            column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
+        )
         running_offset = 0
         for sd in shard_dirs:
             img_p = Path(sd) / img_table
             if not img_p.is_file():
                 continue
-            sdf = pacsv.read_csv(str(img_p)).to_pandas()
+            sdf = pacsv.read_csv(str(img_p), convert_options=csv_conv).to_pandas()
             l2g: Dict[int, int] = {}
             if key_cols and len(global_lookup) == len(load_data_df):
                 for _, row in sdf[key_cols + ["ImageNumber"]].iterrows():
@@ -821,7 +833,7 @@ def run_illumination(
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    ld_df = pd.read_csv(load_data_csv)
+    ld_df = _read_load_data_csv(load_data_csv)
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
     req_workers = 0 if str(workers).lower() == "auto" else int(workers)
     budget = compute_worker_budget()
@@ -845,6 +857,14 @@ def run_illumination(
 
         if not accelerated:
             run_stock_cellprofiler_container(runtime_pipe, container_csv, output_dir, ro_dirs, [stage_dir, output_dir])
+            if "Metadata_Plate" in ld_df.columns and len(ld_df) > 0:
+                raw_pid = str(ld_df["Metadata_Plate"].iloc[0]).strip()
+                if len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit():
+                    stripped_prefix = f"{int(raw_pid)}_"
+                    for fp in list(output_dir.glob(f"{stripped_prefix}*.npy")):
+                        dst_fp = output_dir / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
+                        if not dst_fp.exists():
+                            fp.rename(dst_fp)
         elif use_local_cellprofiler():
             cmd = [
                 str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
@@ -917,7 +937,7 @@ def run_analysis(
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    ld_df = pd.read_csv(load_data_csv)
+    ld_df = _read_load_data_csv(load_data_csv)
     n_fovs = len(ld_df)
     if n_fovs == 0:
         raise ValueError(f"LoadData CSV has 0 rows: {load_data_csv}")
@@ -1027,8 +1047,10 @@ def run_analysis(
 
             summary = json.loads((stage_dir / "pool_summary.json").read_text(encoding="utf-8"))
             shard_dirs = [stage_dir / s for s in summary["shards"]]
-            cp_wall_sec = float(summary["wall_seconds"])
+            in_container_wall_sec = float(summary["wall_seconds"])
+            cp_wall_sec = round(time.perf_counter() - t_cp0, 3)
         else:
+            in_container_wall_sec = None
             n_shards = min(max(1, eff_workers), n_fovs)
             shard_indices = np.array_split(np.arange(n_fovs), n_shards)
             shard_tasks: List[Tuple[Path, Path]] = []
@@ -1084,6 +1106,7 @@ def run_analysis(
             "image_size": [int(w_px), int(h_px)],
             "staging_mode": staging_mode,
             "analysis_wall_seconds": cp_wall_sec,
+            "in_container_pool_wall_seconds": in_container_wall_sec,
             "merge_wall_seconds": merge_wall_sec,
             "total_wall_seconds": total_wall_sec,
             "fov_per_second": round(n_fovs / max(cp_wall_sec, 1e-6), 3),
@@ -1113,6 +1136,7 @@ def run_plate(
     write_parquet: bool = True,
     disable_outlines: bool = True,
     disable_image_quality: bool = False,
+    allow_incomplete_fovs: bool = False,
 ) -> Dict[str, Any]:
     """One-command zero-CSV execution: scan raw TIFF folder -> illumination `.npy` -> single-cell analysis."""
     from .discovery import build_load_data_csvs
@@ -1131,6 +1155,7 @@ def run_plate(
         plate_id=plate_id,
         channel_map_spec=channel_map,
         use_jump_wgphalloidin_alias=is_jump_preset,
+        allow_incomplete_fovs=allow_incomplete_fovs,
     )
     assert analysis_csv is not None
     print(

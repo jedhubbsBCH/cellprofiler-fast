@@ -47,7 +47,7 @@ Reproducible with zero AWS credentials directly from the Cell Painting Gallery³
 
 * **48-FOV 4-tier full 25-module benchmark (`12,606` U2OS cells, all `MeasureImageQuality` blur scales enabled):**
   * **5-channel illumination:** `43.14 s` (stock) → **`2.45 s`** (`cp4-cuda illum`, **`17.6×` faster**, **`0.0` max absolute difference** across all 5 `.npy` illumination arrays).
-  * **Full 25-module analysis:** `199.9 s` (48-container stock) → `52.3 s` (`--gpu cpu`, `3.83×`) → **`50.0 s`** (`--gpu cuda:1` Ada, **`4.00×`**) / **`50.4 s`** (`--gpu cuda:0` Blackwell, **`3.97×`**).
+  * **Full 25-module analysis (end-to-end host wall time incl. container startup + 4,720-col CSV merge):** `207.1 s` (48-container stock) → `60.7 s` (`--gpu cpu`, **`3.41×`**) → **`60.1 s`** (`--gpu cuda:1` Ada, **`3.45×`**) / **`59.9 s`** (`--gpu cuda:0` Blackwell, **`3.46×`**); inner worker-pool execution time is `52.3 s` (CPU), `50.0 s` (Ada), and `50.4 s` (Blackwell) vs `199.9 s` stock container stage (`3.72–3.83×`).
   * **Raw CSV parity (`Image.csv` + `Cells.csv` + `Nuclei.csv` + `Cytoplasm.csv`):** **`0 / 4,652` failed numeric columns** (`global_max_abs_diff = 2.80e-5`; single-cell `max_abs_diff <= 7.90e-6`).
 * **192-FOV steady-state single-cell extraction (`58,909` U2OS cells, `--disable-image-quality`):**
   * `56.5 s` (`--gpu cpu`, `3.40 FOV/s`) → **`42.5 s`** (`--gpu cuda:1` Ada, `4.52 FOV/s`) / **`42.6 s`** (`--gpu cuda:0` Blackwell, `4.50 FOV/s`).

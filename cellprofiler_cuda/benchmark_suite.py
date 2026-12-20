@@ -84,7 +84,7 @@ def stage_public_jump_fovs(cache_dir: Path, n_fovs: int, dl_workers: int = 32) -
         with urllib.request.urlopen(LOAD_DATA_URL, timeout=45) as resp:
             manifest_csv.write_bytes(resp.read())
 
-    remote_df = pd.read_csv(manifest_csv)
+    remote_df = pd.read_csv(manifest_csv, dtype=str, keep_default_na=False)
     if n_fovs >= len(remote_df):
         sel_df = remote_df.copy().reset_index(drop=True)
     else:
@@ -141,30 +141,32 @@ def stage_public_jump_fovs(cache_dir: Path, n_fovs: int, dl_workers: int = 32) -
 
 
 def format_benchmark_markdown_table(receipt: Dict[str, Any]) -> str:
-    """Format a clean human-readable benchmark & parity summary table."""
+    """Format a clean human-readable benchmark & parity summary table with matched timing boundaries."""
     runs = receipt["runs"]
     parity = receipt.get("parity", {})
     base_key = "stock_cp428" if "stock_cp428" in runs else "cpu_c99"
-    base_sec = float(runs[base_key]["analysis_wall_seconds"])
+    base_ana = float(runs[base_key]["analysis_wall_seconds"])
+    base_tot = float(runs[base_key]["total_wall_seconds"])
     base_label = "vs Stock" if base_key == "stock_cp428" else "vs CPU-C99"
 
     lines = [
         "",
         f"=== cellprofiler-cuda Public JUMP-CP Benchmark ({receipt['n_fovs']} FOVs) ===",
-        f"{'Tier / Backend':<26} {'Wall (s)':>10} {'FOV/s':>9} {('Speedup ' + base_label):>18} {'Parity (Failed Cols)':>24}",
-        "-" * 91,
+        f"{'Tier / Backend':<22} {'Analysis (s)':>13} {'Total E2E (s)':>14} {('Analysis ' + base_label):>18} {('Total E2E ' + base_label):>19} {'Parity (Failed Cols)':>22}",
+        "-" * 114,
     ]
     for key, rec in runs.items():
-        wall = float(rec["analysis_wall_seconds"])
-        fps = float(rec["fov_per_second"])
-        sp = base_sec / max(wall, 1e-6)
+        wall_a = float(rec["analysis_wall_seconds"])
+        wall_t = float(rec["total_wall_seconds"])
+        sp_a = base_ana / max(wall_a, 1e-6)
+        sp_t = base_tot / max(wall_t, 1e-6)
         if key in parity:
             p = parity[key]
             p_str = f"{'PASS' if p['passed'] else 'FAIL'} ({p['total_failed_columns']}/{p['total_numeric_columns']})"
         else:
             p_str = "REFERENCE"
-        lines.append(f"{key:<26} {wall:>10.2f} {fps:>9.2f} {sp:>17.2f}x {p_str:>24}")
-    lines.append("-" * 91)
+        lines.append(f"{key:<22} {wall_a:>13.2f} {wall_t:>14.2f} {sp_a:>17.2f}x {sp_t:>18.2f}x {p_str:>22}")
+    lines.append("-" * 114)
     if receipt.get("illumination") and "speedup_vs_stock" in receipt["illumination"]:
         ill = receipt["illumination"]
         lines.append(
@@ -279,10 +281,13 @@ def run_public_jump_benchmark(
         parity_reports[run_key] = verify_csv_directories_parity(ref_out_dir, test_dir)
 
     stock_sec = runs["stock_cp428"]["analysis_wall_seconds"] if "stock_cp428" in runs else None
+    stock_tot_sec = runs["stock_cp428"]["total_wall_seconds"] if "stock_cp428" in runs else None
     speedups: Dict[str, float] = {}
-    if stock_sec is not None:
+    speedups_total: Dict[str, float] = {}
+    if stock_sec is not None and stock_tot_sec is not None:
         for k, r in runs.items():
             speedups[k] = round(float(stock_sec) / max(float(r["analysis_wall_seconds"]), 1e-6), 2)
+            speedups_total[k] = round(float(stock_tot_sec) / max(float(r["total_wall_seconds"]), 1e-6), 2)
 
     final_receipt = {
         "dataset": "Broad Institute JUMP-CP cpg0002-jump-scope (CPBroadPhenixC1PlaneP1, 5-ch 1080x1080 uint16)",
@@ -291,6 +296,7 @@ def run_public_jump_benchmark(
         "disable_image_quality": bool(disable_image_quality),
         "illumination": illum_report,
         "speedup_vs_stock_analysis": speedups,
+        "speedup_vs_stock_total_e2e": speedups_total,
         "runs": runs,
         "parity": parity_reports,
     }

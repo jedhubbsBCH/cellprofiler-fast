@@ -521,6 +521,14 @@ def _analysis_worker_loop(
                     local_img_num,
                     need_header.get(fn, True),
                 )
+            # Preserve any non-table exports written by SaveImages / SaveCroppedObjects / etc.
+            for fp in sorted(p for p in tmp_out.rglob("*") if p.is_file()):
+                if fp.parent == tmp_out and fp.suffix.lower() == ".csv":
+                    continue
+                rel = fp.relative_to(tmp_out)
+                dst_fp = shard_dir / rel
+                dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(fp), str(dst_fp))
             if done_counter is not None:
                 with done_counter.get_lock():  # type: ignore[attr-defined]
                     done_counter.value += 1  # type: ignore[attr-defined]

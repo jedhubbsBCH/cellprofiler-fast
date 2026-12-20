@@ -1637,6 +1637,39 @@ def merge_shard_csvs(
         return list(tpool.map(_merge_single_table_worker, merge_tasks))
 
 
+def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) -> List[str]:
+    """Move non-table outputs (e.g. SaveImages PNG/TIFF/NPY/H5, subfolders) from shard dirs into `output_dir`."""
+    unique_moves: Dict[str, Tuple[Path, Path, str]] = {}
+    for sd in shard_dirs:
+        sd_p = Path(sd)
+        if not sd_p.is_dir():
+            continue
+        for fp in sorted(p for p in sd_p.rglob("*") if p.is_file()):
+            if fp.parent == sd_p and fp.suffix.lower() == ".csv":
+                continue
+            rel = fp.relative_to(sd_p)
+            rel_s = rel.as_posix()
+            unique_moves[rel_s] = (fp, output_dir / rel, rel_s)
+
+    moves = list(unique_moves.values())
+    if not moves:
+        return []
+
+    def _move_one(item: Tuple[Path, Path, str]) -> str:
+        src, dst, rel_s = item
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        return rel_s
+
+    if len(moves) <= 16:
+        for item in moves:
+            _move_one(item)
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(16, len(moves))) as pool:
+            list(pool.map(_move_one, moves))
+    return sorted(unique_moves.keys())
+
+
 def _inspect_illum_cppipe_contract(
     cppipe_path: Path,
     ld_df: pd.DataFrame,
@@ -2309,6 +2342,7 @@ def run_analysis(
 
         t_merge0 = time.perf_counter()
         merged_tables: List[Dict[str, Any]] = []
+        exported_files: List[str] = []
         if merge_csv:
             merged_tables = merge_shard_csvs(
                 shard_dirs,
@@ -2317,6 +2351,7 @@ def run_analysis(
                 write_parquet=write_parquet,
                 n_workers=min(eff_workers, 16),
             )
+            exported_files = _collect_shard_exported_files(shard_dirs, output_dir)
         else:
             shards_dst = output_dir / "shards"
             if shards_dst.exists():
@@ -2343,6 +2378,7 @@ def run_analysis(
             "total_wall_seconds": total_wall_sec,
             "fov_per_second": round(n_fovs / max(cp_wall_sec, 1e-6), 3),
             "tables": merged_tables,
+            "exported_files": exported_files,
             "fallback_warnings": fallback_warnings,
             "gpu_rpc_mode": (
                 ("in-container" if use_in_container_gpu else "host-shm")

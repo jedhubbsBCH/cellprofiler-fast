@@ -45,6 +45,7 @@ from cellprofiler_cuda.runner import (
     resolve_container_backend,
     resolve_cppipe_preset,
     resolve_gpu_device,
+    run_analysis,
     run_illumination,
     run_plate,
 )
@@ -837,3 +838,123 @@ def test_plate_reconciles_tiff_illum_ignores_stale_npy_and_rejects_unsupported_f
     assert len(cells_tiff) == len(cells_npy) and len(cells_npy) > 0
     rep = verify_csv_directories_parity(out_npy, out_tiff)
     assert rep["passed"], f"TIFF vs NPY plate parity failed: {rep}"
+
+
+def test_run_analysis_delivers_non_table_saveimages_exports_in_stock_and_accel(tmp_path: Path) -> None:
+    """Verify non-outline SaveImages exports (root PNG + subfolder TIFF) reach `output_dir`
+    in BOTH stock (`accelerated=False`) and accelerated (`accelerated=True`) analysis runs.
+    """
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(42)
+    arr = rng.integers(500, 40000, size=(64, 64), dtype=np.uint16)
+    PILImage.fromarray(arr).save(img_dir / "sample_dna.tif")
+
+    ld_csv = tmp_path / "load_data.csv"
+    pd.DataFrame(
+        [
+            {
+                "Metadata_Plate": "P1",
+                "Metadata_Well": "A01",
+                "Metadata_Site": "1",
+                "FileName_OrigDNA": "sample_dna.tif",
+                "PathName_OrigDNA": str(img_dir),
+            }
+        ]
+    ).to_csv(ld_csv, index=False)
+
+    pipe = tmp_path / "export_png_and_sub_tiff.cppipe"
+    pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\nDateRevision:428\nGitHash:\nModuleCount:4\nHasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Default Input Folder|\n"
+        "    Name of the file:load_data.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:None|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:No\n"
+        "    Select metadata tags for grouping:\n"
+        "    Rescale intensities?:Yes\n\n"
+        "SaveImages:[module_num:2|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Select method for constructing file names:Single name\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:\\g<Well>_s\\g<Site>_dna_preview\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:png\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Image bit depth:8-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Every cycle\n"
+        "    Record the file and path information to the saved image?:No\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere...|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:Yes\n\n"
+        "SaveImages:[module_num:3|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Select method for constructing file names:Single name\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:\\g<Well>_s\\g<Site>_dna_sub\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:tiff\n"
+        "    Output file location:Default Output Folder sub-folder|qa_exports\n"
+        "    Image bit depth:16-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Every cycle\n"
+        "    Record the file and path information to the saved image?:No\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere...|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:Yes\n\n"
+        "ExportToSpreadsheet:[module_num:4|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    expected_exports = ["A01_s1_dna_preview.png", "qa_exports/A01_s1_dna_sub.tiff"]
+
+    out_stock = tmp_path / "out_stock"
+    res_stock = run_analysis(pipe, ld_csv, out_stock, workers=1, accelerated=False, disable_outlines=True)
+    assert res_stock["exported_files"] == expected_exports
+    for rel in expected_exports:
+        assert (out_stock / rel).is_file() and (out_stock / rel).stat().st_size > 0
+
+    out_accel = tmp_path / "out_accel"
+    res_accel = run_analysis(pipe, ld_csv, out_accel, workers=1, gpu="cpu", accelerated=True, disable_outlines=True)
+    assert res_accel["exported_files"] == expected_exports
+    for rel in expected_exports:
+        assert (out_accel / rel).is_file() and (out_accel / rel).stat().st_size > 0
+        with PILImage.open(out_stock / rel) as im_s, PILImage.open(out_accel / rel) as im_a:
+            assert np.array_equal(np.asarray(im_s), np.asarray(im_a)), f"Export mismatch on {rel}"

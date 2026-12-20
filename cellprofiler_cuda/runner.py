@@ -7,7 +7,6 @@ import concurrent.futures as cf
 import contextlib
 import csv
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import json
 import os
@@ -31,8 +30,12 @@ import pyarrow.parquet as pq
 from PIL import Image as PILImage
 
 from .runtime_resources import (
+    WorkerBudget,
     compute_worker_budget,
+    cross_platform_file_lock,
     docker_user_flags,
+    find_nvidia_smi,
+    format_docker_host_path,
     get_mp_context,
     is_windows,
     make_stage_dir,
@@ -61,6 +64,7 @@ CONTAINER_SO_CACHE_DIR = "/opt/cp4_cuda_so_cache"
 
 _DOCKER_IMAGE_VERIFIED = False
 _DOCKER_DAEMON_CHECKED: Optional[bool] = None
+_DOCKER_GPUS_CHECKED: Optional[bool] = None
 _C99_COMPILE_LOCK = threading.Lock()
 
 
@@ -118,15 +122,8 @@ def has_usable_prebuilt_c99_so() -> bool:
 
 @contextlib.contextmanager
 def _file_lock(lock_path: Path, thread_lock: Optional[threading.Lock] = None) -> Iterator[None]:
-    cm = thread_lock if thread_lock is not None else contextlib.nullcontext()
-    with cm:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with cross_platform_file_lock(lock_path, thread_lock):
+        yield
 
 
 def _docker_daemon_usable() -> bool:
@@ -144,6 +141,44 @@ def _docker_daemon_usable() -> bool:
     )
     _DOCKER_DAEMON_CHECKED = chk.returncode == 0
     return _DOCKER_DAEMON_CHECKED
+
+
+def _docker_gpus_usable() -> bool:
+    """Return True if Docker (`--gpus all`) can expose NVIDIA GPUs inside `CP_DOCKER_IMAGE`."""
+    global _DOCKER_GPUS_CHECKED
+    if _DOCKER_GPUS_CHECKED is not None:
+        return _DOCKER_GPUS_CHECKED
+    if not _docker_daemon_usable():
+        _DOCKER_GPUS_CHECKED = False
+        return False
+    try:
+        ensure_docker_image()
+        chk = subprocess.run(
+            ["docker", "run", "--rm", "--gpus", "all", "--entrypoint", "/bin/true", CP_DOCKER_IMAGE],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=25.0,
+            check=False,
+        )
+        _DOCKER_GPUS_CHECKED = chk.returncode == 0
+    except Exception:
+        _DOCKER_GPUS_CHECKED = False
+    return _DOCKER_GPUS_CHECKED
+
+
+def _docker_shm_flags(eff_workers: int, budget: WorkerBudget, rw_dirs: Sequence[Path]) -> List[str]:
+    """Return `['--shm-size=<N>m']` whenever host `/dev/shm` is not bind-mounted into Docker.
+
+    Docker defaults container `/dev/shm` to 64 MiB, whereas each `CudaRpcClient` worker allocates
+    an 80 MiB ring buffer and illumination map-reduce uses `/dev/shm` mmap when >= 512 MiB is free.
+    """
+    if any(str(p) == "/dev/shm" for p in rw_dirs):
+        return []
+    shm_mib = min(
+        max(1024, int(eff_workers) * 160 + 256),
+        max(1024, int(budget.effective_ram_gb * 384)),
+    )
+    return [f"--shm-size={shm_mib}m"]
 
 
 def resolve_container_backend(backend: Optional[str] = None) -> Tuple[str, Optional[str]]:
@@ -292,6 +327,7 @@ class HardwareTelemetryRecorder:
             self.gpu_id = "0"
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._smi_bin: Optional[str] = find_nvidia_smi() if self.gpu_id is not None else None
         self.cpu_pct_samples: List[float] = []
         self.load1_samples: List[float] = []
         self.gpu_util_samples: List[float] = []
@@ -317,15 +353,16 @@ class HardwareTelemetryRecorder:
                 dt_idle = cur[1] - prev[1]
                 self.cpu_pct_samples.append(round(100.0 * max(0.0, 1.0 - dt_idle / dt_tot), 2))
             prev = cur
-            try:
-                self.load1_samples.append(round(os.getloadavg()[0], 2))
-            except OSError:
-                pass
-            if self.gpu_id is not None and shutil.which("nvidia-smi"):
+            if hasattr(os, "getloadavg"):
+                try:
+                    self.load1_samples.append(round(os.getloadavg()[0], 2))
+                except (AttributeError, OSError):
+                    pass
+            if self.gpu_id is not None and self._smi_bin:
                 try:
                     proc = subprocess.run(
                         [
-                            "nvidia-smi",
+                            self._smi_bin,
                             f"--id={self.gpu_id}",
                             "--query-gpu=utilization.gpu,memory.used,power.draw",
                             "--format=csv,noheader,nounits",
@@ -849,9 +886,9 @@ def ensure_cp_accel_so(force: bool = False, *, backend: str = "auto") -> Path:
             ]
             proc = subprocess.run(cmd, env=_apptainer_env(), capture_output=True, text=True, check=False)
         else:
-            mounts = ["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"]
+            mounts = ["-v", f"{format_docker_host_path(target_so.parent)}:{to_container_path(target_so.parent)}:rw"]
             if target_so.parent.resolve() != KERNELS_DIR.resolve():
-                mounts.extend(["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"])
+                mounts.extend(["-v", f"{format_docker_host_path(KERNELS_DIR)}:{to_container_path(KERNELS_DIR)}:ro"])
             cmd = [
                 "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
                 "-e", "HOME=/tmp", *mounts, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
@@ -871,22 +908,79 @@ def ensure_cp_accel_so(force: bool = False, *, backend: str = "auto") -> Path:
 
 
 def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> str:
-    """Resolve `'auto'`, `'cuda'`, `'cuda:N'`, or `'cpu'` to an explicit target (no `nvcc` needed when prebuilt)."""
+    """Resolve `'auto'`, `'cuda'`, `'cuda:N'`, or `'cpu'` to an explicit target (Linux & native Windows)."""
     raw = (gpu if gpu is not None else os.environ.get("CELLPROFILER_GPU_DEVICE", "auto")).strip().lower()
     if raw in ("cpu", "none", "off", "false"):
         return "cpu"
     if raw == "cuda":
         raw = "cuda:0"
-    if raw == "auto":
-        if is_windows() or sys.platform == "darwin":
+    if sys.platform == "darwin":
+        if raw == "auto":
             if verbose:
-                print("[cp4-cuda] Non-Linux host detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                print("[cp4-cuda] macOS host detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
-        if not shutil.which("nvidia-smi"):
+        raise RuntimeError(
+            f"Requested CUDA GPU backend ({raw}) on macOS, where NVIDIA CUDA is unavailable. Use `--gpu cpu`."
+        )
+
+    from .kernels.gpu_rpc_server import find_nvcc, has_usable_prebuilt_cuda_so, resolve_cuda_so_target
+
+    if is_windows():
+        if raw != "auto":
+            if not has_usable_prebuilt_cuda_so(for_container=True):
+                raise RuntimeError(
+                    f"Requested CUDA GPU backend ({raw}) on Windows, but no prebuilt Linux x86_64 CUDA fatbinary is bundled."
+                )
+            if not _docker_gpus_usable():
+                raise RuntimeError(
+                    f"Requested CUDA GPU backend ({raw}) on Windows, but `docker run --gpus all` failed. "
+                    "Enable Docker Desktop WSL2 GPU support with an NVIDIA Windows driver, or use `--gpu cpu`."
+                )
+            return raw
+
+        smi_bin = find_nvidia_smi()
+        if not smi_bin:
+            if verbose:
+                print("[cp4-cuda] No NVIDIA GPU detected on Windows -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+            return "cpu"
+        if not has_usable_prebuilt_cuda_so(for_container=True):
+            if verbose:
+                print("[cp4-cuda] Windows host without x86_64 prebuilt CUDA fatbinary -> falling back to CPU backend (--gpu cpu)", flush=True)
+            return "cpu"
+        proc = subprocess.run(
+            [smi_bin, "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "cpu"
+        try:
+            b_kind, _ = resolve_container_backend("auto")
+        except RuntimeError:
+            b_kind = "none"
+        if b_kind != "docker" or not _docker_gpus_usable():
+            if verbose:
+                print(
+                    "[cp4-cuda] Windows NVIDIA GPU detected, but Docker Desktop `--gpus all` is unavailable "
+                    "-> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)",
+                    flush=True,
+                )
+            return "cpu"
+        first_idx = proc.stdout.strip().splitlines()[0].split(",")[0].strip()
+        if verbose:
+            print(
+                f"[cp4-cuda] Windows NVIDIA GPU detected -> enabling zero-WSL Docker `--gpus all` CUDA backend (cuda:{first_idx})",
+                flush=True,
+            )
+        return f"cuda:{first_idx}"
+
+    if raw == "auto":
+        smi_bin = find_nvidia_smi()
+        if not smi_bin:
             if verbose:
                 print("[cp4-cuda] No NVIDIA GPU detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
-        from .kernels.gpu_rpc_server import find_nvcc, has_usable_prebuilt_cuda_so, resolve_cuda_so_target
         if not (has_usable_prebuilt_cuda_so() or resolve_cuda_so_target(force=False).is_file()):
             try:
                 find_nvcc()
@@ -895,7 +989,7 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
                     print("[cp4-cuda] No prebuilt CUDA fatbinary and `nvcc` not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
                 return "cpu"
         proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            [smi_bin, "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             check=False,
@@ -929,6 +1023,7 @@ def managed_cuda_rpc_server(
     vis_id = eff_dev.split(":", 1)[1] if eff_dev.startswith("cuda:") else (eff_dev if eff_dev.isdigit() else "0")
 
     env = dict(os.environ)
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = vis_id
     cmd = [
         sys.executable,
@@ -1040,11 +1135,11 @@ def _collect_docker_mounts(
     rw_paths: Iterable[Path],
 ) -> List[str]:
     ro_kept, rw_kept = _prune_mount_sets(ro_paths, rw_paths)
-    flags: List[str] = ["-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro"]
+    flags: List[str] = ["-v", f"{format_docker_host_path(PKG_DIR)}:{CONTAINER_PKG_MOUNT}:ro"]
     for p in rw_kept:
-        flags.extend(["-v", f"{p}:{to_container_path(p)}:rw"])
+        flags.extend(["-v", f"{format_docker_host_path(p)}:{to_container_path(p)}:rw"])
     for p in ro_kept:
-        flags.extend(["-v", f"{p}:{to_container_path(p)}:ro"])
+        flags.extend(["-v", f"{format_docker_host_path(p)}:{to_container_path(p)}:ro"])
     return flags
 
 
@@ -1518,9 +1613,10 @@ def run_illumination(
             rw_dirs = [stage_dir, stage_out]
             if staging_mode == "shm" and Path("/dev/shm").is_dir():
                 rw_dirs.append(Path("/dev/shm"))
+            shm_flags = _docker_shm_flags(eff_workers, budget, rw_dirs)
             mount_flags = _collect_docker_mounts(ro_paths=ro_dirs, rw_paths=rw_dirs)
             cmd = [
-                "docker", "run", "--rm", f"--cpus={eff_workers}", *docker_user_flags(),
+                "docker", "run", "--rm", f"--cpus={eff_workers}", *shm_flags, *docker_user_flags(),
                 "-e", "HOME=/tmp", "-e", "MPLCONFIGDIR=/tmp/mpl",
                 "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
                 "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
@@ -1630,10 +1726,23 @@ def run_analysis(
         fallback_warnings: List[str] = []
 
         t_cp0 = time.perf_counter()
+        use_in_container_gpu = False
         if accelerated:
             c99_so_path = ensure_cp_accel_so(backend=kind)
             full_csv = stage_dir / "load_data_full.csv"
             _write_container_load_data_csv(ld_df, full_csv)
+            in_container_gpu_env = os.environ.get("CP_CUDA_IN_CONTAINER_GPU", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            use_in_container_gpu = (eff_gpu != "cpu") and (is_windows() or in_container_gpu_env)
+            vis_id = (
+                eff_gpu.split(":", 1)[1]
+                if eff_gpu.startswith("cuda:")
+                else (eff_gpu if eff_gpu.isdigit() else "0")
+            )
+            stats_path = stage_dir / "cuda_rpc_stats.json"
 
             def _container_so_env_and_mounts() -> Tuple[str, Optional[Path]]:
                 so_res = c99_so_path.resolve()
@@ -1655,13 +1764,29 @@ def run_analysis(
                         "--stage-dir", str(stage_dir),
                         "--workers", str(eff_workers),
                     ]
-                    if active_gpu_socket:
+                    if use_in_container_gpu:
+                        env_loc["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                        env_loc["CUDA_VISIBLE_DEVICES"] = vis_id
+                        cmd.extend(
+                            [
+                                "--in-container-gpu",
+                                "--gpu-streams",
+                                str(int(streams)),
+                                "--gpu-stats-out",
+                                str(stats_path.resolve()),
+                            ]
+                        )
+                    elif active_gpu_socket:
                         cmd.extend(["--gpu-socket", str(Path(active_gpu_socket).resolve())])
                     _run_streaming(cmd, "Persistent accelerated CellProfiler pool (local)", env=env_loc)
                     return
 
                 rw_dirs: List[Path] = [stage_dir]
-                if staging_mode == "shm" and Path("/dev/shm").is_dir():
+                if (
+                    not use_in_container_gpu
+                    and (staging_mode == "shm" or bool(active_gpu_socket))
+                    and Path("/dev/shm").is_dir()
+                ):
                     rw_dirs.append(Path("/dev/shm"))
                 if active_gpu_socket:
                     rw_dirs.append(Path(active_gpu_socket).resolve().parent)
@@ -1672,8 +1797,13 @@ def run_analysis(
                     bind_flags = _collect_apptainer_binds(ro_paths=ro_dirs, rw_paths=rw_dirs)
                     if extra_so_dir is not None:
                         bind_flags.extend(["-B", f"{extra_so_dir}:{CONTAINER_SO_CACHE_DIR}:ro"])
+                    nv_flags = ["--nv"] if use_in_container_gpu else []
+                    appt_extra_env = {"CP_ACCEL_SO": container_so_str}
+                    if use_in_container_gpu:
+                        appt_extra_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                        appt_extra_env["CUDA_VISIBLE_DEVICES"] = vis_id
                     cmd = [
-                        bin_path, "exec", "--cleanenv", *bind_flags, str(sif_path),
+                        bin_path, "exec", "--cleanenv", *nv_flags, *bind_flags, str(sif_path),
                         "/opt/venv/bin/python3", "-u", CONTAINER_WORKER_POOL,
                         "analysis",
                         "--cppipe", to_container_path(runtime_pipe),
@@ -1681,20 +1811,45 @@ def run_analysis(
                         "--stage-dir", to_container_path(stage_dir),
                         "--workers", str(eff_workers),
                     ]
-                    if active_gpu_socket:
+                    if use_in_container_gpu:
+                        cmd.extend(
+                            [
+                                "--in-container-gpu",
+                                "--gpu-streams",
+                                str(int(streams)),
+                                "--gpu-stats-out",
+                                to_container_path(stats_path),
+                            ]
+                        )
+                    elif active_gpu_socket:
                         cmd.extend(["--gpu-socket", to_container_path(active_gpu_socket)])
                     _run_streaming(
                         cmd,
                         "Persistent accelerated CellProfiler pool (apptainer)",
-                        env=_apptainer_env({"CP_ACCEL_SO": container_so_str}),
+                        env=_apptainer_env(appt_extra_env),
                     )
                     return
 
+                shm_flags = _docker_shm_flags(eff_workers, budget, rw_dirs)
+                gpu_docker_flags = (
+                    [
+                        "--gpus",
+                        "all",
+                        "-e",
+                        "NVIDIA_VISIBLE_DEVICES=all",
+                        "-e",
+                        "CUDA_DEVICE_ORDER=PCI_BUS_ID",
+                        "-e",
+                        f"CUDA_VISIBLE_DEVICES={vis_id}",
+                    ]
+                    if use_in_container_gpu
+                    else []
+                )
                 mount_flags = _collect_docker_mounts(ro_paths=ro_dirs, rw_paths=rw_dirs)
                 if extra_so_dir is not None:
-                    mount_flags.extend(["-v", f"{extra_so_dir}:{CONTAINER_SO_CACHE_DIR}:ro"])
+                    mount_flags.extend(["-v", f"{format_docker_host_path(extra_so_dir)}:{CONTAINER_SO_CACHE_DIR}:ro"])
                 cmd = [
-                    "docker", "run", "--rm", f"--cpus={eff_workers}", *docker_user_flags(),
+                    "docker", "run", "--rm", f"--cpus={eff_workers}", *shm_flags, *gpu_docker_flags, *docker_user_flags(),
                     "-e", "HOME=/tmp", "-e", "MPLCONFIGDIR=/tmp/mpl",
                     "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
                     "-e", f"CP_ACCEL_SO={container_so_str}",
@@ -1712,13 +1867,26 @@ def run_analysis(
                     "--stage-dir", to_container_path(stage_dir),
                     "--workers", str(eff_workers),
                 ]
-                if active_gpu_socket:
+                if use_in_container_gpu:
+                    cmd.extend(
+                        [
+                            "--in-container-gpu",
+                            "--gpu-streams",
+                            str(int(streams)),
+                            "--gpu-stats-out",
+                            to_container_path(stats_path),
+                        ]
+                    )
+                elif active_gpu_socket:
                     cmd.extend(["--gpu-socket", to_container_path(active_gpu_socket)])
                 _run_streaming(cmd, "Persistent accelerated CellProfiler pool")
 
-            if eff_gpu != "cpu":
+            if eff_gpu != "cpu" and use_in_container_gpu:
+                _launch_pool("")
+                if stats_path.is_file():
+                    gpu_rpc_stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            elif eff_gpu != "cpu":
                 sock_path = stage_dir / f"cuda_rpc_{os.getpid()}_{uuid.uuid4().hex[:8]}.sock"
-                stats_path = stage_dir / "cuda_rpc_stats.json"
                 with managed_cuda_rpc_server(
                     socket_path=sock_path,
                     n_streams=int(streams),
@@ -1806,6 +1974,11 @@ def run_analysis(
             "fov_per_second": round(n_fovs / max(cp_wall_sec, 1e-6), 3),
             "tables": merged_tables,
             "fallback_warnings": fallback_warnings,
+            "gpu_rpc_mode": (
+                ("in-container" if use_in_container_gpu else "host-shm")
+                if (accelerated and eff_gpu != "cpu")
+                else None
+            ),
             "gpu_rpc": gpu_rpc_stats,
             "telemetry": telemetry,
         }

@@ -6,8 +6,9 @@ and 32 GB Windows 11 workstations running Docker Desktop (WSL2 default 50% RAM c
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import contextlib
 import ctypes
+from dataclasses import asdict, dataclass
 import multiprocessing as mp
 import os
 from pathlib import Path, PurePosixPath
@@ -17,9 +18,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - native Windows
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None  # type: ignore[assignment]
 
 
 # Empirically measured private per-worker CellProfiler 4.2.8 (cp_accel) memory footprints:
@@ -40,6 +52,74 @@ _DOCKER_CACHE: Optional[Tuple[float, Optional[float], Optional[int], Optional[st
 
 def is_windows() -> bool:
     return os.name == "nt" or sys.platform.startswith("win")
+
+
+def find_nvidia_smi() -> Optional[str]:
+    """Locate `nvidia-smi` across Linux/WSL PATH and standard Windows driver install directories."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if is_windows():
+        found_exe = shutil.which("nvidia-smi.exe")
+        if found_exe:
+            return found_exe
+        candidates = [
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "NVIDIA Corporation"
+            / "NVSMI"
+            / "nvidia-smi.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    elif Path("/usr/bin/nvidia-smi").is_file():
+        return "/usr/bin/nvidia-smi"
+    return None
+
+
+@contextlib.contextmanager
+def cross_platform_file_lock(
+    lock_path: Path,
+    thread_lock: Optional[threading.Lock] = None,
+    timeout_sec: float = 300.0,
+) -> Iterator[None]:
+    """Cross-process + in-process thread lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows)."""
+    cm = thread_lock if thread_lock is not None else contextlib.nullcontext()
+    with cm:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+b") as lfh:
+            if _fcntl is not None:
+                _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
+            elif _msvcrt is not None:
+                lfh.seek(0, os.SEEK_END)
+                if lfh.tell() == 0:
+                    lfh.write(b"\0")
+                    lfh.flush()
+                deadline = time.monotonic() + float(timeout_sec)
+                while True:
+                    lfh.seek(0)
+                    try:
+                        _msvcrt.locking(lfh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    lfh.seek(0)
+                    try:
+                        _msvcrt.locking(lfh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                yield
 
 
 def in_docker_container() -> bool:
@@ -145,6 +225,22 @@ def docker_user_flags() -> List[str]:
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         return ["--user", f"{os.getuid()}:{os.getgid()}"]
     return []
+
+
+def format_docker_host_path(host_path: Path | str, *, force_windows: bool = False) -> str:
+    """Format a host path for Docker `-v <host>:<container>` mounts (forward-slash drive paths on Windows)."""
+    raw = str(host_path)
+    if force_windows or is_windows():
+        s = raw if force_windows else str(Path(raw).resolve())
+        m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+        if m:
+            rest = m.group(2).replace("\\", "/").strip("/")
+            return f"{m.group(1)}:/{rest}" if rest else f"{m.group(1)}:/"
+        m_root = re.match(r"^([A-Za-z]):$", s)
+        if m_root:
+            return f"{m_root.group(1)}:/"
+        return s
+    return str(Path(raw).resolve())
 
 
 def to_container_path(host_path: Path | str, *, force_windows: bool = False) -> str:

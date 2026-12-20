@@ -6,13 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
+import cellprofiler_cuda
 from cellprofiler_cuda.benchmark_suite import (
     BUNDLED_ANALYSIS_5CH,
     BUNDLED_ILLUM_5CH,
     stage_public_jump_fovs,
 )
 from cellprofiler_cuda.parity import verify_csv_directories_parity
-from cellprofiler_cuda.runner import resolve_gpu_device, run_analysis, run_illumination
+from cellprofiler_cuda.runner import _docker_gpus_usable, resolve_gpu_device, run_analysis, run_illumination
 
 
 def test_public_jump_1fov_stock_vs_cpu_and_cuda_e2e_parity(tmp_path: Path) -> None:
@@ -46,7 +47,32 @@ def test_public_jump_1fov_stock_vs_cpu_and_cuda_e2e_parity(tmp_path: Path) -> No
     # 3. If an NVIDIA GPU is present, also verify CUDA RPC parity against Stock CP 4.2.8
     gdev = resolve_gpu_device("auto")
     if gdev != "cpu":
+        target_gpu = os.environ.get("CP_CUDA_TEST_GPU", gdev)
         out_cuda = tmp_path / "out_cuda"
-        run_analysis(BUNDLED_ANALYSIS_5CH, analysis_ld_csv, out_cuda, workers=1, gpu=gdev, accelerated=True)
+        run_analysis(BUNDLED_ANALYSIS_5CH, analysis_ld_csv, out_cuda, workers=1, gpu=target_gpu, accelerated=True)
         rep_cuda = verify_csv_directories_parity(out_stock, out_cuda)
-        assert rep_cuda["passed"], f"CUDA ({gdev}) parity failed: {rep_cuda}"
+        assert rep_cuda["passed"], f"CUDA ({target_gpu}) parity failed: {rep_cuda}"
+
+        # 4. Also verify zero-WSL Windows-style in-container Docker `--gpus all` + `--shm-size` CUDA RPC mode
+        if _docker_gpus_usable():
+            out_incontainer = tmp_path / "out_cuda_incontainer"
+            prev_env = os.environ.get("CP_CUDA_IN_CONTAINER_GPU")
+            os.environ["CP_CUDA_IN_CONTAINER_GPU"] = "1"
+            try:
+                res_ic = cellprofiler_cuda.run(
+                    cppipe=BUNDLED_ANALYSIS_5CH,
+                    load_data=analysis_ld_csv,
+                    output_dir=out_incontainer,
+                    workers=1,
+                    device=target_gpu,
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("CP_CUDA_IN_CONTAINER_GPU", None)
+                else:
+                    os.environ["CP_CUDA_IN_CONTAINER_GPU"] = prev_env
+            assert res_ic["gpu_rpc_mode"] == "in-container"
+            assert res_ic["gpu_rpc"] is not None
+            assert sum(int(v) for v in res_ic["gpu_rpc"]["op_counts"].values()) > 0
+            rep_ic = verify_csv_directories_parity(out_stock, out_incontainer)
+            assert rep_ic["passed"], f"In-container CUDA ({target_gpu}) parity failed: {rep_ic}"

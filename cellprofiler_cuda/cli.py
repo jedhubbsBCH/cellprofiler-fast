@@ -23,17 +23,18 @@ from .runner import (
     run_illumination,
     run_plate,
 )
-from .runtime_resources import compute_worker_budget
+from .runtime_resources import compute_worker_budget, find_nvidia_smi, is_windows
 
 
 def _cmd_info() -> int:
     budget = compute_worker_budget()
     auto_gpu = resolve_gpu_device("auto")
     gpus: List[dict] = []
-    if shutil.which("nvidia-smi"):
+    smi_bin = find_nvidia_smi()
+    if smi_bin:
         proc = subprocess.run(
             [
-                "nvidia-smi",
+                smi_bin,
                 "--query-gpu=index,name,compute_cap,memory.total,memory.free",
                 "--format=csv,noheader,nounits",
             ],
@@ -76,7 +77,7 @@ def _cmd_info() -> int:
         "container_backend": {"kind": runtime_kind, "binary": runtime_bin},
         "default_backend": auto_gpu,
         "prebuilt_c99_ready": has_usable_prebuilt_c99_so(),
-        "prebuilt_cuda_fatbinary_ready": has_usable_prebuilt_cuda_so(),
+        "prebuilt_cuda_fatbinary_ready": has_usable_prebuilt_cuda_so(for_container=is_windows()),
         "cpu_fallback_ready": True,
         "bundled_presets": ["jump-5ch"],
         "nvcc": nvcc_info,
@@ -192,7 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.cpu_only:
             from .kernels.gpu_rpc_server import ensure_cuda_so
             try:
-                cu_so = ensure_cuda_so(force=args.force)
+                cu_so = ensure_cuda_so(force=args.force, for_container=is_windows())
                 out["cuda_so"] = str(cu_so)
             except FileNotFoundError as exc:
                 out["cuda_so"] = None

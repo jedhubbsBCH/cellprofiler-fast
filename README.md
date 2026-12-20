@@ -75,7 +75,7 @@ Reproducible with zero AWS credentials directly from the Cell Painting Gallery³
 ### Prerequisites
 1. **Container runtime (or local CP 4.2.8):** **Docker Engine / Docker Desktop** (workstations & cloud VMs) **or Apptainer / Singularity** (Slurm & academic HPC clusters — auto-detected via `--backend auto`). The official `cellprofiler/cellprofiler:4.2.8` image (or `.sif`) is pulled automatically on first run.
 2. **Python >= 3.9** on the host (`numpy`, `pandas`, `pyarrow`, `scipy`, `Pillow` — works cleanly in Python 3.9–3.13 without `wxPython` or `javabridge`).
-3. *(Optional, for CUDA mode)* **NVIDIA Driver (`libcuda.so.1`)** on Linux. A portable `manylinux2014` (`GLIBC <= 2.14`, statically linked `--cudart static` + `-static-libstdc++`) 7-architecture CUDA fatbinary is bundled directly inside the package, so **no local CUDA Toolkit or `nvcc` installation is required** on Linux x86_64. Without an NVIDIA GPU (or on macOS/Windows), `cp4-cuda` automatically runs in `--gpu cpu` C99 + in-RAM HDF5 mode.
+3. *(Optional, for CUDA mode)* **NVIDIA Driver** on **Linux (`libcuda.so.1`) or native Windows 11 (Docker Desktop `--gpus all`, zero WSL shell required)**. A portable `manylinux2014` (`GLIBC <= 2.14`, statically linked `--cudart static` + `-static-libstdc++`) 7-architecture CUDA fatbinary is bundled directly inside the package, so **no local CUDA Toolkit or `nvcc` installation is required** on Linux x86_64 or Windows 11 AMD64 (from native PowerShell, Command Prompt, or VS Code Jupyter, `cp4-cuda` automatically spawns the CUDA RPC daemon inside the container via `--gpus all` and sizes `/dev/shm` automatically). Without an NVIDIA GPU (or on macOS), `cp4-cuda` automatically runs in `--gpu cpu` C99 + in-RAM HDF5 mode.
 
 ### Install
 ```bash

@@ -10,6 +10,7 @@ Eliminates per-shard Docker/JVM cold starts and static-shard stragglers via:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import multiprocessing as mp
@@ -17,10 +18,12 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
+import uuid
 
 import numpy as np
 from PIL import Image as PILImage
@@ -497,6 +500,77 @@ def _analysis_worker_loop(
                 pass
 
 
+@contextlib.contextmanager
+def _managed_in_container_cuda_server(n_streams: int = 0, stats_out: str = "") -> Iterator[str]:
+    """Spawn `gpu_rpc_server.py` inside the container (`--gpus all`) using a native `/tmp` Unix socket.
+
+    Placing the `AF_UNIX` socket in container `/tmp` (rather than bind-mounted `stage_dir`) avoids
+    Windows Docker Desktop 9P/DrvFs socket-bind restrictions on `/mnt/host/<drive>/...` mounts.
+    """
+    uid = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    sock_path = Path(f"/tmp/cp_cuda_incontainer_{uid}.sock")
+    log_path = Path(f"/tmp/cp_cuda_incontainer_{uid}.log")
+    sock_path.unlink(missing_ok=True)
+    server_script = Path(__file__).resolve().parent / "gpu_rpc_server.py"
+    cmd = [
+        sys.executable,
+        str(server_script),
+        "--socket",
+        str(sock_path),
+        "--streams",
+        str(int(n_streams)),
+    ]
+    if stats_out:
+        cmd.extend(["--stats-out", str(stats_out)])
+
+    env = dict(os.environ)
+    env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    log_fh = open(log_path, "w+", encoding="utf-8")
+    proc = subprocess.Popen(cmd, env=env, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.time() + 25.0
+        while time.time() < deadline:
+            if sock_path.exists():
+                break
+            if proc.poll() is not None:
+                log_fh.flush()
+                log_fh.seek(0)
+                out = log_fh.read()
+                raise RuntimeError(
+                    f"In-container CUDA RPC server exited early (code {proc.returncode}):\n{out}"
+                )
+            time.sleep(0.05)
+        if not sock_path.exists():
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log_fh.flush()
+            log_fh.seek(0)
+            out = log_fh.read()
+            raise RuntimeError(
+                f"Timed out waiting for in-container CUDA RPC socket {sock_path}:\n{out}"
+            )
+        print(
+            f"[cp_accel] In-container CUDA RPC server ready at {sock_path} "
+            f"(CUDA_VISIBLE_DEVICES={env.get('CUDA_VISIBLE_DEVICES', '0')})",
+            flush=True,
+        )
+        yield str(sock_path)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        log_fh.close()
+        sock_path.unlink(missing_ok=True)
+        log_path.unlink(missing_ok=True)
+
+
 def run_analysis_pool(
     cppipe_path: Path,
     load_data_csv: Path,
@@ -504,8 +578,24 @@ def run_analysis_pool(
     n_workers: int,
     accelerated: bool = True,
     gpu_socket: str = "",
+    *,
+    in_container_gpu: bool = False,
+    gpu_streams: int = 0,
+    gpu_stats_out: str = "",
 ) -> Dict[str, object]:
     """Run persistent N-worker dynamic work-stealing CellProfiler analysis inside one container."""
+    if accelerated and in_container_gpu and not gpu_socket:
+        with _managed_in_container_cuda_server(n_streams=gpu_streams, stats_out=gpu_stats_out) as active_sock:
+            return run_analysis_pool(
+                cppipe_path=cppipe_path,
+                load_data_csv=load_data_csv,
+                stage_dir=stage_dir,
+                n_workers=n_workers,
+                accelerated=accelerated,
+                gpu_socket=active_sock,
+                in_container_gpu=False,
+            )
+
     global _WORKER_PIPE_PATH, _WORKER_HEADER, _WORKER_ROWS, _WORKER_STAGE_DIR, _WORKER_ACCEL, _WORKER_GPU_SOCKET
 
     _set_single_thread_env()
@@ -646,6 +736,9 @@ def main() -> None:
     p_an.add_argument("--workers", type=int, default=48)
     p_an.add_argument("--no-accel", action="store_true")
     p_an.add_argument("--gpu-socket", type=str, default="")
+    p_an.add_argument("--in-container-gpu", action="store_true")
+    p_an.add_argument("--gpu-streams", type=int, default=0)
+    p_an.add_argument("--gpu-stats-out", type=str, default="")
 
     args = parser.parse_args()
     if args.cmd == "illumination":
@@ -665,6 +758,9 @@ def main() -> None:
             n_workers=args.workers,
             accelerated=not args.no_accel,
             gpu_socket=args.gpu_socket,
+            in_container_gpu=bool(args.in_container_gpu),
+            gpu_streams=int(args.gpu_streams),
+            gpu_stats_out=str(args.gpu_stats_out),
         )
 
 

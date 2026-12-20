@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
+import sys
 import time
+import types
 import numpy as np
 import pandas as pd
 import pytest
@@ -26,7 +29,9 @@ import cellprofiler_cuda.runner as runner_mod
 from cellprofiler_cuda.runner import (
     CP_ACCEL_SO,
     KERNELS_DIR,
+    HardwareTelemetryRecorder,
     _collect_apptainer_binds,
+    _docker_shm_flags,
     _parse_illum_cppipe_contract,
     _read_load_data_csv,
     _resolve_c99_so_target,
@@ -39,7 +44,14 @@ from cellprofiler_cuda.runner import (
     resolve_gpu_device,
     run_illumination,
 )
-from cellprofiler_cuda.runtime_resources import make_stage_dir
+import cellprofiler_cuda.runtime_resources as rr_mod
+from cellprofiler_cuda.runtime_resources import (
+    compute_worker_budget,
+    cross_platform_file_lock,
+    format_docker_host_path,
+    make_stage_dir,
+    to_container_path,
+)
 
 
 def test_bundled_presets_resolve_inside_package() -> None:
@@ -459,3 +471,82 @@ def test_zero_nvcc_prebuilt_gpu_apptainer_backend_and_pycytominer_api(
     )
     excl = correlation_threshold(df_p, features=list(df_p.columns), threshold=0.95)
     assert len(excl) == 2
+
+
+def test_win32_platform_simulation_locks_mounts_and_docker_gpus_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify native Windows (`win32`) compatibility: no `fcntl`, no `os.getloadavg`, msvcrt locks,
+    forward-slash Windows Docker mounts, `--shm-size` scaling, and Docker `--gpus all` auto-detection.
+    """
+    # 1. Subprocess import test with `fcntl` completely blocked (`sys.modules['fcntl'] = None`)
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import cellprofiler_cuda, cellprofiler_cuda.cli, cellprofiler_cuda.runner, "
+        "cellprofiler_cuda.runtime_resources, cellprofiler_cuda.kernels.gpu_rpc_server; "
+        "print('NO_FCNTL_IMPORT_OK')"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0 and "NO_FCNTL_IMPORT_OK" in proc.stdout, proc.stderr
+
+    # 2. Simulated `msvcrt.locking` path when `_fcntl` is None
+    lock_events = []
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=2,
+        LK_UNLCK=0,
+        locking=lambda fd, mode, nbytes: lock_events.append((mode, nbytes)),
+    )
+    monkeypatch.setattr(rr_mod, "_fcntl", None)
+    monkeypatch.setattr(rr_mod, "_msvcrt", fake_msvcrt)
+    lk = tmp_path / "win_locks" / "compile.lock"
+    with cross_platform_file_lock(lk):
+        assert lk.is_file() and lk.stat().st_size >= 1
+    assert lock_events == [(2, 1), (0, 1)]
+
+    # 3. `HardwareTelemetryRecorder` without `os.getloadavg` (absent on Windows)
+    monkeypatch.delattr(os, "getloadavg", raising=False)
+    rec = HardwareTelemetryRecorder(interval_sec=0.05, gpu_device="cpu")
+    rec.start()
+    time.sleep(0.12)
+    summary = rec.stop_and_summarize()
+    assert summary["loadavg_1m"]["samples"] == 0
+
+    # 4. Windows drive & UNC path translation for Docker Desktop `-v` mounts
+    assert format_docker_host_path(r"C:\Users\BCH\NeuronPlate01", force_windows=True) == "C:/Users/BCH/NeuronPlate01"
+    assert to_container_path(r"C:\Users\BCH\NeuronPlate01", force_windows=True) == "/mnt/host/c/Users/BCH/NeuronPlate01"
+    assert format_docker_host_path("D:\\", force_windows=True) == "D:/"
+    assert to_container_path(r"\\bch-nas\cellpainting\plate1", force_windows=True) == "/mnt/host_unc/bch-nas/cellpainting/plate1"
+
+    # 5. `--shm-size` flag generation when `/dev/shm` is not bind-mounted (Windows & in-container GPU)
+    win_budget = compute_worker_budget(
+        host_cpus=16,
+        host_ram_gb=32.0,
+        docker_ram_gb=16.0,
+        docker_cpus=16,
+        platform_name="windows",
+        avail_shm_gb=0.0,
+        probe_docker=False,
+    )
+    assert win_budget.staging_mode == "disk"
+    shm_flags = _docker_shm_flags(9, win_budget, [tmp_path])
+    assert len(shm_flags) == 1 and shm_flags[0].startswith("--shm-size=")
+    assert _docker_shm_flags(9, win_budget, [tmp_path, Path("/dev/shm")]) == []
+
+    # 6. Windows `resolve_gpu_device` with Docker Desktop `--gpus all` enabled vs disabled
+    fake_smi = tmp_path / "nvidia-smi.exe"
+    fake_smi.write_text("#!/usr/bin/env bash\necho '0, 15872'\n", encoding="utf-8")
+    fake_smi.chmod(fake_smi.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setattr(runner_mod, "is_windows", lambda: True)
+    monkeypatch.setattr(runner_mod, "find_nvidia_smi", lambda: str(fake_smi))
+    monkeypatch.setattr(runner_mod, "resolve_container_backend", lambda _b="auto": ("docker", "/usr/bin/docker"))
+    monkeypatch.setattr(gpu_rpc_server, "has_usable_prebuilt_cuda_so", lambda *, for_container=False: bool(for_container))
+
+    monkeypatch.setattr(runner_mod, "_docker_gpus_usable", lambda: True)
+    assert resolve_gpu_device("auto") == "cuda:0"
+    assert resolve_gpu_device("cuda:0") == "cuda:0"
+
+    monkeypatch.setattr(runner_mod, "_docker_gpus_usable", lambda: False)
+    assert resolve_gpu_device("auto") == "cpu"
+    with pytest.raises(RuntimeError, match="docker run --gpus all"):
+        resolve_gpu_device("cuda:0")

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
-import fcntl
 import glob
 import hashlib
 import json
@@ -33,6 +32,16 @@ import time
 import uuid
 from typing import Dict, Iterator, List, Optional, Tuple
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - native Windows
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    _msvcrt = None  # type: ignore[assignment]
+
 import numpy as np
 import scipy.stats
 
@@ -54,13 +63,15 @@ def prebuilt_cuda_so_path() -> Path:
     return PREBUILT_LINUX_X86_64_DIR / f"_cp_cuda_kernels_{cuda_source_hash()}.so"
 
 
-def has_usable_prebuilt_cuda_so() -> bool:
-    """Return True if a hash-matched precompiled Linux x86_64 CUDA fatbinary is bundled."""
-    return (
-        sys.platform.startswith("linux")
-        and platform.machine().lower() in ("x86_64", "amd64")
-        and prebuilt_cuda_so_path().is_file()
-    )
+def has_usable_prebuilt_cuda_so(*, for_container: bool = False) -> bool:
+    """Return True if a hash-matched precompiled Linux x86_64 CUDA fatbinary is bundled.
+
+    When `for_container=True` (e.g. native Windows AMD64 hosts running GPU RPC inside a Linux Docker
+    container via `--gpus all`), verifies x86_64/AMD64 architecture and bundled `.so` presence.
+    """
+    arch_ok = platform.machine().lower() in ("x86_64", "amd64")
+    os_ok = True if for_container else sys.platform.startswith("linux")
+    return os_ok and arch_ok and prebuilt_cuda_so_path().is_file()
 
 # Wire protocol constants (shared with gpu_rpc_client.py)
 OP_INIT = 0
@@ -149,32 +160,61 @@ def _user_cache_dir(*, create: bool = True) -> Path:
 def _cuda_compile_lock(lock_path: Path) -> Iterator[None]:
     with _CUDA_COMPILE_LOCK:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
+        with open(lock_path, "a+b") as lfh:
+            if _fcntl is not None:
+                _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
+            elif _msvcrt is not None:
+                lfh.seek(0, os.SEEK_END)
+                if lfh.tell() == 0:
+                    lfh.write(b"\0")
+                    lfh.flush()
+                deadline = time.monotonic() + 300.0
+                while True:
+                    lfh.seek(0)
+                    try:
+                        _msvcrt.locking(lfh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    lfh.seek(0)
+                    try:
+                        _msvcrt.locking(lfh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
                 yield
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
-def resolve_cuda_so_target(force: bool = False) -> Path:
+def resolve_cuda_so_target(force: bool = False, *, for_container: bool = False) -> Path:
     """Return hash-verified target path for `_cp_cuda_kernels_<sha12>.so`."""
     h = cuda_source_hash()
+    env_so = os.environ.get("CP_CUDA_SO", "").strip()
+    if not force and env_so and Path(env_so).is_file():
+        return Path(env_so)
     cache_so = _user_cache_dir(create=False) / f"_cp_cuda_kernels_{h}.so"
     prebuilt_so = prebuilt_cuda_so_path()
     if not force:
-        if cache_so.is_file():
+        if cache_so.is_file() and (not for_container or sys.platform.startswith("linux")):
             return cache_so
-        if has_usable_prebuilt_cuda_so():
+        if has_usable_prebuilt_cuda_so(for_container=for_container):
             return prebuilt_so
     return _user_cache_dir(create=True) / f"_cp_cuda_kernels_{h}.so"
 
 
-def ensure_cuda_so(force: bool = False) -> Path:
+def ensure_cuda_so(force: bool = False, *, for_container: bool = False) -> Path:
     """Return prebuilt or cached multi-architecture `_cp_cuda_kernels_<sha12>.so`, compiling via `nvcc` if needed."""
     h = cuda_source_hash()
     if not force:
-        target_so = resolve_cuda_so_target(force=False)
+        target_so = resolve_cuda_so_target(force=False, for_container=for_container)
         if target_so.is_file():
             return target_so
 
@@ -371,6 +411,7 @@ class CudaGpuEngine:
     """Thread-safe multi-stream CUDA execution engine with VRAM auto-budgeting & call telemetry."""
 
     def __init__(self, n_slots: int = 0, gpu_id: Optional[str] = None) -> None:
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         if gpu_id is not None:
             os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
         else:

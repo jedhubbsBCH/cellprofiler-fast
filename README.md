@@ -84,31 +84,39 @@ Reproducible with zero AWS credentials directly from the Cell Painting Gallery³
 ```bash
 git clone https://github.com/jedhubbs/cellprofiler-cuda.git
 cd cellprofiler-cuda
-pip install -e .
+pip install .
 
-# Inspect detected GPUs, VRAM stream budget, CPU/RAM worker budget, and nvcc gencodes
+# Inspect detected GPUs, CPU fallback readiness, VRAM stream budget, and worker budget
 cp4-cuda info
+```
+*(First-run auto-setup: `cp4-cuda` automatically pulls `cellprofiler/cellprofiler:4.2.8` if missing and compiles `_cp_kernels_cp428.so` + `_cp_cuda_kernels.so`, caching in `~/.cache/cellprofiler-cuda/` when `site-packages` is read-only. You can also pre-compile explicitly via `cp4-cuda compile`.)*
 
-# Pre-compile container C99 library (_cp_kernels_cp428.so) and multi-arch CUDA fatbinary
-cp4-cuda compile
+### Easiest Mode: 1-Command Raw Microscope TIFF Folder (`No LoadData.csv Needed`)
+Point `cp4-cuda plate` directly at an Opera Phenix/Operetta, ImageXpress, or Yokogawa TIFF folder. Using the bundled JUMP-CP 5-channel preset (`jump-5ch`), it auto-discovers wells/sites/channels, computes bit-exact `.npy` illumination functions, wires `load_data_with_illum.csv`, and extracts merged single-cell CSV + Zstandard Parquet tables:
+```bash
+# Auto-uses NVIDIA CUDA if available, or seamlessly falls back to accelerated C99 + in-RAM HDF5 (--gpu cpu)
+cp4-cuda plate \
+  --input-dir /path/to/plate/Images \
+  --output-dir /path/to/results
 ```
 
-### Run Any `.cppipe` Pipeline
+### Run Any Custom `.cppipe` Pipeline
 ```bash
-# 1. Multi-core bit-exact illumination calculation (.npy outputs)
-cp4-cuda illum \
-  --cppipe benchmarks/pipelines/jump_cpg0002_illum_5ch.cppipe \
-  --load-data /path/to/load_data_illum.csv \
-  --output-dir /path/to/illum_out \
-  --workers auto
+# Optional: auto-generate LoadData CSVs from a raw TIFF folder
+cp4-cuda make-load-data --input-dir /path/to/plate/Images --output-dir /path/to/csvs
 
-# 2. Accelerated single-cell analysis (merged Image.csv, Cells.csv, Nuclei.csv, Cytoplasm.csv + Parquet)
+# 1. Multi-core bit-exact illumination calculation (.npy outputs; accepts custom .cppipe or 'jump-5ch')
+cp4-cuda illum \
+  --cppipe jump-5ch \
+  --load-data /path/to/load_data_illum.csv \
+  --output-dir /path/to/illum_out
+
+# 2. Accelerated single-cell analysis (--gpu auto | cuda:0 | cpu)
 cp4-cuda run \
-  --cppipe benchmarks/pipelines/jump_cpg0002_analysis_5ch.cppipe \
+  --cppipe jump-5ch \
   --load-data /path/to/load_data_with_illum.csv \
   --output-dir /path/to/analysis_out \
   --gpu auto \
-  --workers auto \
   --parquet
 
 # 3. Verify column-by-column numerical parity against stock CellProfiler 4.2.8
@@ -117,11 +125,11 @@ cp4-cuda verify-parity \
   --test-dir /path/to/analysis_out
 ```
 
-### Reproduce the Public Broad JUMP-CP Benchmark (Zero Credentials)
+### Built-In 1-Command Benchmark (Tests Both `--gpu cpu` Fallback & CUDA Against Public JUMP-CP)
 ```bash
-# Downloads 16 stratified 5-channel FOVs from s3://cellpainting-gallery over HTTPS,
-# runs Stock CP 4.2.8 vs CPU-C99 vs CUDA, and verifies all 4,652 numeric columns:
-python3 benchmarks/benchmark_public_jump_cp.py --n-fovs 16
+# Downloads 16 stratified 5-channel FOVs from s3://cellpainting-gallery over HTTPS (zero credentials),
+# benchmarks Stock CP 4.2.8 vs Accelerated CPU (--gpu cpu) vs CUDA, and verifies all 4,652 columns:
+cp4-cuda benchmark --n-fovs 16
 ```
 
 ### Bonus: `71×` Faster Bit-Exact `pycytominer` `correlation_threshold`⁴

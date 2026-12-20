@@ -41,6 +41,7 @@ CP_LOCAL_BIN = Path(os.environ.get("CP_LOCAL_BIN", "/opt/venv/bin/cellprofiler")
 
 PKG_DIR = Path(__file__).resolve().parent
 KERNELS_DIR = PKG_DIR / "kernels"
+PIPELINES_DIR = PKG_DIR / "pipelines"
 CP_ACCEL_SRC = KERNELS_DIR / "_cp_kernels.c"
 CP_ACCEL_SO = KERNELS_DIR / "_cp_kernels_cp428.so"
 CP_WORKER_POOL_SCRIPT = KERNELS_DIR / "cp_worker_pool.py"
@@ -49,6 +50,60 @@ CP_GPU_SERVER_SCRIPT = KERNELS_DIR / "gpu_rpc_server.py"
 CONTAINER_PKG_ROOT = "/opt/cp4_cuda"
 CONTAINER_PKG_MOUNT = f"{CONTAINER_PKG_ROOT}/cellprofiler_cuda"
 CONTAINER_WORKER_POOL = f"{CONTAINER_PKG_MOUNT}/kernels/cp_worker_pool.py"
+CONTAINER_SO_CACHE_DIR = "/opt/cp4_cuda_so_cache"
+
+_DOCKER_IMAGE_VERIFIED = False
+
+
+def resolve_cppipe_preset(spec: Union[str, Path], kind: str = "analysis") -> Path:
+    """Resolve a bundled pipeline preset (`'jump-5ch'`) or user `.cppipe` path."""
+    raw = str(spec).strip()
+    if raw.lower() in ("jump-5ch", "jump", "cpg0002", "cpg0002-5ch"):
+        fname = "jump_cpg0002_illum_5ch.cppipe" if kind == "illum" else "jump_cpg0002_analysis_5ch.cppipe"
+        p = PIPELINES_DIR / fname
+        if not p.is_file():
+            raise FileNotFoundError(f"Bundled preset pipeline missing: {p}")
+        return p
+    p = Path(spec).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Pipeline .cppipe file not found: {p}")
+    return p
+
+
+def ensure_docker_image() -> None:
+    """Verify `cellprofiler/cellprofiler:4.2.8` exists locally; auto-pull on first run if absent."""
+    global _DOCKER_IMAGE_VERIFIED
+    if _DOCKER_IMAGE_VERIFIED or use_local_cellprofiler():
+        return
+    if not shutil.which("docker"):
+        raise RuntimeError(
+            "Docker CLI (`docker`) not found on PATH. Install Docker Engine / Docker Desktop, "
+            "or run directly inside a CellProfiler 4.2.8 environment."
+        )
+    chk = subprocess.run(
+        ["docker", "image", "inspect", CP_DOCKER_IMAGE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if chk.returncode != 0:
+        print(f"[cp4-cuda] Pulling official {CP_DOCKER_IMAGE} Docker image (one-time setup)...", flush=True)
+        pull = subprocess.run(["docker", "pull", CP_DOCKER_IMAGE], check=False)
+        if pull.returncode != 0:
+            raise RuntimeError(f"Failed to pull Docker image {CP_DOCKER_IMAGE}")
+    _DOCKER_IMAGE_VERIFIED = True
+
+
+def _resolve_c99_so_target() -> Path:
+    """Return writable target path for `_cp_kernels_cp428.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
+    if CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
+        return CP_ACCEL_SO
+    if os.access(KERNELS_DIR, os.W_OK):
+        return CP_ACCEL_SO
+    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "cellprofiler-cuda"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "_cp_kernels_cp428.so"
 
 _MODULE_HEADER_RE = re.compile(r"^([A-Za-z0-9_]+):\[module_num:(\d+)\|(.*)\]\s*$")
 
@@ -347,10 +402,12 @@ def prepare_runtime_cppipe(
 
 def ensure_cp_accel_so(force: bool = False) -> Path:
     """Compile `_cp_kernels_cp428.so` against the CellProfiler 4.2.8 container glibc/gcc toolchain."""
-    if not force and CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
-        return CP_ACCEL_SO
+    target_so = _resolve_c99_so_target()
+    if not force and target_so.is_file() and target_so.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
+        return target_so
 
-    tmp_so = KERNELS_DIR / f"._cp_kernels_cp428_{os.getpid()}.so"
+    ensure_docker_image()
+    tmp_so = target_so.parent / f"._cp_kernels_cp428_{os.getpid()}.so"
     march = os.environ.get("CP_ACCEL_MARCH", "haswell" if use_local_cellprofiler() else "native").strip()
     extra_cflags = [tok for tok in os.environ.get("CP_ACCEL_EXTRA_CFLAGS", "").split() if tok]
     arch_flags = [f"-march={march}", *extra_cflags]
@@ -363,10 +420,11 @@ def ensure_cp_accel_so(force: bool = False) -> Path:
             "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
         ]
     else:
-        accel_mount = f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:rw"
+        mounts = ["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"]
+        mounts.extend(["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"])
         cmd = [
             "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
-            "-e", "HOME=/tmp", "-v", accel_mount, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
+            "-e", "HOME=/tmp", *mounts, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
             "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
             "-Wall", "-Wextra", "-shared", "-fPIC",
             "-o", to_container_path(tmp_so), to_container_path(CP_ACCEL_SRC), "-lm",
@@ -378,11 +436,11 @@ def ensure_cp_accel_so(force: bool = False) -> Path:
             f"Failed to compile CellProfiler C99 kernels (exit {proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
-    os.replace(tmp_so, CP_ACCEL_SO)
-    return CP_ACCEL_SO
+    os.replace(tmp_so, target_so)
+    return target_so
 
 
-def resolve_gpu_device(gpu: Optional[str] = None) -> str:
+def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> str:
     """Resolve `'auto'`, `'cuda'`, `'cuda:N'`, or `'cpu'` to an explicit target."""
     raw = (gpu if gpu is not None else os.environ.get("CELLPROFILER_GPU_DEVICE", "auto")).strip().lower()
     if raw in ("cpu", "none", "off", "false"):
@@ -391,13 +449,19 @@ def resolve_gpu_device(gpu: Optional[str] = None) -> str:
         raw = "cuda:0"
     if raw == "auto":
         if is_windows() or sys.platform == "darwin":
+            if verbose:
+                print("[cp4-cuda] Non-Linux host detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         if not shutil.which("nvidia-smi"):
+            if verbose:
+                print("[cp4-cuda] No NVIDIA GPU detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         try:
             from .kernels.gpu_rpc_server import find_nvcc
             find_nvcc()
         except FileNotFoundError:
+            if verbose:
+                print("[cp4-cuda] CUDA `nvcc` compiler not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
@@ -728,15 +792,20 @@ def merge_shard_csvs(
         )
         for tbl_name in all_tables
     ]
-    if len(merge_tasks) == 1:
-        return [_merge_single_table_worker(merge_tasks[0])]
-    ctx = get_mp_context()
-    with cf.ProcessPoolExecutor(max_workers=min(len(merge_tasks), max(1, int(n_workers))), mp_context=ctx) as pool:
-        return list(pool.map(_merge_single_table_worker, merge_tasks))
+    max_w = min(len(merge_tasks), max(1, int(n_workers)))
+    if max_w <= 1:
+        return [_merge_single_table_worker(t) for t in merge_tasks]
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if main_file and not str(main_file).startswith("<") and Path(str(main_file)).is_file():
+        ctx = get_mp_context()
+        with cf.ProcessPoolExecutor(max_workers=max_w, mp_context=ctx) as pool:
+            return list(pool.map(_merge_single_table_worker, merge_tasks))
+    with cf.ThreadPoolExecutor(max_workers=max_w) as tpool:
+        return list(tpool.map(_merge_single_table_worker, merge_tasks))
 
 
 def run_illumination(
-    cppipe: Path,
+    cppipe: Union[Path, str],
     load_data_csv: Path,
     output_dir: Path,
     *,
@@ -746,7 +815,8 @@ def run_illumination(
 ) -> Dict[str, Any]:
     """Execute accelerated multi-core map-reduce (or stock) CellProfiler 4.2.8 illumination pipeline."""
     t0 = time.perf_counter()
-    cppipe = Path(cppipe).resolve()
+    ensure_docker_image()
+    cppipe = resolve_cppipe_preset(cppipe, kind="illum")
     load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -826,7 +896,7 @@ def run_illumination(
 
 
 def run_analysis(
-    cppipe: Path,
+    cppipe: Union[Path, str],
     load_data_csv: Path,
     output_dir: Path,
     *,
@@ -841,7 +911,8 @@ def run_analysis(
 ) -> Dict[str, Any]:
     """Execute CellProfiler 4.2.8 `.cppipe` analysis with multi-arch CUDA + C99 + pure-RAM HDF5 acceleration."""
     t_total0 = time.perf_counter()
-    cppipe = Path(cppipe).resolve()
+    ensure_docker_image()
+    cppipe = resolve_cppipe_preset(cppipe, kind="analysis")
     load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -857,7 +928,7 @@ def run_analysis(
     eff_workers, was_clamped, _ = select_workers_for_plate(
         req_workers, image_width=w_px, image_height=h_px, n_items=n_fovs, budget=budget
     )
-    eff_gpu = resolve_gpu_device(gpu) if accelerated else "cpu"
+    eff_gpu = resolve_gpu_device(gpu, verbose=True) if accelerated else "cpu"
 
     if was_clamped:
         print(
@@ -885,12 +956,14 @@ def run_analysis(
 
         t_cp0 = time.perf_counter()
         if accelerated:
-            ensure_cp_accel_so()
+            c99_so_path = ensure_cp_accel_so()
             full_csv = stage_dir / "load_data_full.csv"
             _write_container_load_data_csv(ld_df, full_csv)
 
             def _launch_pool(active_gpu_socket: str) -> None:
                 if use_local_cellprofiler():
+                    env_loc = _local_cp_env()
+                    env_loc["CP_ACCEL_SO"] = str(c99_so_path.resolve())
                     cmd = [
                         str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
                         "analysis",
@@ -901,7 +974,7 @@ def run_analysis(
                     ]
                     if active_gpu_socket:
                         cmd.extend(["--gpu-socket", str(Path(active_gpu_socket).resolve())])
-                    _run_streaming(cmd, "Persistent accelerated CellProfiler pool (local)", env=_local_cp_env())
+                    _run_streaming(cmd, "Persistent accelerated CellProfiler pool (local)", env=env_loc)
                     return
 
                 rw_dirs: List[Path] = [stage_dir]
@@ -910,10 +983,15 @@ def run_analysis(
                 if active_gpu_socket:
                     rw_dirs.append(Path(active_gpu_socket).resolve().parent)
                 mount_flags = _collect_docker_mounts(ro_paths=ro_dirs, rw_paths=rw_dirs)
+                extra_env: List[str] = []
+                if c99_so_path.resolve().parent != KERNELS_DIR.resolve():
+                    mount_flags.extend(["-v", f"{c99_so_path.resolve().parent}:{CONTAINER_SO_CACHE_DIR}:ro"])
+                    extra_env.extend(["-e", f"CP_ACCEL_SO={CONTAINER_SO_CACHE_DIR}/{c99_so_path.name}"])
                 cmd = [
                     "docker", "run", "--rm", f"--cpus={eff_workers}", *docker_user_flags(),
                     "-e", "HOME=/tmp", "-e", "MPLCONFIGDIR=/tmp/mpl",
                     "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
+                    *extra_env,
                     "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
                     "-e", "MKL_NUM_THREADS=1", "-e", "NUMEXPR_NUM_THREADS=1",
                     "-e", "PYTHONHASHSEED=0", "-e", "PYTHONUNBUFFERED=1",
@@ -1018,3 +1096,76 @@ def run_analysis(
     finally:
         recorder.stop_and_summarize()
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def run_plate(
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    illum_cppipe: Union[Path, str] = "jump-5ch",
+    analysis_cppipe: Union[Path, str] = "jump-5ch",
+    plate_id: Optional[str] = None,
+    channel_map: Optional[str] = None,
+    workers: Union[int, str] = "auto",
+    gpu: str = "auto",
+    streams: int = 0,
+    accelerated: bool = True,
+    write_parquet: bool = True,
+    disable_outlines: bool = True,
+    disable_image_quality: bool = False,
+) -> Dict[str, Any]:
+    """One-command zero-CSV execution: scan raw TIFF folder -> illumination `.npy` -> single-cell analysis."""
+    from .discovery import build_load_data_csvs
+
+    t0 = time.perf_counter()
+    output_dir = Path(output_dir).resolve()
+    illum_dir = output_dir / "illum"
+    csv_dir = output_dir / "load_data"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    is_jump_preset = str(analysis_cppipe).strip().lower() in ("jump-5ch", "jump", "cpg0002", "cpg0002-5ch")
+    illum_csv, analysis_csv, resolved_plate, roles, n_fovs = build_load_data_csvs(
+        input_dir=Path(input_dir),
+        out_csv_dir=csv_dir,
+        illum_dir=illum_dir,
+        plate_id=plate_id,
+        channel_map_spec=channel_map,
+        use_jump_wgphalloidin_alias=is_jump_preset,
+    )
+    assert analysis_csv is not None
+    print(
+        f"[cp4-cuda] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
+        flush=True,
+    )
+
+    illum_res = run_illumination(
+        cppipe=illum_cppipe,
+        load_data_csv=illum_csv,
+        output_dir=illum_dir,
+        channels=roles,
+        workers=workers,
+        accelerated=accelerated,
+    )
+    analysis_res = run_analysis(
+        cppipe=analysis_cppipe,
+        load_data_csv=analysis_csv,
+        output_dir=output_dir,
+        workers=workers,
+        gpu=gpu,
+        streams=streams,
+        accelerated=accelerated,
+        merge_csv=True,
+        write_parquet=write_parquet,
+        disable_outlines=disable_outlines,
+        disable_image_quality=disable_image_quality,
+    )
+    combined = {
+        "plate_id": resolved_plate,
+        "channels": roles,
+        "n_fovs": n_fovs,
+        "illumination": illum_res,
+        "analysis": analysis_res,
+        "end_to_end_wall_seconds": round(time.perf_counter() - t0, 3),
+    }
+    (output_dir / "cp4_cuda_plate_receipt.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
+    return combined

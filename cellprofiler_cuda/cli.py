@@ -11,6 +11,7 @@ import sys
 from typing import List, Optional
 
 from . import __version__
+from .discovery import build_load_data_csvs
 from .parity import verify_csv_directories_parity
 from .runner import (
     CP_DOCKER_IMAGE,
@@ -18,6 +19,7 @@ from .runner import (
     resolve_gpu_device,
     run_analysis,
     run_illumination,
+    run_plate,
 )
 from .runtime_resources import compute_worker_budget
 
@@ -65,6 +67,8 @@ def _cmd_info() -> int:
         "version": __version__,
         "docker_image": CP_DOCKER_IMAGE,
         "default_backend": auto_gpu,
+        "cpu_fallback_ready": True,
+        "bundled_presets": ["jump-5ch"],
         "nvcc": nvcc_info,
         "gpus": gpus,
         "worker_budget": asdict(budget),
@@ -81,8 +85,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--version", action="version", version=f"cellprofiler-cuda {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    # 1. Zero-CSV 1-command plate pipeline (`cp4-cuda plate --input-dir ./Images --output-dir ./out`)
+    p_plt = sub.add_parser(
+        "plate",
+        help="One-command raw TIFF folder -> illumination .npy -> single-cell CSV/Parquet (no LoadData CSV needed).",
+    )
+    p_plt.add_argument("--input-dir", type=Path, required=True, help="Microscope TIFF folder (Phenix, ImageXpress, Yokogawa, or generic)")
+    p_plt.add_argument("--output-dir", type=Path, required=True, help="Output directory for illum/, CSVs, and Parquet tables")
+    p_plt.add_argument("--illum-cppipe", type=str, default="jump-5ch", help="Illumination .cppipe path or preset ('jump-5ch')")
+    p_plt.add_argument("--analysis-cppipe", type=str, default="jump-5ch", help="Analysis .cppipe path or preset ('jump-5ch')")
+    p_plt.add_argument("--plate-id", type=str, default=None, help="Optional plate identifier override")
+    p_plt.add_argument("--channel-map", type=str, default=None, help="Optional mapping, e.g. 'DNA=1,ER=2,RNA=3,AGP=4,Mito=5'")
+    p_plt.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
+    p_plt.add_argument("--gpu", type=str, default="auto", help="'auto', 'cuda:0', 'cuda:1', or 'cpu' (pure C99)")
+    p_plt.add_argument("--streams", type=int, default=0, help="Concurrent CUDA streams (0 = auto-scale from free VRAM)")
+    p_plt.add_argument("--no-parquet", action="store_true", help="Skip writing Zstandard .parquet single-cell tables")
+    p_plt.add_argument("--keep-outlines", action="store_true", help="Keep OverlayOutlines / outline PNG SaveImages enabled")
+    p_plt.add_argument("--disable-image-quality", action="store_true", help="Disable MeasureImageQuality modules")
+    p_plt.add_argument("--stock", action="store_true", help="Run unpatched stock CellProfiler 4.2.8")
+
+    # 2. Run an existing `.cppipe` + `LoadData.csv`
     p_run = sub.add_parser("run", help="Run a CellProfiler 4.2.8 analysis .cppipe pipeline on a LoadData CSV.")
-    p_run.add_argument("--cppipe", type=Path, required=True, help="Path to CellProfiler .cppipe pipeline")
+    p_run.add_argument("--cppipe", type=str, default="jump-5ch", help="Path to .cppipe pipeline or preset ('jump-5ch')")
     p_run.add_argument("--load-data", type=Path, required=True, help="Path to LoadData CSV")
     p_run.add_argument("--output-dir", type=Path, required=True, help="Output directory for merged CSV/Parquet tables")
     p_run.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
@@ -94,14 +118,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_run.add_argument("--disable-image-quality", action="store_true", help="Disable MeasureImageQuality modules")
     p_run.add_argument("--stock", action="store_true", help="Run unpatched stock CellProfiler 4.2.8 shards for baseline comparison")
 
+    # 3. Illumination map-reduce
     p_ill = sub.add_parser("illum", help="Run multi-core map-reduce CellProfiler 4.2.8 illumination calculation.")
-    p_ill.add_argument("--cppipe", type=Path, required=True, help="Path to illumination .cppipe pipeline")
+    p_ill.add_argument("--cppipe", type=str, default="jump-5ch", help="Path to illumination .cppipe or preset ('jump-5ch')")
     p_ill.add_argument("--load-data", type=Path, required=True, help="Path to illumination LoadData CSV")
     p_ill.add_argument("--output-dir", type=Path, required=True, help="Output directory for .npy illumination functions")
     p_ill.add_argument("--channels", type=str, default="auto", help="Comma-separated channel names or 'auto'")
     p_ill.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
     p_ill.add_argument("--stock", action="store_true", help="Run unpatched stock CellProfiler 4.2.8")
 
+    # 4. Auto-generate LoadData CSVs from a folder of TIFFs
+    p_mld = sub.add_parser("make-load-data", help="Auto-generate CellProfiler LoadData CSVs from a raw TIFF directory.")
+    p_mld.add_argument("--input-dir", type=Path, required=True, help="Microscope TIFF directory")
+    p_mld.add_argument("--output-dir", type=Path, required=True, help="Directory to write load_data_illum.csv / load_data_with_illum.csv")
+    p_mld.add_argument("--illum-dir", type=Path, default=None, help="Optional illumination .npy directory for load_data_with_illum.csv")
+    p_mld.add_argument("--plate-id", type=str, default=None, help="Optional plate identifier override")
+    p_mld.add_argument("--channel-map", type=str, default=None, help="Optional mapping, e.g. 'DNA=1,ER=2,RNA=3,AGP=4,Mito=5'")
+    p_mld.add_argument("--no-jump-alias", action="store_true", help="Keep AGP column named OrigAGP instead of JUMP OrigWGPhalloidin")
+
+    # 5. Built-in public JUMP-CP benchmark (`--gpu cpu` + CUDA + optional Stock)
+    p_ben = sub.add_parser(
+        "benchmark",
+        help="Run public Broad JUMP-CP S3 benchmark comparing Accelerated CPU (--gpu cpu), CUDA, and optional Stock CP 4.2.8.",
+    )
+    p_ben.add_argument("--n-fovs", type=int, default=16, help="Number of public JUMP-CP FOVs to benchmark (1..1152)")
+    p_ben.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
+    p_ben.add_argument("--gpus", type=str, default="auto", help="Comma-separated GPU backends (e.g. 'cuda:0,cuda:1')")
+    p_ben.add_argument("--skip-stock", action="store_true", help="Skip slow stock CP 4.2.8 baseline (compare CUDA vs CPU-C99)")
+    p_ben.add_argument("--skip-illum-check", action="store_true", help="Skip illumination bit-exactness check")
+    p_ben.add_argument("--disable-image-quality", action="store_true", help="Disable MeasureImageQuality module")
+    p_ben.add_argument("--cache-dir", type=Path, default=None, help="Optional cache directory for downloaded S3 TIFFs")
+    p_ben.add_argument("--json-out", type=Path, default=None, help="Optional path to save JSON benchmark & parity receipt")
+
+    # 6. Verify parity
     p_par = sub.add_parser("verify-parity", help="Verify numerical parity between stock and accelerated CSV directories.")
     p_par.add_argument("--ref-dir", type=Path, required=True, help="Reference (stock CellProfiler) CSV output directory")
     p_par.add_argument("--test-dir", type=Path, required=True, help="Test (accelerated) CSV output directory")
@@ -109,10 +158,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_par.add_argument("--rel-tol", type=float, default=1e-4, help="Relative difference tolerance (default: 1e-4)")
     p_par.add_argument("--json-out", type=Path, default=None, help="Optional JSON parity receipt output path")
 
+    # 7. Compile
     p_cmp = sub.add_parser("compile", help="Pre-compile C99 container library and multi-arch CUDA fatbinary.")
     p_cmp.add_argument("--force", action="store_true", help="Force recompilation even if .so files are up-to-date")
     p_cmp.add_argument("--cpu-only", action="store_true", help="Compile only C99 container kernels (skip nvcc)")
 
+    # 8. Info
     sub.add_parser("info", help="Display detected CPU/RAM worker budget, NVIDIA GPUs, and nvcc targets.")
 
     args = parser.parse_args(argv)
@@ -124,9 +175,68 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = {"c99_so": str(c_so)}
         if not args.cpu_only:
             from .kernels.gpu_rpc_server import ensure_cuda_so
-            cu_so = ensure_cuda_so(force=args.force)
-            out["cuda_so"] = str(cu_so)
+            try:
+                cu_so = ensure_cuda_so(force=args.force)
+                out["cuda_so"] = str(cu_so)
+            except FileNotFoundError as exc:
+                out["cuda_so"] = None
+                out["note"] = str(exc)
         print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "make-load-data":
+        ill_csv, ana_csv, pid, roles, n_fovs = build_load_data_csvs(
+            input_dir=args.input_dir,
+            out_csv_dir=args.output_dir,
+            illum_dir=args.illum_dir,
+            plate_id=args.plate_id,
+            channel_map_spec=args.channel_map,
+            use_jump_wgphalloidin_alias=not args.no_jump_alias,
+        )
+        print(
+            json.dumps(
+                {
+                    "plate_id": pid,
+                    "channels": roles,
+                    "n_fovs": n_fovs,
+                    "load_data_illum_csv": str(ill_csv),
+                    "load_data_with_illum_csv": str(ana_csv) if ana_csv else None,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.cmd == "plate":
+        res = run_plate(
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
+            illum_cppipe=args.illum_cppipe,
+            analysis_cppipe=args.analysis_cppipe,
+            plate_id=args.plate_id,
+            channel_map=args.channel_map,
+            workers=args.workers,
+            gpu=args.gpu,
+            streams=args.streams,
+            accelerated=not args.stock,
+            write_parquet=not args.no_parquet,
+            disable_outlines=not args.keep_outlines,
+            disable_image_quality=args.disable_image_quality,
+        )
+        print(
+            json.dumps(
+                {
+                    "plate_id": res["plate_id"],
+                    "n_fovs": res["n_fovs"],
+                    "backend": res["analysis"]["backend"],
+                    "illum_wall_seconds": res["illumination"]["wall_seconds"],
+                    "analysis_wall_seconds": res["analysis"]["analysis_wall_seconds"],
+                    "end_to_end_wall_seconds": res["end_to_end_wall_seconds"],
+                    "receipt_path": str(Path(args.output_dir).resolve() / "cp4_cuda_plate_receipt.json"),
+                },
+                indent=2,
+            )
+        )
         return 0
 
     if args.cmd == "illum":
@@ -171,6 +281,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.cmd == "benchmark":
+        from .benchmark_suite import run_public_jump_benchmark
+        run_public_jump_benchmark(
+            n_fovs=args.n_fovs,
+            workers=args.workers,
+            gpus=args.gpus,
+            skip_stock=args.skip_stock,
+            skip_illum_check=args.skip_illum_check,
+            disable_image_quality=args.disable_image_quality,
+            cache_dir=args.cache_dir,
+            json_out=args.json_out,
+        )
+        return 0
+
     if args.cmd == "verify-parity":
         report = verify_csv_directories_parity(
             ref_dir=args.ref_dir,
@@ -179,7 +303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             rel_tol=args.rel_tol,
         )
         if args.json_out is not None:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.parent.mkdir(mkdir=True, exist_ok=True) if False else args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 1

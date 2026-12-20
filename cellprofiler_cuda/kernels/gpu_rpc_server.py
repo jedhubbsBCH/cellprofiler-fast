@@ -112,10 +112,27 @@ def detect_nvcc_gencodes(nvcc_bin: str) -> List[str]:
     return flags
 
 
+def _user_cache_dir() -> Path:
+    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "cellprofiler-cuda"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def resolve_cuda_so_target() -> Path:
+    """Return writable target path for `_cp_cuda_kernels.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
+    if CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
+        return CUDA_SO
+    if os.access(CP_ACCEL_DIR, os.W_OK):
+        return CUDA_SO
+    return _user_cache_dir() / "_cp_cuda_kernels.so"
+
+
 def ensure_cuda_so(force: bool = False) -> Path:
     """Compile multi-architecture _cp_cuda_kernels.so fatbinary on the host via nvcc."""
-    if not force and CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
-        return CUDA_SO
+    target_so = resolve_cuda_so_target()
+    if not force and target_so.is_file() and target_so.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
+        return target_so
 
     nvcc = find_nvcc()
     gencode_flags = detect_nvcc_gencodes(nvcc)
@@ -130,10 +147,12 @@ def ensure_cuda_so(force: bool = False) -> Path:
             inc_flags.append(f"-I{cand_inc}")
             break
 
-    tmp_so = CP_ACCEL_DIR / f"._cp_cuda_kernels_{os.getpid()}.so"
+    tmp_so = target_so.parent / f"._cp_cuda_kernels_{os.getpid()}.so"
     cmd = [
         nvcc,
         "-O3",
+        "--cudart",
+        "static",
         *gencode_flags,
         "--fmad=false",
         *inc_flags,
@@ -152,8 +171,8 @@ def ensure_cuda_so(force: bool = False) -> Path:
             f"CMD: {' '.join(cmd)}\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
-    os.replace(tmp_so, CUDA_SO)
-    return CUDA_SO
+    os.replace(tmp_so, target_so)
+    return target_so
 
 
 def load_cuda_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:

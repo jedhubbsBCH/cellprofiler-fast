@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import json
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -189,9 +190,14 @@ def verify_csv_directories_parity(
     if len(tasks) == 1:
         table_reports = [_compare_single_table(tasks[0])]
     else:
-        ctx = get_mp_context()
-        with cf.ProcessPoolExecutor(max_workers=min(len(tasks), 8), mp_context=ctx) as pool:
-            table_reports = list(pool.map(_compare_single_table, tasks))
+        main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+        if main_file and not str(main_file).startswith("<") and Path(str(main_file)).is_file():
+            ctx = get_mp_context()
+            with cf.ProcessPoolExecutor(max_workers=min(len(tasks), 8), mp_context=ctx) as pool:
+                table_reports = list(pool.map(_compare_single_table, tasks))
+        else:
+            with cf.ThreadPoolExecutor(max_workers=min(len(tasks), 8)) as tpool:
+                table_reports = list(tpool.map(_compare_single_table, tasks))
 
     total_cols = sum(int(r["n_numeric_columns"]) for r in table_reports)
     total_exact = sum(int(r.get("n_exact_zero_ulp_columns", 0)) for r in table_reports)

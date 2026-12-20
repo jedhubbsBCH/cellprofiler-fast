@@ -12,6 +12,8 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "CP_DOCKER_IMAGE",
+    "build_load_data_csvs",
+    "discover_plate_images",
     "ensure_cp_accel_so",
     "fast_correlation_threshold",
     "fast_correlation_threshold_exclude",
@@ -19,6 +21,8 @@ __all__ = [
     "prepare_runtime_cppipe",
     "run_analysis",
     "run_illumination",
+    "run_plate",
+    "run_public_jump_benchmark",
     "verify_csv_directories_parity",
 ]
 
@@ -27,6 +31,12 @@ def __getattr__(name: str) -> Any:
     if name == "verify_csv_directories_parity":
         from .parity import verify_csv_directories_parity
         return verify_csv_directories_parity
+    if name in ("build_load_data_csvs", "discover_plate_images"):
+        from . import discovery
+        return getattr(discovery, name)
+    if name == "run_public_jump_benchmark":
+        from .benchmark_suite import run_public_jump_benchmark
+        return run_public_jump_benchmark
     if name in ("fast_correlation_threshold", "fast_correlation_threshold_exclude"):
         from . import pycytominer_fast
         return getattr(pycytominer_fast, name)
@@ -37,6 +47,7 @@ def __getattr__(name: str) -> Any:
         "prepare_runtime_cppipe",
         "run_analysis",
         "run_illumination",
+        "run_plate",
     ):
         from . import runner
         return getattr(runner, name)

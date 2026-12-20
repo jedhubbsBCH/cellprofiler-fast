@@ -1,0 +1,4337 @@
+/* Exact C99 CPU acceleration kernels for CellProfiler 4.2.8.
+ *
+ * Compiled inside cellprofiler/cellprofiler:4.2.8 with:
+ *   gcc -O3 -march=native -mno-avx512f -ffp-contract=off -fno-math-errno -shared -fPIC \
+ *       -o _cp_kernels_cp428.so _cp_kernels.c -lm
+ *
+ * Notes:
+ *   - -mno-avx512f avoids a GCC 7.5.0 (Ubuntu 18.04 container) AVX-512 auto-vectorization
+ *     miscompilation on uint8_t max-reduction loops on Sapphire Rapids.
+ *   - -ffp-contract=off preserves exact IEEE-754 rounding without FMA contraction so
+ *     Zernike minimum-enclosing-circle boundary tests (r2 <= 1.0) match NumPy bit-exact.
+ *   - Never uses -ffast-math so IEEE-754 NaN/Inf/sign semantics are strictly preserved.
+ */
+#include <inttypes.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* --------------------------------------------------------------------------
+ * 1. MeasureColocalization: Costes orthogonal regression & masked Pearson
+ * -------------------------------------------------------------------------- */
+
+int costes_ortho_stats_f32(
+    const float *fi,
+    const float *si,
+    int64_t n,
+    double *out_stats /* [xvar, yvar, xmean, ymean, zvar, count] */
+) {
+    int64_t nz = 0;
+    double sx = 0.0, sy = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        float x = fi[k];
+        float y = si[k];
+        if ((x > 0.0f) || (y > 0.0f)) {
+            sx += (double)x;
+            sy += (double)y;
+            ++nz;
+        }
+    }
+    if (nz <= 1) {
+        out_stats[0] = NAN;
+        out_stats[1] = NAN;
+        out_stats[2] = (nz == 1) ? sx : NAN;
+        out_stats[3] = (nz == 1) ? sy : NAN;
+        out_stats[4] = NAN;
+        out_stats[5] = (double)nz;
+        return 0;
+    }
+    double mx = sx / (double)nz;
+    double my = sy / (double)nz;
+    double mz = mx + my;
+    double sxx = 0.0, syy = 0.0, szz = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        float x = fi[k];
+        float y = si[k];
+        if ((x > 0.0f) || (y > 0.0f)) {
+            double dx = (double)x - mx;
+            double dy = (double)y - my;
+            double dz = ((double)x + (double)y) - mz;
+            sxx += dx * dx;
+            syy += dy * dy;
+            szz += dz * dz;
+        }
+    }
+    double denom = (double)(nz - 1);
+    out_stats[0] = sxx / denom;
+    out_stats[1] = syy / denom;
+    out_stats[2] = mx;
+    out_stats[3] = my;
+    out_stats[4] = szz / denom;
+    out_stats[5] = (double)nz;
+    return 1;
+}
+
+int costes_ortho_stats_f64(
+    const double *fi,
+    const double *si,
+    int64_t n,
+    double *out_stats
+) {
+    int64_t nz = 0;
+    double sx = 0.0, sy = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        double x = fi[k];
+        double y = si[k];
+        if ((x > 0.0) || (y > 0.0)) {
+            sx += x;
+            sy += y;
+            ++nz;
+        }
+    }
+    if (nz <= 1) {
+        out_stats[0] = NAN;
+        out_stats[1] = NAN;
+        out_stats[2] = (nz == 1) ? sx : NAN;
+        out_stats[3] = (nz == 1) ? sy : NAN;
+        out_stats[4] = NAN;
+        out_stats[5] = (double)nz;
+        return 0;
+    }
+    double mx = sx / (double)nz;
+    double my = sy / (double)nz;
+    double mz = mx + my;
+    double sxx = 0.0, syy = 0.0, szz = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        double x = fi[k];
+        double y = si[k];
+        if ((x > 0.0) || (y > 0.0)) {
+            double dx = x - mx;
+            double dy = y - my;
+            double dz = (x + y) - mz;
+            sxx += dx * dx;
+            syy += dy * dy;
+            szz += dz * dz;
+        }
+    }
+    double denom = (double)(nz - 1);
+    out_stats[0] = sxx / denom;
+    out_stats[1] = syy / denom;
+    out_stats[2] = mx;
+    out_stats[3] = my;
+    out_stats[4] = szz / denom;
+    out_stats[5] = (double)nz;
+    return 1;
+}
+
+void costes_masked_pearson_f32(
+    const float *fi,
+    const float *si,
+    int64_t n,
+    double thr_fi,
+    double thr_si,
+    double mx0,
+    double my0,
+    int64_t *out_count,
+    double *out_r
+) {
+    int64_t cnt = 0;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    /* Match NumPy 1.24 float32_array < float64_scalar comparison semantics */
+    float t_fi = (float)thr_fi;
+    float t_si = (float)thr_si;
+    for (int64_t k = 0; k < n; ++k) {
+        float xf = fi[k];
+        float yf = si[k];
+        if ((xf < t_fi) || (yf < t_si)) {
+            double dx = (double)xf - mx0;
+            double dy = (double)yf - my0;
+            sx += dx;
+            sy += dy;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+            ++cnt;
+        }
+    }
+    *out_count = cnt;
+    if (cnt <= 2) {
+        *out_r = NAN;
+        return;
+    }
+    double inv_n = 1.0 / (double)cnt;
+    double vx = sxx - sx * sx * inv_n;
+    double vy = syy - sy * sy * inv_n;
+    double cov = sxy - sx * sy * inv_n;
+    if (vx <= 0.0 || vy <= 0.0) {
+        *out_r = NAN;
+        return;
+    }
+    *out_r = cov / sqrt(vx * vy);
+}
+
+void costes_masked_pearson_f64(
+    const double *fi,
+    const double *si,
+    int64_t n,
+    double thr_fi,
+    double thr_si,
+    double mx0,
+    double my0,
+    int64_t *out_count,
+    double *out_r
+) {
+    int64_t cnt = 0;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    for (int64_t k = 0; k < n; ++k) {
+        double x = fi[k];
+        double y = si[k];
+        if ((x < thr_fi) || (y < thr_si)) {
+            double dx = x - mx0;
+            double dy = y - my0;
+            sx += dx;
+            sy += dy;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+            ++cnt;
+        }
+    }
+    *out_count = cnt;
+    if (cnt <= 2) {
+        *out_r = NAN;
+        return;
+    }
+    double inv_n = 1.0 / (double)cnt;
+    double vx = sxx - sx * sx * inv_n;
+    double vy = syy - sy * sy * inv_n;
+    double cov = sxy - sx * sy * inv_n;
+    if (vx <= 0.0 || vy <= 0.0) {
+        *out_r = NAN;
+        return;
+    }
+    *out_r = cov / sqrt(vx * vy);
+}
+
+/* --------------------------------------------------------------------------
+ * 2. MeasureColocalization: RWC exact O(N) stable LSD Radix Sort dense ranks
+ * -------------------------------------------------------------------------- */
+
+static inline uint32_t f32_to_sortable_u32(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof(uint32_t));
+    if (u == 0x80000000u) u = 0u; /* normalize -0.0f -> +0.0f */
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+static inline uint64_t f64_to_sortable_u64(double v) {
+    uint64_t u;
+    memcpy(&u, &v, sizeof(uint64_t));
+    if (u == 0x8000000000000000ULL) u = 0ULL;
+    uint64_t mask = (u & 0x8000000000000000ULL) ? 0xFFFFFFFFFFFFFFFFULL : 0x8000000000000000ULL;
+    return u ^ mask;
+}
+
+/* Returns 0 on success, -1 if any NaN detected (caller falls back to np.lexsort), -2 on OOM. */
+int rwc_dense_ranks_f32(
+    const float *vals,
+    int64_t n,
+    int32_t *out_ranks,
+    int32_t *out_max_rank
+) {
+    if (n <= 0) {
+        *out_max_rank = 0;
+        return 0;
+    }
+    uint32_t *keys_a = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    uint32_t *keys_b = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    int32_t *idx_a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    int32_t *idx_b = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    if (!keys_a || !keys_b || !idx_a || !idx_b) {
+        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+        return -2;
+    }
+    int has_nan = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        float v = vals[i];
+        if (isnan(v)) {
+            has_nan = 1;
+            break;
+        }
+        keys_a[i] = f32_to_sortable_u32(v);
+        idx_a[i] = (int32_t)i;
+    }
+    if (has_nan) {
+        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+        return -1;
+    }
+
+    uint32_t hist[4][256];
+    memset(hist, 0, sizeof(hist));
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t k = keys_a[i];
+        hist[0][k & 0xFFu]++;
+        hist[1][(k >> 8) & 0xFFu]++;
+        hist[2][(k >> 16) & 0xFFu]++;
+        hist[3][(k >> 24) & 0xFFu]++;
+    }
+
+    uint32_t *src_k = keys_a, *dst_k = keys_b;
+    int32_t *src_i = idx_a, *dst_i = idx_b;
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = pass * 8;
+        int skip = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (hist[pass][b] == (uint32_t)n) {
+                skip = 1;
+                break;
+            }
+        }
+        if (skip) continue;
+        uint32_t offsets[256];
+        uint32_t acc = 0;
+        for (int b = 0; b < 256; ++b) {
+            offsets[b] = acc;
+            acc += hist[pass][b];
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            uint32_t k = src_k[i];
+            uint32_t bucket = (k >> shift) & 0xFFu;
+            uint32_t pos = offsets[bucket]++;
+            dst_k[pos] = k;
+            dst_i[pos] = src_i[i];
+        }
+        uint32_t *tk = src_k; src_k = dst_k; dst_k = tk;
+        int32_t *ti = src_i; src_i = dst_i; dst_i = ti;
+    }
+
+    int32_t rank = 0;
+    out_ranks[src_i[0]] = 0;
+    uint32_t prev = src_k[0];
+    for (int64_t t = 1; t < n; ++t) {
+        uint32_t cur = src_k[t];
+        if (cur != prev) {
+            ++rank;
+            prev = cur;
+        }
+        out_ranks[src_i[t]] = rank;
+    }
+    *out_max_rank = rank;
+
+    free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+    return 0;
+}
+
+int rwc_dense_ranks_f64(
+    const double *vals,
+    int64_t n,
+    int32_t *out_ranks,
+    int32_t *out_max_rank
+) {
+    if (n <= 0) {
+        *out_max_rank = 0;
+        return 0;
+    }
+    uint64_t *keys_a = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    uint64_t *keys_b = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    int32_t *idx_a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    int32_t *idx_b = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    if (!keys_a || !keys_b || !idx_a || !idx_b) {
+        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+        return -2;
+    }
+    int has_nan = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        double v = vals[i];
+        if (isnan(v)) {
+            has_nan = 1;
+            break;
+        }
+        keys_a[i] = f64_to_sortable_u64(v);
+        idx_a[i] = (int32_t)i;
+    }
+    if (has_nan) {
+        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+        return -1;
+    }
+
+    uint32_t hist[8][256];
+    memset(hist, 0, sizeof(hist));
+    for (int64_t i = 0; i < n; ++i) {
+        uint64_t k = keys_a[i];
+        for (int p = 0; p < 8; ++p) {
+            hist[p][(k >> (p * 8)) & 0xFFu]++;
+        }
+    }
+
+    uint64_t *src_k = keys_a, *dst_k = keys_b;
+    int32_t *src_i = idx_a, *dst_i = idx_b;
+    for (int pass = 0; pass < 8; ++pass) {
+        int shift = pass * 8;
+        int skip = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (hist[pass][b] == (uint32_t)n) {
+                skip = 1;
+                break;
+            }
+        }
+        if (skip) continue;
+        uint32_t offsets[256];
+        uint32_t acc = 0;
+        for (int b = 0; b < 256; ++b) {
+            offsets[b] = acc;
+            acc += hist[pass][b];
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            uint64_t k = src_k[i];
+            uint32_t bucket = (uint32_t)((k >> shift) & 0xFFu);
+            uint32_t pos = offsets[bucket]++;
+            dst_k[pos] = k;
+            dst_i[pos] = src_i[i];
+        }
+        uint64_t *tk = src_k; src_k = dst_k; dst_k = tk;
+        int32_t *ti = src_i; src_i = dst_i; dst_i = ti;
+    }
+
+    int32_t rank = 0;
+    out_ranks[src_i[0]] = 0;
+    uint64_t prev = src_k[0];
+    for (int64_t t = 1; t < n; ++t) {
+        uint64_t cur = src_k[t];
+        if (cur != prev) {
+            ++rank;
+            prev = cur;
+        }
+        out_ranks[src_i[t]] = rank;
+    }
+    *out_max_rank = rank;
+
+    free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 3. MeasureColocalization: Fused per-object metrics (Corr, Manders, RWC,
+ *    Overlap/K1/K2, Costes) in 2 linear passes with zero temporary copies.
+ * -------------------------------------------------------------------------- */
+
+#define DEFINE_COLOC_PAIR_OBJECTS(SUFFIX, T)                                   \
+int coloc_pair_objects_##SUFFIX(                                               \
+    const T *first_px,                                                         \
+    const T *second_px,                                                        \
+    const int32_t *labels,                                                     \
+    int64_t n_pix,                                                             \
+    int32_t n_obj,                                                             \
+    double thr_pct,                                                            \
+    int do_corr,                                                               \
+    int do_manders,                                                            \
+    int do_rwc,                                                                \
+    int do_overlap,                                                            \
+    int do_costes,                                                             \
+    const int32_t *rank1,                                                      \
+    const int32_t *rank2,                                                      \
+    int32_t R_rwc,                                                             \
+    double thr_fi_c,                                                           \
+    double thr_si_c,                                                           \
+    double *out_corr,                                                          \
+    double *out_m1,                                                            \
+    double *out_m2,                                                            \
+    double *out_rwc1,                                                          \
+    double *out_rwc2,                                                          \
+    double *out_overlap,                                                       \
+    double *out_k1,                                                            \
+    double *out_k2,                                                            \
+    double *out_c1,                                                            \
+    double *out_c2                                                             \
+) {                                                                            \
+    if (n_obj <= 0) return 0;                                                  \
+    int need_thr = (do_manders || do_rwc || do_overlap);                       \
+    int64_t *cnt = (int64_t *)calloc((size_t)n_obj, sizeof(int64_t));          \
+    double *sum1 = (double *)calloc((size_t)n_obj, sizeof(double));            \
+    double *sum2 = (double *)calloc((size_t)n_obj, sizeof(double));            \
+    T *max1 = (T *)malloc((size_t)n_obj * sizeof(T));                          \
+    T *max2 = (T *)malloc((size_t)n_obj * sizeof(T));                          \
+    double *ss1 = (double *)calloc((size_t)n_obj, sizeof(double));             \
+    double *ss2 = (double *)calloc((size_t)n_obj, sizeof(double));             \
+    double *s12 = (double *)calloc((size_t)n_obj, sizeof(double));             \
+    double *tot_f = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *tot_s = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *sum_f_ct = (double *)calloc((size_t)n_obj, sizeof(double));        \
+    double *sum_s_ct = (double *)calloc((size_t)n_obj, sizeof(double));        \
+    double *rwc_f = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *rwc_s = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *ov_ff = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *ov_ss = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *ov_fs = (double *)calloc((size_t)n_obj, sizeof(double));           \
+    double *tot_f_c = (double *)calloc((size_t)n_obj, sizeof(double));         \
+    double *tot_s_c = (double *)calloc((size_t)n_obj, sizeof(double));         \
+    double *sum_f_cc = (double *)calloc((size_t)n_obj, sizeof(double));        \
+    double *sum_s_cc = (double *)calloc((size_t)n_obj, sizeof(double));        \
+    if (!cnt || !sum1 || !sum2 || !max1 || !max2 || !ss1 || !ss2 || !s12 ||    \
+        !tot_f || !tot_s || !sum_f_ct || !sum_s_ct || !rwc_f || !rwc_s ||      \
+        !ov_ff || !ov_ss || !ov_fs || !tot_f_c || !tot_s_c || !sum_f_cc ||     \
+        !sum_s_cc) {                                                           \
+        free(cnt); free(sum1); free(sum2); free(max1); free(max2);             \
+        free(ss1); free(ss2); free(s12); free(tot_f); free(tot_s);             \
+        free(sum_f_ct); free(sum_s_ct); free(rwc_f); free(rwc_s);              \
+        free(ov_ff); free(ov_ss); free(ov_fs); free(tot_f_c); free(tot_s_c);   \
+        free(sum_f_cc); free(sum_s_cc);                                        \
+        return -1;                                                             \
+    }                                                                          \
+    for (int32_t l = 0; l < n_obj; ++l) {                                      \
+        max1[l] = (T)(-INFINITY);                                              \
+        max2[l] = (T)(-INFINITY);                                              \
+    }                                                                          \
+    /* Pass 1: count, mean, max per object */                                  \
+    for (int64_t k = 0; k < n_pix; ++k) {                                      \
+        int32_t l = labels[k] - 1;                                             \
+        if (l < 0 || l >= n_obj) continue;                                     \
+        T raw1 = first_px[k];                                                  \
+        T raw2 = second_px[k];                                                 \
+        double v1 = (double)raw1;                                              \
+        double v2 = (double)raw2;                                              \
+        cnt[l]++;                                                              \
+        sum1[l] += v1;                                                         \
+        sum2[l] += v2;                                                         \
+        if (raw1 > max1[l]) max1[l] = raw1;                                    \
+        if (raw2 > max2[l]) max2[l] = raw2;                                    \
+    }                                                                          \
+    /* Match NumPy 1.24 (thr/100) * scipy.ndimage.maximum(px) native dtype */  \
+    T thr_frac_t = (T)(thr_pct / 100.0);                                       \
+    for (int32_t l = 0; l < n_obj; ++l) {                                      \
+        if (cnt[l] > 0) {                                                      \
+            sum1[l] /= (double)cnt[l];                                         \
+            sum2[l] /= (double)cnt[l];                                         \
+            max1[l] = (T)(max1[l] * thr_frac_t); /* reuse max1 as tff */       \
+            max2[l] = (T)(max2[l] * thr_frac_t); /* reuse max2 as tss */       \
+        } else {                                                               \
+            sum1[l] = 0.0;                                                     \
+            sum2[l] = 0.0;                                                     \
+            max1[l] = (T)0;                                                    \
+            max2[l] = (T)0;                                                    \
+        }                                                                      \
+    }                                                                          \
+    /* Pass 2: all sums in one sequential sweep */                             \
+    int any_ct = 0;                                                            \
+    int any_fi_gt = 0, any_si_gt = 0, any_comb_c = 0;                          \
+    double inv_R = (R_rwc > 0) ? (1.0 / (double)R_rwc) : 0.0;                  \
+    for (int64_t k = 0; k < n_pix; ++k) {                                      \
+        int32_t l = labels[k] - 1;                                             \
+        if (l < 0 || l >= n_obj) continue;                                     \
+        T raw1 = first_px[k];                                                  \
+        T raw2 = second_px[k];                                                 \
+        double v1 = (double)raw1;                                              \
+        double v2 = (double)raw2;                                              \
+        if (do_corr) {                                                         \
+            double d1 = v1 - sum1[l];                                          \
+            double d2 = v2 - sum2[l];                                          \
+            ss1[l] += d1 * d1;                                                 \
+            ss2[l] += d2 * d2;                                                 \
+            s12[l] += d1 * d2;                                                 \
+        }                                                                      \
+        if (need_thr) {                                                        \
+            int a_ge = (raw1 >= max1[l]);                                      \
+            int b_ge = (raw2 >= max2[l]);                                      \
+            if (a_ge) tot_f[l] += v1;                                          \
+            if (b_ge) tot_s[l] += v2;                                          \
+            if (a_ge && b_ge) {                                                \
+                any_ct = 1;                                                    \
+                if (do_manders) {                                              \
+                    sum_f_ct[l] += v1;                                         \
+                    sum_s_ct[l] += v2;                                         \
+                }                                                              \
+                if (do_rwc) {                                                  \
+                    int32_t d_rank = rank1[k] - rank2[k];                      \
+                    if (d_rank < 0) d_rank = -d_rank;                          \
+                    double w = (double)(R_rwc - d_rank) * inv_R;               \
+                    rwc_f[l] += v1 * w;                                        \
+                    rwc_s[l] += v2 * w;                                        \
+                }                                                              \
+                if (do_overlap) {                                              \
+                    ov_ff[l] += v1 * v1;                                       \
+                    ov_ss[l] += v2 * v2;                                       \
+                    ov_fs[l] += v1 * v2;                                       \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+        if (do_costes) {                                                       \
+            /* Match NumPy 1.24 native-dtype scalar comparison semantics */    \
+            T t_fi_c = (T)thr_fi_c;                                            \
+            T t_si_c = (T)thr_si_c;                                            \
+            int f_gt = (raw1 > t_fi_c);                                        \
+            int s_gt = (raw2 > t_si_c);                                        \
+            if (f_gt) any_fi_gt = 1;                                           \
+            if (s_gt) any_si_gt = 1;                                           \
+            if (raw1 >= t_fi_c) tot_f_c[l] += v1;                              \
+            if (raw2 >= t_si_c) tot_s_c[l] += v2;                              \
+            if (f_gt && s_gt) {                                                \
+                any_comb_c = 1;                                                \
+                sum_f_cc[l] += v1;                                             \
+                sum_s_cc[l] += v2;                                             \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    /* Finalize per-object results matching CP 4.2.8 exact semantics */        \
+    for (int32_t l = 0; l < n_obj; ++l) {                                      \
+        if (do_corr) {                                                         \
+            if (cnt[l] == 0) {                                                 \
+                out_corr[l] = NAN;                                             \
+            } else {                                                           \
+                double denom = sqrt(ss1[l]) * sqrt(ss2[l]);                    \
+                out_corr[l] = s12[l] / denom;                                  \
+            }                                                                  \
+        }                                                                      \
+        if (do_manders) {                                                      \
+            if (any_ct) {                                                      \
+                out_m1[l] = sum_f_ct[l] / tot_f[l];                            \
+                out_m2[l] = sum_s_ct[l] / tot_s[l];                            \
+            } else {                                                           \
+                out_m1[l] = 0.0;                                               \
+                out_m2[l] = 0.0;                                               \
+            }                                                                  \
+        }                                                                      \
+        if (do_rwc) {                                                          \
+            if (any_ct) {                                                      \
+                out_rwc1[l] = rwc_f[l] / tot_f[l];                             \
+                out_rwc2[l] = rwc_s[l] / tot_s[l];                             \
+            } else {                                                           \
+                out_rwc1[l] = 0.0;                                             \
+                out_rwc2[l] = 0.0;                                             \
+            }                                                                  \
+        }                                                                      \
+        if (do_overlap) {                                                      \
+            if (any_ct) {                                                      \
+                double pdt = sqrt(ov_ff[l] * ov_ss[l]);                        \
+                out_overlap[l] = ov_fs[l] / pdt;                               \
+                out_k1[l] = ov_fs[l] / ov_ff[l];                               \
+                out_k2[l] = ov_fs[l] / ov_ss[l];                               \
+            } else {                                                           \
+                out_overlap[l] = 0.0;                                          \
+                out_k1[l] = 0.0;                                               \
+                out_k2[l] = 0.0;                                               \
+            }                                                                  \
+        }                                                                      \
+        if (do_costes) {                                                       \
+            if (any_comb_c) {                                                  \
+                double tf = any_fi_gt ? tot_f_c[l] : 0.0;                      \
+                double ts = any_si_gt ? tot_s_c[l] : 0.0;                      \
+                out_c1[l] = sum_f_cc[l] / tf;                                  \
+                out_c2[l] = sum_s_cc[l] / ts;                                  \
+            } else {                                                           \
+                out_c1[l] = 0.0;                                               \
+                out_c2[l] = 0.0;                                               \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    free(cnt); free(sum1); free(sum2); free(max1); free(max2);                 \
+    free(ss1); free(ss2); free(s12); free(tot_f); free(tot_s);                 \
+    free(sum_f_ct); free(sum_s_ct); free(rwc_f); free(rwc_s);                  \
+    free(ov_ff); free(ov_ss); free(ov_fs); free(tot_f_c); free(tot_s_c);       \
+    free(sum_f_cc); free(sum_s_cc);                                            \
+    return 0;                                                                  \
+}
+
+DEFINE_COLOC_PAIR_OBJECTS(f32, float)
+DEFINE_COLOC_PAIR_OBJECTS(f64, double)
+
+/* --------------------------------------------------------------------------
+ * 4. MeasureGranularity: Exact CSR bilinear upsample + per-object mean,
+ *    plus exact 4-connected disk(1) erosion & Vincent hybrid reconstruction.
+ * -------------------------------------------------------------------------- */
+
+/* Builds exact sparse CSR operator W (shape n_obj x (rec_h * rec_w)) matching:
+ *   i = row * (new_h_f - 1.0) / (H - 1.0)
+ *   j = col * (new_w_f - 1.0) / (W - 1.0)
+ *   rec_full = scipy.ndimage.map_coordinates(rec_sub, (i, j), order=1)
+ *   means = scipy.ndimage.mean(rec_full, labels, 1..n_obj)
+ *
+ * Call once with out_indices == NULL to get exact nnz into *out_nnz,
+ * then allocate out_indices[nnz], out_data[nnz] and call again to populate.
+ */
+int granularity_build_csr(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t rec_h,
+    int32_t rec_w,
+    double new_h_f,
+    double new_w_f,
+    int32_t n_obj,
+    int32_t *out_indptr,  /* length n_obj + 1 */
+    int32_t *out_indices, /* NULL on sizing pass, else length nnz */
+    double *out_data,     /* NULL on sizing pass, else length nnz */
+    int64_t *out_nnz
+) {
+    if (n_obj <= 0) {
+        if (out_indptr) out_indptr[0] = 0;
+        *out_nnz = 0;
+        return 0;
+    }
+    int64_t n_sub = (int64_t)rec_h * (int64_t)rec_w;
+    int64_t n_pix = (int64_t)H * (int64_t)W;
+
+    /* Precompute 1D bilinear indices and weights for rows and cols */
+    int32_t *ry0 = (int32_t *)malloc((size_t)H * sizeof(int32_t));
+    int32_t *ry1 = (int32_t *)malloc((size_t)H * sizeof(int32_t));
+    double *wy0 = (double *)malloc((size_t)H * sizeof(double));
+    double *wy1 = (double *)malloc((size_t)H * sizeof(double));
+    int32_t *cx0 = (int32_t *)malloc((size_t)W * sizeof(int32_t));
+    int32_t *cx1 = (int32_t *)malloc((size_t)W * sizeof(int32_t));
+    double *wx0 = (double *)malloc((size_t)W * sizeof(double));
+    double *wx1 = (double *)malloc((size_t)W * sizeof(double));
+
+    int64_t *obj_cnt = (int64_t *)calloc((size_t)n_obj, sizeof(int64_t));
+    int64_t *obj_off = (int64_t *)malloc((size_t)(n_obj + 1) * sizeof(int64_t));
+    if (!ry0 || !ry1 || !wy0 || !wy1 || !cx0 || !cx1 || !wx0 || !wx1 || !obj_cnt || !obj_off) {
+        free(ry0); free(ry1); free(wy0); free(wy1);
+        free(cx0); free(cx1); free(wx0); free(wx1);
+        free(obj_cnt); free(obj_off);
+        return -1;
+    }
+
+    double scale_y = (H > 1) ? ((new_h_f - 1.0) / (double)(H - 1)) : 0.0;
+    double scale_x = (W > 1) ? ((new_w_f - 1.0) / (double)(W - 1)) : 0.0;
+
+    for (int32_t r = 0; r < H; ++r) {
+        double fi = (double)r * scale_y;
+        if (fi < 0.0 || fi > (double)(rec_h - 1)) {
+            ry0[r] = -1; ry1[r] = -1; wy0[r] = 0.0; wy1[r] = 0.0;
+        } else if (rec_h == 1) {
+            ry0[r] = 0; ry1[r] = 0; wy0[r] = 1.0; wy1[r] = 0.0;
+        } else {
+            int32_t i0 = (int32_t)floor(fi);
+            double di = fi - (double)i0;
+            if (i0 >= rec_h - 1) {
+                i0 = rec_h - 2;
+                di = 1.0;
+            }
+            ry0[r] = i0;
+            ry1[r] = i0 + 1;
+            wy0[r] = 1.0 - di;
+            wy1[r] = di;
+        }
+    }
+    for (int32_t c = 0; c < W; ++c) {
+        double fj = (double)c * scale_x;
+        if (fj < 0.0 || fj > (double)(rec_w - 1)) {
+            cx0[c] = -1; cx1[c] = -1; wx0[c] = 0.0; wx1[c] = 0.0;
+        } else if (rec_w == 1) {
+            cx0[c] = 0; cx1[c] = 0; wx0[c] = 1.0; wx1[c] = 0.0;
+        } else {
+            int32_t j0 = (int32_t)floor(fj);
+            double dj = fj - (double)j0;
+            if (j0 >= rec_w - 1) {
+                j0 = rec_w - 2;
+                dj = 1.0;
+            }
+            cx0[c] = j0;
+            cx1[c] = j0 + 1;
+            wx0[c] = 1.0 - dj;
+            wx1[c] = dj;
+        }
+    }
+
+    int64_t total_fg = 0;
+    for (int64_t k = 0; k < n_pix; ++k) {
+        int32_t l = labels[k] - 1;
+        if (l >= 0 && l < n_obj) {
+            obj_cnt[l]++;
+            total_fg++;
+        }
+    }
+    obj_off[0] = 0;
+    for (int32_t l = 0; l < n_obj; ++l) {
+        obj_off[l + 1] = obj_off[l] + obj_cnt[l];
+    }
+
+    int32_t *px_r = (int32_t *)malloc((size_t)(total_fg > 0 ? total_fg : 1) * sizeof(int32_t));
+    int32_t *px_c = (int32_t *)malloc((size_t)(total_fg > 0 ? total_fg : 1) * sizeof(int32_t));
+    int64_t *cur_off = (int64_t *)malloc((size_t)n_obj * sizeof(int64_t));
+    double *acc = (double *)calloc((size_t)n_sub, sizeof(double));
+    int32_t *stamp = (int32_t *)calloc((size_t)n_sub, sizeof(int32_t));
+    int32_t *touched = (int32_t *)malloc((size_t)n_sub * sizeof(int32_t));
+    if (!px_r || !px_c || !cur_off || !acc || !stamp || !touched) {
+        free(ry0); free(ry1); free(wy0); free(wy1);
+        free(cx0); free(cx1); free(wx0); free(wx1);
+        free(obj_cnt); free(obj_off);
+        free(px_r); free(px_c); free(cur_off); free(acc); free(stamp); free(touched);
+        return -1;
+    }
+
+    memcpy(cur_off, obj_off, (size_t)n_obj * sizeof(int64_t));
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t l = lrow[c] - 1;
+            if (l >= 0 && l < n_obj) {
+                int64_t pos = cur_off[l]++;
+                px_r[pos] = r;
+                px_c[pos] = c;
+            }
+        }
+    }
+
+    int64_t nnz = 0;
+    if (out_indptr) out_indptr[0] = 0;
+
+    for (int32_t l = 0; l < n_obj; ++l) {
+        int32_t mark = l + 1;
+        int64_t start = obj_off[l];
+        int64_t end = obj_off[l + 1];
+        int32_t n_touch = 0;
+        for (int64_t p = start; p < end; ++p) {
+            int32_t r = px_r[p];
+            int32_t c = px_c[p];
+            int32_t i0 = ry0[r];
+            int32_t j0 = cx0[c];
+            if (i0 < 0 || j0 < 0) continue;
+            int32_t i1 = ry1[r];
+            int32_t j1 = cx1[c];
+            double a0 = wy0[r], a1 = wy1[r];
+            double b0 = wx0[c], b1 = wx1[c];
+            int32_t idxs[4] = {
+                i0 * rec_w + j0,
+                i0 * rec_w + j1,
+                i1 * rec_w + j0,
+                i1 * rec_w + j1
+            };
+            double ws[4] = { a0 * b0, a0 * b1, a1 * b0, a1 * b1 };
+            for (int q = 0; q < 4; ++q) {
+                if (ws[q] == 0.0) continue;
+                int32_t si = idxs[q];
+                if (stamp[si] != mark) {
+                    stamp[si] = mark;
+                    acc[si] = ws[q];
+                    touched[n_touch++] = si;
+                } else {
+                    acc[si] += ws[q];
+                }
+            }
+        }
+        if (out_indices && out_data && obj_cnt[l] > 0) {
+            double inv_area = 1.0 / (double)obj_cnt[l];
+            for (int32_t t = 0; t < n_touch; ++t) {
+                int32_t si = touched[t];
+                out_indices[nnz + t] = si;
+                out_data[nnz + t] = acc[si] * inv_area;
+            }
+        }
+        nnz += n_touch;
+        if (out_indptr) out_indptr[l + 1] = (int32_t)nnz;
+    }
+
+    *out_nnz = nnz;
+    free(ry0); free(ry1); free(wy0); free(wy1);
+    free(cx0); free(cx1); free(wx0); free(wx1);
+    free(obj_cnt); free(obj_off);
+    free(px_r); free(px_c); free(cur_off); free(acc); free(stamp); free(touched);
+    return 0;
+}
+
+void granularity_csr_matvec_f64(
+    int32_t n_obj,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *rec_flat,
+    const int32_t *areas,
+    double *out_means
+) {
+    for (int32_t l = 0; l < n_obj; ++l) {
+        if (areas[l] <= 0) {
+            out_means[l] = NAN;
+            continue;
+        }
+        double s = 0.0;
+        int32_t start = indptr[l];
+        int32_t end = indptr[l + 1];
+        for (int32_t k = start; k < end; ++k) {
+            s += data[k] * rec_flat[indices[k]];
+        }
+        out_means[l] = s;
+    }
+}
+
+void granularity_csr_matvec_f32(
+    int32_t n_obj,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const float *rec_flat,
+    const int32_t *areas,
+    double *out_means
+) {
+    for (int32_t l = 0; l < n_obj; ++l) {
+        if (areas[l] <= 0) {
+            out_means[l] = NAN;
+            continue;
+        }
+        double s = 0.0;
+        int32_t start = indptr[l];
+        int32_t end = indptr[l + 1];
+        for (int32_t k = start; k < end; ++k) {
+            s += data[k] * (double)rec_flat[indices[k]];
+        }
+        out_means[l] = s;
+    }
+}
+
+/* Exact 2D 4-connected (disk(1)) grayscale erosion matching skimage.morphology.erosion */
+void morph_erode_cross_f64(
+    const double *src,
+    int32_t H,
+    int32_t W,
+    double *dst
+) {
+    for (int32_t r = 0; r < H; ++r) {
+        int32_t r_up = (r > 0) ? (r - 1) : 0;
+        int32_t r_dn = (r + 1 < H) ? (r + 1) : (H - 1);
+        const double *row_c = src + (int64_t)r * W;
+        const double *row_u = src + (int64_t)r_up * W;
+        const double *row_d = src + (int64_t)r_dn * W;
+        double *out = dst + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            double v = row_c[c];
+            double vu = row_u[c];
+            double vd = row_d[c];
+            double vl = (c > 0) ? row_c[c - 1] : v;
+            double vr = (c + 1 < W) ? row_c[c + 1] : v;
+            if (vu < v) v = vu;
+            if (vd < v) v = vd;
+            if (vl < v) v = vl;
+            if (vr < v) v = vr;
+            out[c] = v;
+        }
+    }
+}
+
+/* Exact Vincent (1993) hybrid grayscale dilation reconstruction with 4-connected disk(1).
+ * Matches skimage.morphology.reconstruction(seed, mask, method='dilation', selem=disk(1)) bit-exact.
+ */
+int morph_reconstruct_cross_f64(
+    const double *seed,
+    const double *mask,
+    int32_t H,
+    int32_t W,
+    double *out
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    if (N <= 0) return 0;
+    memcpy(out, seed, (size_t)N * sizeof(double));
+    for (int64_t i = 0; i < N; ++i) {
+        if (out[i] > mask[i]) out[i] = mask[i];
+    }
+
+    /* 1. Raster scan (top-left -> bottom-right) */
+    for (int32_t r = 0; r < H; ++r) {
+        int64_t row = (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int64_t idx = row + c;
+            double v = out[idx];
+            if (r > 0) {
+                double u = out[idx - W];
+                if (u > v) v = u;
+            }
+            if (c > 0) {
+                double l = out[idx - 1];
+                if (l > v) v = l;
+            }
+            double m = mask[idx];
+            out[idx] = (v < m) ? v : m;
+        }
+    }
+
+    /* Ring buffer FIFO queue (capacity = next power of 2 >= 2*N) */
+    size_t qcap = 1024;
+    while (qcap < (size_t)(N + 16)) qcap <<= 1;
+    int32_t *queue = (int32_t *)malloc(qcap * sizeof(int32_t));
+    uint8_t *in_q = (uint8_t *)calloc((size_t)N, sizeof(uint8_t));
+    if (!queue || !in_q) {
+        free(queue); free(in_q);
+        return -1;
+    }
+    size_t qmask = qcap - 1;
+    size_t qhead = 0, qtail = 0;
+
+    /* 2. Anti-raster scan (bottom-right -> top-left) + enqueue active frontier */
+    for (int32_t r = H - 1; r >= 0; --r) {
+        int64_t row = (int64_t)r * W;
+        for (int32_t c = W - 1; c >= 0; --c) {
+            int64_t idx = row + c;
+            double v = out[idx];
+            if (r + 1 < H) {
+                double d = out[idx + W];
+                if (d > v) v = d;
+            }
+            if (c + 1 < W) {
+                double ri = out[idx + 1];
+                if (ri > v) v = ri;
+            }
+            double m = mask[idx];
+            if (v > m) v = m;
+            out[idx] = v;
+
+            int push = 0;
+            if (r + 1 < H) {
+                int64_t nb = idx + W;
+                if (out[nb] < v && out[nb] < mask[nb]) push = 1;
+            }
+            if (!push && c + 1 < W) {
+                int64_t nb = idx + 1;
+                if (out[nb] < v && out[nb] < mask[nb]) push = 1;
+            }
+            if (push) {
+                queue[qtail & qmask] = (int32_t)idx;
+                qtail++;
+                in_q[idx] = 1;
+            }
+        }
+    }
+
+    /* 3. FIFO propagation */
+    while (qhead != qtail) {
+        int32_t idx = queue[qhead & qmask];
+        qhead++;
+        in_q[idx] = 0;
+        double v = out[idx];
+        int32_t r = idx / W;
+        int32_t c = idx - r * W;
+
+        int32_t nbs[4];
+        int n_nb = 0;
+        if (r > 0) nbs[n_nb++] = idx - W;
+        if (r + 1 < H) nbs[n_nb++] = idx + W;
+        if (c > 0) nbs[n_nb++] = idx - 1;
+        if (c + 1 < W) nbs[n_nb++] = idx + 1;
+
+        for (int k = 0; k < n_nb; ++k) {
+            int32_t nb = nbs[k];
+            double onb = out[nb];
+            double mnb = mask[nb];
+            if (onb < v && onb < mnb) {
+                out[nb] = (v < mnb) ? v : mnb;
+                if (!in_q[nb]) {
+                    queue[qtail & qmask] = nb;
+                    qtail++;
+                    in_q[nb] = 1;
+                }
+            }
+        }
+    }
+
+    free(queue);
+    free(in_q);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 5. EnhanceOrSuppressFeatures: Exact 0-ULP disk(r) min/max filter using
+ *    1D van Herk / Gil-Werman per unique chord half-width (L1-resident).
+ * -------------------------------------------------------------------------- */
+
+static inline int32_t reflect_idx(int32_t i, int32_t N) {
+    if (N <= 1) return 0;
+    while (i < 0 || i >= N) {
+        if (i < 0) i = -i - 1;
+        if (i >= N) i = 2 * N - 1 - i;
+    }
+    return i;
+}
+
+static void van_herk_1d_f32(
+    const float *row_in,
+    int32_t W,
+    int32_t h, /* half-width; window size L = 2*h + 1 */
+    int is_max,
+    float *pad,    /* length >= W + 2*h + 2*L */
+    float *prefix, /* length >= W + 2*h + 2*L */
+    float *suffix, /* length >= W + 2*h + 2*L */
+    float *row_out
+) {
+    if (h == 0) {
+        memcpy(row_out, row_in, (size_t)W * sizeof(float));
+        return;
+    }
+    int32_t L = 2 * h + 1;
+    int32_t n_pad = W + 2 * h;
+    int32_t n_blk = ((n_pad + L - 1) / L) * L;
+    for (int32_t i = 0; i < h; ++i) {
+        pad[i] = row_in[reflect_idx(i - h, W)];
+    }
+    memcpy(pad + h, row_in, (size_t)W * sizeof(float));
+    for (int32_t i = 0; i < n_blk - (h + W); ++i) {
+        pad[h + W + i] = row_in[reflect_idx(W + i, W)];
+    }
+
+    if (!is_max) {
+        for (int32_t b = 0; b < n_blk; b += L) {
+            float acc = pad[b];
+            prefix[b] = acc;
+            for (int32_t k = 1; k < L; ++k) {
+                float v = pad[b + k];
+                if (v < acc) acc = v;
+                prefix[b + k] = acc;
+            }
+            acc = pad[b + L - 1];
+            suffix[b + L - 1] = acc;
+            for (int32_t k = L - 2; k >= 0; --k) {
+                float v = pad[b + k];
+                if (v < acc) acc = v;
+                suffix[b + k] = acc;
+            }
+        }
+        for (int32_t x = 0; x < W; ++x) {
+            float a = suffix[x];
+            float b = prefix[x + L - 1];
+            row_out[x] = (a < b) ? a : b;
+        }
+    } else {
+        for (int32_t b = 0; b < n_blk; b += L) {
+            float acc = pad[b];
+            prefix[b] = acc;
+            for (int32_t k = 1; k < L; ++k) {
+                float v = pad[b + k];
+                if (v > acc) acc = v;
+                prefix[b + k] = acc;
+            }
+            acc = pad[b + L - 1];
+            suffix[b + L - 1] = acc;
+            for (int32_t k = L - 2; k >= 0; --k) {
+                float v = pad[b + k];
+                if (v > acc) acc = v;
+                suffix[b + k] = acc;
+            }
+        }
+        for (int32_t x = 0; x < W; ++x) {
+            float a = suffix[x];
+            float b = prefix[x + L - 1];
+            row_out[x] = (a > b) ? a : b;
+        }
+    }
+}
+
+int disk_rank_filter_f32(
+    const float *src,
+    int32_t H,
+    int32_t W,
+    int32_t radius,
+    const int32_t *dx_by_dy, /* length 2*radius + 1 */
+    int is_max,
+    float *dst
+) {
+    int32_t K = 2 * radius + 1;
+    int32_t max_h = 0;
+    for (int32_t i = 0; i < K; ++i) {
+        if (dx_by_dy[i] > max_h) max_h = dx_by_dy[i];
+    }
+    int32_t max_L = 2 * max_h + 1;
+    size_t scratch_len = (size_t)(W + 2 * max_h + 2 * max_L);
+    float *pad = (float *)malloc(scratch_len * sizeof(float));
+    float *prefix = (float *)malloc(scratch_len * sizeof(float));
+    float *suffix = (float *)malloc(scratch_len * sizeof(float));
+    float *hrow = (float *)malloc((size_t)W * sizeof(float));
+    int32_t *u_dx = (int32_t *)malloc((size_t)K * sizeof(int32_t));
+    if (!pad || !prefix || !suffix || !hrow || !u_dx) {
+        free(pad); free(prefix); free(suffix); free(hrow); free(u_dx);
+        return -1;
+    }
+
+    int64_t N = (int64_t)H * (int64_t)W;
+    float init_val = is_max ? -INFINITY : INFINITY;
+    for (int64_t i = 0; i < N; ++i) dst[i] = init_val;
+
+    /* Extract unique non-negative dx values */
+    int32_t n_unique = 0;
+    for (int32_t i = 0; i < K; ++i) {
+        int32_t h = dx_by_dy[i];
+        if (h < 0) continue;
+        int found = 0;
+        for (int32_t u = 0; u < n_unique; ++u) {
+            if (u_dx[u] == h) { found = 1; break; }
+        }
+        if (!found) u_dx[n_unique++] = h;
+    }
+
+    int32_t *dys_for_u = (int32_t *)malloc((size_t)K * sizeof(int32_t));
+    if (!dys_for_u) {
+        free(pad); free(prefix); free(suffix); free(hrow); free(u_dx);
+        return -1;
+    }
+
+    for (int32_t u = 0; u < n_unique; ++u) {
+        int32_t h = u_dx[u];
+        int32_t n_dy = 0;
+        for (int32_t i = 0; i < K; ++i) {
+            if (dx_by_dy[i] == h) {
+                dys_for_u[n_dy++] = i - radius;
+            }
+        }
+        /* Loop over every source row index sy in [-radius, H + radius) */
+        for (int32_t sy = -radius; sy < H + radius; ++sy) {
+            /* Check if any ty = sy - dy lies in [0, H) */
+            int any_valid = 0;
+            for (int32_t d = 0; d < n_dy; ++d) {
+                int32_t ty = sy - dys_for_u[d];
+                if (ty >= 0 && ty < H) { any_valid = 1; break; }
+            }
+            if (!any_valid) continue;
+
+            int32_t ref_y = reflect_idx(sy, H);
+            van_herk_1d_f32(src + (int64_t)ref_y * W, W, h, is_max, pad, prefix, suffix, hrow);
+
+            if (!is_max) {
+                for (int32_t d = 0; d < n_dy; ++d) {
+                    int32_t ty = sy - dys_for_u[d];
+                    if (ty < 0 || ty >= H) continue;
+                    float *out_row = dst + (int64_t)ty * W;
+                    for (int32_t x = 0; x < W; ++x) {
+                        float v = hrow[x];
+                        if (v < out_row[x]) out_row[x] = v;
+                    }
+                }
+            } else {
+                for (int32_t d = 0; d < n_dy; ++d) {
+                    int32_t ty = sy - dys_for_u[d];
+                    if (ty < 0 || ty >= H) continue;
+                    float *out_row = dst + (int64_t)ty * W;
+                    for (int32_t x = 0; x < W; ++x) {
+                        float v = hrow[x];
+                        if (v > out_row[x]) out_row[x] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    free(dys_for_u);
+    free(pad); free(prefix); free(suffix); free(hrow); free(u_dx);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 6. MeasureTexture: Exact sparse-nonzero Haralick matching mahotas 1.4.18
+ * -------------------------------------------------------------------------- */
+
+static void compute_haralick_13_from_sparse(
+    const int32_t *cmat,
+    const int32_t *touched,
+    int32_t n_touch,
+    int32_t maxv,
+    int64_t T,
+    double *out13
+) {
+    double px[256];
+    double log2_px[256];
+    double px_plus_y[512];
+    double px_minus_y[256];
+
+    memset(px, 0, (size_t)maxv * sizeof(double));
+    memset(px_plus_y, 0, (size_t)(2 * maxv) * sizeof(double));
+    memset(px_minus_y, 0, (size_t)maxv * sizeof(double));
+
+    double dT = (double)T;
+    double f0_asm = 0.0;
+    double f4_idm = 0.0;
+    double f8_ent = 0.0;
+    double sum_ij_p = 0.0;
+
+    for (int32_t t = 0; t < n_touch; ++t) {
+        int32_t code = touched[t];
+        int32_t cnt = cmat[code];
+        if (cnt <= 0) continue;
+        int32_t i = code >> 8;
+        int32_t j = code & 0xFF;
+        /* Exact division (matches mahotas p = cmat / float(T)) so cnt == T gives p == 1.0 exactly */
+        double p = (double)cnt / dT;
+        px[i] += p;
+        px_plus_y[i + j] += p;
+        int32_t diff = i - j;
+        if (diff < 0) diff = -diff;
+        px_minus_y[diff] += p;
+
+        f0_asm += p * p;
+        f4_idm += p / (1.0 + (double)(diff * diff));
+        f8_ent -= p * log2(p);
+        sum_ij_p += (double)(i * j) * p;
+    }
+
+    double ux = 0.0, ux2 = 0.0, HX = 0.0;
+    for (int32_t i = 0; i < maxv; ++i) {
+        double pi = px[i];
+        if (pi > 0.0) {
+            ux += pi * (double)i;
+            ux2 += pi * (double)(i * i);
+            double l2 = log2(pi);
+            log2_px[i] = l2;
+            HX -= pi * l2;
+        } else {
+            log2_px[i] = 0.0;
+        }
+    }
+    double vx = ux2 - ux * ux;
+    double sx = (vx > 0.0) ? sqrt(vx) : 0.0;
+
+    double f1_con = 0.0;
+    double f10_dent = 0.0;
+    double sum_dm = 0.0, sum_dm2 = 0.0;
+    for (int32_t k = 0; k < maxv; ++k) {
+        double pk = px_minus_y[k];
+        sum_dm += pk;
+        sum_dm2 += pk * pk;
+        if (pk > 0.0) {
+            f1_con += (double)(k * k) * pk;
+            f10_dent -= pk * log2(pk);
+        }
+    }
+    double mean_dm = sum_dm / (double)maxv;
+    double f9_dvar = (sum_dm2 / (double)maxv) - mean_dm * mean_dm;
+
+    double f5_savg = 0.0, sum_tk2_p = 0.0, f7_sent = 0.0;
+    for (int32_t k = 0; k < 2 * maxv; ++k) {
+        double pk = px_plus_y[k];
+        if (pk > 0.0) {
+            f5_savg += (double)k * pk;
+            sum_tk2_p += (double)(k * k) * pk;
+            f7_sent -= pk * log2(pk);
+        }
+    }
+    double f6_svar = sum_tk2_p - f5_savg * f5_savg;
+
+    double HXY1 = 0.0;
+    for (int32_t t = 0; t < n_touch; ++t) {
+        int32_t code = touched[t];
+        int32_t cnt = cmat[code];
+        if (cnt <= 0) continue;
+        int32_t i = code >> 8;
+        int32_t j = code & 0xFF;
+        double p = (double)cnt / dT;
+        HXY1 -= p * (log2_px[i] + log2_px[j]);
+    }
+    /* For symmetric GLCM, px == py => HXY2 = -sum_{i,j} px[i]px[j] log2(px[i]px[j]) = 2 * HX */
+    double HXY2 = 2.0 * HX;
+
+    double f2_corr = (sx == 0.0) ? 1.0 : ((1.0 / sx / sx) * (sum_ij_p - ux * ux));
+    double f11_im1 = (HX == 0.0) ? (f8_ent - HXY1) : ((f8_ent - HXY1) / HX);
+    double arg12 = 1.0 - exp(-2.0 * (HXY2 - f8_ent));
+    double f12_im2 = (arg12 > 0.0) ? sqrt(arg12) : 0.0;
+
+    out13[0] = isfinite(f0_asm) ? f0_asm : 0.0;
+    out13[1] = isfinite(f1_con) ? f1_con : 0.0;
+    out13[2] = isfinite(f2_corr) ? f2_corr : 0.0;
+    out13[3] = isfinite(vx) ? vx : 0.0;
+    out13[4] = isfinite(f4_idm) ? f4_idm : 0.0;
+    out13[5] = isfinite(f5_savg) ? f5_savg : 0.0;
+    out13[6] = isfinite(f6_svar) ? f6_svar : 0.0;
+    out13[7] = isfinite(f7_sent) ? f7_sent : 0.0;
+    out13[8] = isfinite(f8_ent) ? f8_ent : 0.0;
+    out13[9] = isfinite(f9_dvar) ? f9_dvar : 0.0;
+    out13[10] = isfinite(f10_dent) ? f10_dent : 0.0;
+    out13[11] = isfinite(f11_im1) ? f11_im1 : 0.0;
+    out13[12] = isfinite(f12_im2) ? f12_im2 : 0.0;
+}
+
+/* Compute Haralick features for all unique objects across multiple scales at once.
+ * Uses foreground pixel CSR per object (avoiding wasted bounding-box scans on
+ * elongated neuronal morphologies) + branchless directed GLCM symmetrization.
+ * Output shape: (n_scales, 4, 13, n_unique) stored C-contiguous.
+ */
+int haralick_objects_2d_u8(
+    const uint8_t *img_u8,
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    const int32_t *unique_labels,
+    int32_t n_unique,
+    const int32_t *scales,
+    int32_t n_scales,
+    double *out_feats /* size = n_scales * 4 * 13 * n_unique */
+) {
+    if (n_unique <= 0 || n_scales <= 0) return 0;
+
+    int32_t *rev = (int32_t *)malloc((size_t)(max_label + 1) * sizeof(int32_t));
+    int32_t *obj_cnt = (int32_t *)calloc((size_t)n_unique, sizeof(int32_t));
+    int32_t *obj_off = (int32_t *)malloc((size_t)(n_unique + 1) * sizeof(int32_t));
+    uint8_t *obj_maxv = (uint8_t *)calloc((size_t)n_unique, sizeof(uint8_t));
+    int32_t *cmat = (int32_t *)calloc(65536, sizeof(int32_t));
+    int32_t *touched = (int32_t *)malloc(65536 * sizeof(int32_t));
+    if (!rev || !obj_cnt || !obj_off || !obj_maxv || !cmat || !touched) {
+        free(rev); free(obj_cnt); free(obj_off); free(obj_maxv); free(cmat); free(touched);
+        return -1;
+    }
+    for (int32_t i = 0; i <= max_label; ++i) rev[i] = -1;
+    for (int32_t u = 0; u < n_unique; ++u) rev[unique_labels[u]] = u;
+
+    int64_t total_nz = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        const uint8_t *irow = img_u8 + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = lrow[c];
+            if (lbl <= 0 || lbl > max_label) continue;
+            int32_t u = rev[lbl];
+            if (u < 0) continue;
+            uint8_t v = irow[c];
+            if (v > obj_maxv[u]) obj_maxv[u] = v;
+            if (v != 0) {
+                obj_cnt[u]++;
+                total_nz++;
+            }
+        }
+    }
+
+    obj_off[0] = 0;
+    for (int32_t u = 0; u < n_unique; ++u) {
+        obj_off[u + 1] = obj_off[u] + obj_cnt[u];
+    }
+
+    int32_t *px_r = (int32_t *)malloc((size_t)(total_nz > 0 ? total_nz : 1) * sizeof(int32_t));
+    int32_t *px_c = (int32_t *)malloc((size_t)(total_nz > 0 ? total_nz : 1) * sizeof(int32_t));
+    uint8_t *px_v = (uint8_t *)malloc((size_t)(total_nz > 0 ? total_nz : 1) * sizeof(uint8_t));
+    int32_t *cur = (int32_t *)malloc((size_t)n_unique * sizeof(int32_t));
+    if (!px_r || !px_c || !px_v || !cur) {
+        free(rev); free(obj_cnt); free(obj_off); free(obj_maxv); free(cmat); free(touched);
+        free(px_r); free(px_c); free(px_v); free(cur);
+        return -1;
+    }
+    memcpy(cur, obj_off, (size_t)n_unique * sizeof(int32_t));
+
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        const uint8_t *irow = img_u8 + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = lrow[c];
+            if (lbl <= 0 || lbl > max_label) continue;
+            uint8_t v = irow[c];
+            if (v == 0) continue;
+            int32_t u = rev[lbl];
+            if (u < 0) continue;
+            int32_t pos = cur[u]++;
+            px_r[pos] = r;
+            px_c[pos] = c;
+            px_v[pos] = v;
+        }
+    }
+
+    size_t total_out = (size_t)n_scales * 4 * 13 * (size_t)n_unique;
+    memset(out_feats, 0, total_out * sizeof(double));
+
+    for (int32_t u = 0; u < n_unique; ++u) {
+        int32_t lbl = unique_labels[u];
+        int32_t mv = (int32_t)obj_maxv[u];
+        int32_t p_start = obj_off[u];
+        int32_t p_end = obj_off[u + 1];
+        if (mv == 0 || p_end <= p_start) continue;
+        int32_t maxv = mv + 1;
+
+        for (int32_t si = 0; si < n_scales; ++si) {
+            int32_t d = scales[si];
+            const int32_t drs[4] = {0, d, d, d};
+            const int32_t dcs[4] = {d, d, 0, -d};
+            double tmp_feats[4][13];
+            int all_ok = 1;
+
+            for (int dir = 0; dir < 4; ++dir) {
+                int32_t dr = drs[dir];
+                int32_t dc = dcs[dir];
+                int32_t n_touch = 0;
+                int64_t T = 0;
+
+                for (int32_t p = p_start; p < p_end; ++p) {
+                    int32_t r2 = px_r[p] + dr;
+                    int32_t c2 = px_c[p] + dc;
+                    if (r2 >= H || c2 < 0 || c2 >= W) continue;
+                    int64_t idx2 = (int64_t)r2 * W + c2;
+                    if (labels[idx2] != lbl) continue;
+                    uint8_t b = img_u8[idx2];
+                    if (b == 0) continue;
+                    uint8_t a = px_v[p];
+                    int32_t c1_idx = ((int32_t)a << 8) | (int32_t)b;
+                    if (cmat[c1_idx] == 0) touched[n_touch++] = c1_idx;
+                    cmat[c1_idx]++;
+                    int32_t c2_idx = ((int32_t)b << 8) | (int32_t)a;
+                    if (cmat[c2_idx] == 0) touched[n_touch++] = c2_idx;
+                    cmat[c2_idx]++;
+                    T += 2;
+                }
+
+                if (T == 0) {
+                    all_ok = 0;
+                    for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+                    break;
+                }
+                compute_haralick_13_from_sparse(cmat, touched, n_touch, maxv, T, tmp_feats[dir]);
+                for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+            }
+
+            if (all_ok) {
+                for (int dir = 0; dir < 4; ++dir) {
+                    for (int f = 0; f < 13; ++f) {
+                        size_t idx = ((((size_t)si * 4 + (size_t)dir) * 13 + (size_t)f) * (size_t)n_unique) + (size_t)u;
+                        out_feats[idx] = tmp_feats[dir][f];
+                    }
+                }
+            }
+        }
+    }
+
+    free(rev); free(obj_cnt); free(obj_off); free(obj_maxv); free(cmat); free(touched);
+    free(px_r); free(px_c); free(px_v); free(cur);
+    return 0;
+}
+
+int haralick_image_2d_u8(
+    const uint8_t *img_u8,
+    int32_t H,
+    int32_t W,
+    const int32_t *scales,
+    int32_t n_scales,
+    double *out_feats /* shape (n_scales, 4, 13) */
+) {
+    uint8_t mv = 0;
+    int64_t N = (int64_t)H * (int64_t)W;
+    for (int64_t i = 0; i < N; ++i) {
+        if (img_u8[i] > mv) mv = img_u8[i];
+    }
+    int32_t maxv = (int32_t)mv + 1;
+    int32_t *cmat = (int32_t *)calloc(65536, sizeof(int32_t));
+    int32_t *touched = (int32_t *)malloc(65536 * sizeof(int32_t));
+    if (!cmat || !touched) {
+        free(cmat); free(touched);
+        return -1;
+    }
+
+    memset(out_feats, 0, (size_t)n_scales * 4 * 13 * sizeof(double));
+    for (int32_t si = 0; si < n_scales; ++si) {
+        int32_t d = scales[si];
+        const int32_t drs[4] = {0, d, d, d};
+        const int32_t dcs[4] = {d, d, 0, -d};
+        for (int dir = 0; dir < 4; ++dir) {
+            int32_t dr = drs[dir];
+            int32_t dc = dcs[dir];
+            int32_t r_start = 0;
+            int32_t r_end = H - dr;
+            int32_t c_start = (dc < 0) ? -dc : 0;
+            int32_t c_end = (dc > 0) ? (W - dc) : W;
+            /* Branchless directed accumulation (1 write per pixel pair) */
+            for (int32_t r = r_start; r < r_end; ++r) {
+                const uint8_t *ir1 = img_u8 + (int64_t)r * W;
+                const uint8_t *ir2 = img_u8 + (int64_t)(r + dr) * W;
+                for (int32_t c = c_start; c < c_end; ++c) {
+                    cmat[((int32_t)ir1[c] << 8) | (int32_t)ir2[c + dc]]++;
+                }
+            }
+            /* Symmetrize compact maxv x maxv block and collect nonzero entries */
+            int32_t n_touch = 0;
+            int64_t T = 0;
+            for (int32_t i = 0; i < maxv; ++i) {
+                int32_t base = i << 8;
+                int32_t diag = cmat[base | i];
+                if (diag > 0) {
+                    int32_t v = diag * 2;
+                    cmat[base | i] = v;
+                    touched[n_touch++] = base | i;
+                    T += v;
+                }
+                for (int32_t j = i + 1; j < maxv; ++j) {
+                    int32_t ij = base | j;
+                    int32_t ji = (j << 8) | i;
+                    int32_t s = cmat[ij] + cmat[ji];
+                    if (s > 0) {
+                        cmat[ij] = s;
+                        cmat[ji] = s;
+                        touched[n_touch++] = ij;
+                        touched[n_touch++] = ji;
+                        T += 2 * (int64_t)s;
+                    }
+                }
+            }
+            if (T > 0) {
+                compute_haralick_13_from_sparse(
+                    cmat, touched, n_touch, maxv, T,
+                    out_feats + ((size_t)si * 4 + (size_t)dir) * 13
+                );
+            }
+            for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+        }
+    }
+
+    free(cmat);
+    free(touched);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 7. MeasureObjectSizeShape: Fused zero-malloc Zernike scoring
+ *    Exact match to centrosome.zernike.construct_zernike_polynomials + score_zernike
+ * -------------------------------------------------------------------------- */
+
+int zernike_score_2d(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    const int32_t *rev_idx,   /* length max_label + 1, -1 if unused */
+    int32_t max_label,
+    const double *centers_yx, /* shape (n_obj, 2) */
+    const double *radii,      /* shape (n_obj,) */
+    int32_t n_obj,
+    const int32_t *zn,        /* shape (n_z,) */
+    const int32_t *zm,        /* shape (n_z,) */
+    const double *lut,        /* shape (n_z, lut_stride) */
+    int32_t lut_stride,
+    int32_t n_z,
+    double *out_scores        /* shape (n_obj, n_z) */
+) {
+    if (n_obj <= 0 || n_z <= 0) return 0;
+    int32_t m_max = 0;
+    for (int32_t i = 0; i < n_z; ++i) {
+        if (zm[i] > m_max) m_max = zm[i];
+    }
+    if (m_max > 64) return -1;
+
+    size_t sz = (size_t)n_obj * (size_t)n_z;
+    double *acc_re = (double *)calloc(sz, sizeof(double));
+    double *acc_im = (double *)calloc(sz, sizeof(double));
+    if (!acc_re || !acc_im) {
+        free(acc_re); free(acc_im);
+        return -1;
+    }
+
+    double zr[65], zi[65];
+    zr[0] = 1.0;
+    zi[0] = 0.0;
+
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *lrow = labels + (int64_t)y * W;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t lbl = lrow[x];
+            if (lbl <= 0 || lbl > max_label) continue;
+            int32_t oi = rev_idx[lbl];
+            if (oi < 0) continue;
+
+            double r = radii[oi];
+            double cy = centers_yx[2 * oi + 0];
+            double cx = centers_yx[2 * oi + 1];
+            double yn = ((double)y - cy) / r;
+            double xn = ((double)x - cx) / r;
+            double r2 = xn * xn + yn * yn;
+            if (r2 > 1.0) continue;
+
+            /* z = yn + i * xn; compute z^m for m = 1..m_max */
+            for (int32_t m = 1; m <= m_max; ++m) {
+                double pr = zr[m - 1];
+                double pi = zi[m - 1];
+                zr[m] = pr * yn - pi * xn;
+                zi[m] = pr * xn + pi * yn;
+            }
+
+            double *ore = acc_re + (size_t)oi * (size_t)n_z;
+            double *oim = acc_im + (size_t)oi * (size_t)n_z;
+            for (int32_t idx = 0; idx < n_z; ++idx) {
+                int32_t n = zn[idx];
+                int32_t m = zm[idx];
+                int32_t nk = (n - m) / 2 + 1;
+                const double *lrow_k = lut + (size_t)idx * (size_t)lut_stride;
+                double s = 0.0;
+                for (int32_t k = 0; k < nk; ++k) {
+                    s = s * r2 + lrow_k[k];
+                }
+                if (m == 0) {
+                    ore[idx] += s;
+                } else {
+                    ore[idx] += s * zr[m];
+                    oim[idx] += s * zi[m];
+                }
+            }
+        }
+    }
+
+    for (int32_t oi = 0; oi < n_obj; ++oi) {
+        double area = M_PI * radii[oi] * radii[oi];
+        double *ore = acc_re + (size_t)oi * (size_t)n_z;
+        double *oim = acc_im + (size_t)oi * (size_t)n_z;
+        double *dst = out_scores + (size_t)oi * (size_t)n_z;
+        for (int32_t idx = 0; idx < n_z; ++idx) {
+            dst[idx] = sqrt(ore[idx] * ore[idx] + oim[idx] * oim[idx]) / area;
+        }
+    }
+
+    free(acc_re);
+    free(acc_im);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 8. MeasureObjectIntensity: Per-compartment CSR grouping + fused 21-feature
+ *    extractor (including exact CP 4.2.8 Q25/Median/Q75/MAD & edge stats).
+ * -------------------------------------------------------------------------- */
+
+static inline void swap_f64(double *a, double *b) {
+    double t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/* 3-way Dutch-National-Flag quickselect: partitions arr[left..right] so arr[k]
+ * is the exact k-th smallest element (0-indexed), handles heavy ties in O(n).
+ */
+static void nth_3way_f64(double *arr, int32_t left, int32_t right, int32_t k) {
+    while (left < right) {
+        int32_t mid = left + ((right - left) >> 1);
+        if (arr[mid] < arr[left]) swap_f64(&arr[left], &arr[mid]);
+        if (arr[right] < arr[left]) swap_f64(&arr[left], &arr[right]);
+        if (arr[right] < arr[mid]) swap_f64(&arr[mid], &arr[right]);
+        double pivot = arr[mid];
+
+        int32_t lt = left, i = left, gt = right;
+        while (i <= gt) {
+            double v = arr[i];
+            if (v < pivot) {
+                swap_f64(&arr[lt], &arr[i]);
+                ++lt;
+                ++i;
+            } else if (v > pivot) {
+                swap_f64(&arr[i], &arr[gt]);
+                --gt;
+            } else {
+                ++i;
+            }
+        }
+        if (k < lt) {
+            right = lt - 1;
+        } else if (k > gt) {
+            left = gt + 1;
+        } else {
+            return;
+        }
+    }
+}
+
+static inline double cp_quantile_subrange(double *arr, int32_t left, int32_t right, int32_t n, double frac) {
+    double qidx = (double)n * frac;
+    int32_t qi = (int32_t)floor(qidx);
+    double qf = qidx - (double)qi;
+    if (qi >= n - 1) {
+        int32_t k = n - 1;
+        if (k >= left && k <= right) nth_3way_f64(arr, left, right, k);
+        return arr[k];
+    }
+    nth_3way_f64(arr, left, right, qi);
+    if (qf == 0.0) return arr[qi];
+    double v_next = arr[qi + 1];
+    for (int32_t j = qi + 2; j <= right; ++j) {
+        if (arr[j] < v_next) v_next = arr[j];
+    }
+    return arr[qi] * (1.0 - qf) + v_next * qf;
+}
+
+static inline double cpm_exact_median_f64(double *arr, int32_t n) {
+    if (n <= 0) return NAN;
+    int32_t mid_lo = (n - 1) / 2;
+    nth_3way_f64(arr, 0, n - 1, mid_lo);
+    if ((n & 1) == 1) {
+        return arr[mid_lo];
+    }
+    double v_hi = arr[mid_lo + 1];
+    for (int32_t j = mid_lo + 2; j < n; ++j) {
+        if (arr[j] < v_hi) v_hi = arr[j];
+    }
+    return 0.5 * (arr[mid_lo] + v_hi);
+}
+
+/* Build 2D inner-boundary mask (matching skimage.segmentation.find_boundaries(labels, mode='inner', connectivity=1))
+ * and group interior + edge pixel offsets by label (1..n_obj).
+ */
+int build_object_pixel_csr(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t n_obj,
+    int32_t *obj_indptr,   /* n_obj + 1 */
+    int32_t *obj_pix_idx,  /* NULL on count pass, else size total_obj */
+    int32_t *edge_indptr,  /* n_obj + 1 */
+    int32_t *edge_pix_idx, /* NULL on count pass, else size total_edge */
+    int64_t *out_totals    /* [total_obj, total_edge] */
+) {
+    if (n_obj <= 0) {
+        if (obj_indptr) obj_indptr[0] = 0;
+        if (edge_indptr) edge_indptr[0] = 0;
+        out_totals[0] = 0;
+        out_totals[1] = 0;
+        return 0;
+    }
+    int32_t *ocnt = (int32_t *)calloc((size_t)n_obj, sizeof(int32_t));
+    int32_t *ecnt = (int32_t *)calloc((size_t)n_obj, sizeof(int32_t));
+    if (!ocnt || !ecnt) { free(ocnt); free(ecnt); return -1; }
+
+    /* Note: skimage.segmentation.find_boundaries(labels.reshape(1, H, W), mode='inner')
+     * uses 1-connectivity (4-neighbors in 2D slice; border pixels of image are NOT boundary unless adjacent to a different label).
+     */
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *row = labels + (int64_t)r * W;
+        const int32_t *row_u = (r > 0) ? (row - W) : row;
+        const int32_t *row_d = (r + 1 < H) ? (row + W) : row;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = row[c];
+            if (lbl <= 0 || lbl > n_obj) continue;
+            ocnt[lbl - 1]++;
+            int is_edge = 0;
+            if (r > 0 && row_u[c] != lbl) is_edge = 1;
+            else if (r + 1 < H && row_d[c] != lbl) is_edge = 1;
+            else if (c > 0 && row[c - 1] != lbl) is_edge = 1;
+            else if (c + 1 < W && row[c + 1] != lbl) is_edge = 1;
+            if (is_edge) ecnt[lbl - 1]++;
+        }
+    }
+
+    int64_t tot_o = 0, tot_e = 0;
+    obj_indptr[0] = 0;
+    edge_indptr[0] = 0;
+    for (int32_t l = 0; l < n_obj; ++l) {
+        tot_o += ocnt[l];
+        tot_e += ecnt[l];
+        obj_indptr[l + 1] = (int32_t)tot_o;
+        edge_indptr[l + 1] = (int32_t)tot_e;
+    }
+    out_totals[0] = tot_o;
+    out_totals[1] = tot_e;
+
+    if (obj_pix_idx && edge_pix_idx) {
+        int32_t *ocur = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+        int32_t *ecur = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+        if (!ocur || !ecur) {
+            free(ocnt); free(ecnt); free(ocur); free(ecur);
+            return -1;
+        }
+        memcpy(ocur, obj_indptr, (size_t)n_obj * sizeof(int32_t));
+        memcpy(ecur, edge_indptr, (size_t)n_obj * sizeof(int32_t));
+        for (int32_t r = 0; r < H; ++r) {
+            const int32_t *row = labels + (int64_t)r * W;
+            const int32_t *row_u = (r > 0) ? (row - W) : row;
+            const int32_t *row_d = (r + 1 < H) ? (row + W) : row;
+            int32_t base = r * W;
+            for (int32_t c = 0; c < W; ++c) {
+                int32_t lbl = row[c];
+                if (lbl <= 0 || lbl > n_obj) continue;
+                int32_t l = lbl - 1;
+                int32_t pidx = base + c;
+                obj_pix_idx[ocur[l]++] = pidx;
+                int is_edge = 0;
+                if (r > 0 && row_u[c] != lbl) is_edge = 1;
+                else if (r + 1 < H && row_d[c] != lbl) is_edge = 1;
+                else if (c > 0 && row[c - 1] != lbl) is_edge = 1;
+                else if (c + 1 < W && row[c + 1] != lbl) is_edge = 1;
+                if (is_edge) edge_pix_idx[ecur[l]++] = pidx;
+            }
+        }
+        free(ocur);
+        free(ecur);
+    }
+
+    free(ocnt);
+    free(ecnt);
+    return 0;
+}
+
+/* Output layout: 19 arrays of length n_obj (z features are always 0 in 2D):
+ *   0: integrated, 1: mean, 2: std, 3: min, 4: max,
+ *   5: integrated_edge, 6: mean_edge, 7: std_edge, 8: min_edge, 9: max_edge,
+ *  10: mass_disp, 11: lower_q, 12: median, 13: mad, 14: upper_q,
+ *  15: cmi_x, 16: cmi_y, 17: max_x, 18: max_y
+ */
+#define DEFINE_MEASURE_INTENSITY_2D(SUFFIX, T)                                 \
+int measure_object_intensity_2d_##SUFFIX(                                      \
+    const T *img_flat,                                                         \
+    int32_t W,                                                                 \
+    int32_t n_obj,                                                             \
+    const int32_t *obj_indptr,                                                 \
+    const int32_t *obj_pix_idx,                                                \
+    const int32_t *edge_indptr,                                                \
+    const int32_t *edge_pix_idx,                                               \
+    double *out_mat /* shape (19, n_obj) */                                    \
+) {                                                                            \
+    if (n_obj <= 0) return 0;                                                  \
+    int32_t max_area = 0;                                                      \
+    for (int32_t l = 0; l < n_obj; ++l) {                                      \
+        int32_t a = obj_indptr[l + 1] - obj_indptr[l];                         \
+        if (a > max_area) max_area = a;                                        \
+    }                                                                          \
+    double *buf = (double *)malloc((size_t)(max_area > 0 ? max_area : 1) * sizeof(double)); \
+    double *mbuf = (double *)malloc((size_t)(max_area > 0 ? max_area : 1) * sizeof(double)); \
+    if (!buf || !mbuf) { free(buf); free(mbuf); return -1; }                   \
+    memset(out_mat, 0, (size_t)19 * (size_t)n_obj * sizeof(double));           \
+    int any_max_tie = 0;                                                       \
+    for (int32_t l = 0; l < n_obj; ++l) {                                      \
+        int32_t os = obj_indptr[l], oe = obj_indptr[l + 1];                    \
+        int32_t cnt = 0;                                                       \
+        double sum_v = 0.0, vmin = INFINITY, vmax = -INFINITY;                 \
+        double sum_x = 0.0, sum_y = 0.0, sum_ix = 0.0, sum_iy = 0.0;           \
+        int32_t best_x = 0, best_y = 0;                                        \
+        int32_t max_ties = 0;                                                  \
+        for (int32_t k = os; k < oe; ++k) {                                    \
+            int32_t pidx = obj_pix_idx[k];                                     \
+            double v = (double)img_flat[pidx];                                 \
+            if (!isfinite(v)) continue;                                        \
+            int32_t y = pidx / W;                                              \
+            int32_t x = pidx - y * W;                                          \
+            buf[cnt++] = v;                                                    \
+            sum_v += v;                                                        \
+            if (v < vmin) vmin = v;                                            \
+            if (v > vmax) { vmax = v; best_x = x; best_y = y; max_ties = 1; }  \
+            else if (v == vmax) { max_ties++; }                                \
+            sum_x += (double)x;                                                \
+            sum_y += (double)y;                                                \
+            sum_ix += (double)x * v;                                           \
+            sum_iy += (double)y * v;                                           \
+        }                                                                      \
+        if (max_ties > 1) any_max_tie = 1;                                     \
+        if (cnt > 0) {                                                         \
+            double mean_v = sum_v / (double)cnt;                               \
+            double ssq = 0.0;                                                  \
+            for (int32_t i = 0; i < cnt; ++i) {                                \
+                double d = buf[i] - mean_v;                                    \
+                ssq += d * d;                                                  \
+            }                                                                  \
+            double std_v = sqrt(ssq / (double)cnt);                            \
+            double cm_x = sum_x / (double)cnt;                                 \
+            double cm_y = sum_y / (double)cnt;                                 \
+            double cmi_x = sum_ix / sum_v;                                     \
+            double cmi_y = sum_iy / sum_v;                                     \
+            double dx = cm_x - cmi_x;                                          \
+            double dy = cm_y - cmi_y;                                          \
+            double med = cp_quantile_subrange(buf, 0, cnt - 1, cnt, 0.50);     \
+            int32_t qi50 = (int32_t)floor((double)cnt * 0.50);                 \
+            if (qi50 >= cnt) qi50 = cnt - 1;                                   \
+            int32_t ub25 = (qi50 > 0 && (int32_t)floor((double)cnt * 0.25) < qi50) ? qi50 : (cnt - 1); \
+            double q25 = cp_quantile_subrange(buf, 0, ub25, cnt, 0.25);        \
+            double q75 = cp_quantile_subrange(buf, qi50, cnt - 1, cnt, 0.75);  \
+            for (int32_t i = 0; i < cnt; ++i) mbuf[i] = fabs(buf[i] - med);    \
+            double mad = cp_quantile_subrange(mbuf, 0, cnt - 1, cnt, 0.50);                  \
+            out_mat[0 * n_obj + l] = sum_v;                                    \
+            out_mat[1 * n_obj + l] = mean_v;                                   \
+            out_mat[2 * n_obj + l] = std_v;                                    \
+            out_mat[3 * n_obj + l] = vmin;                                     \
+            out_mat[4 * n_obj + l] = vmax;                                     \
+            out_mat[10 * n_obj + l] = sqrt(dx * dx + dy * dy);                 \
+            out_mat[11 * n_obj + l] = q25;                                     \
+            out_mat[12 * n_obj + l] = med;                                     \
+            out_mat[13 * n_obj + l] = mad;                                     \
+            out_mat[14 * n_obj + l] = q75;                                     \
+            out_mat[15 * n_obj + l] = cmi_x;                                   \
+            out_mat[16 * n_obj + l] = cmi_y;                                   \
+            out_mat[17 * n_obj + l] = (double)best_x;                          \
+            out_mat[18 * n_obj + l] = (double)best_y;                          \
+        }                                                                      \
+        int32_t es = edge_indptr[l], ee = edge_indptr[l + 1];                  \
+        int32_t ecnt = 0;                                                      \
+        double esum = 0.0, emin = INFINITY, emax = -INFINITY;                  \
+        for (int32_t k = es; k < ee; ++k) {                                    \
+            double v = (double)img_flat[edge_pix_idx[k]];                      \
+            esum += v;                                                         \
+            if (v < emin) emin = v;                                            \
+            if (v > emax) emax = v;                                            \
+            ecnt++;                                                            \
+        }                                                                      \
+        if (ecnt > 0) {                                                        \
+            double emean = esum / (double)ecnt;                                \
+            double essq = 0.0;                                                 \
+            for (int32_t k = es; k < ee; ++k) {                                \
+                double d = (double)img_flat[edge_pix_idx[k]] - emean;          \
+                essq += d * d;                                                 \
+            }                                                                  \
+            out_mat[5 * n_obj + l] = esum;                                     \
+            out_mat[6 * n_obj + l] = emean;                                    \
+            out_mat[7 * n_obj + l] = sqrt(essq / (double)ecnt);                \
+            out_mat[8 * n_obj + l] = emin;                                     \
+            out_mat[9 * n_obj + l] = emax;                                     \
+        }                                                                      \
+    }                                                                          \
+    free(buf); free(mbuf);                                                     \
+    return any_max_tie;                                                        \
+}
+
+DEFINE_MEASURE_INTENSITY_2D(f32, float)
+DEFINE_MEASURE_INTENSITY_2D(f64, double)
+
+/* --------------------------------------------------------------------------
+ * 9. MeasureObjectIntensityDistribution: Fused histogram & 8-wedge accumulation
+ *    (Preserves centrosome EDT & maximum_position_of_labels tie-breaking 100%;
+ *     accumulates in native dtype T matching scipy.sparse.coo_matrix.toarray())
+ * -------------------------------------------------------------------------- */
+
+#define DEFINE_RADIAL_ACCUM(SUFFIX, T)                                         \
+void radial_dist_accum_##SUFFIX(                                               \
+    const T *img_flat,                                                         \
+    const int32_t *good_pix_idx,                                               \
+    const int32_t *good_obj_idx, /* 0..n_obj-1 */                              \
+    const int32_t *good_bin,     /* 0..n_bins_tot-1 */                         \
+    const int32_t *good_wedge,   /* 0..7 */                                    \
+    int64_t n_good,                                                            \
+    int32_t n_obj,                                                             \
+    int32_t n_bins_tot, /* bin_count + 1 */                                    \
+    T *out_hist,        /* shape (n_obj, n_bins_tot) */                        \
+    T *out_wedge        /* shape (n_bins_tot, n_obj, 8) */                     \
+) {                                                                            \
+    memset(out_hist, 0, (size_t)n_obj * (size_t)n_bins_tot * sizeof(T));       \
+    memset(out_wedge, 0, (size_t)n_bins_tot * (size_t)n_obj * 8 * sizeof(T));  \
+    for (int64_t k = 0; k < n_good; ++k) {                                     \
+        T v = img_flat[good_pix_idx[k]];                                       \
+        int32_t oi = good_obj_idx[k];                                          \
+        int32_t b = good_bin[k];                                               \
+        int32_t w = good_wedge[k];                                             \
+        out_hist[(size_t)oi * (size_t)n_bins_tot + (size_t)b] += v;            \
+        out_wedge[((size_t)b * (size_t)n_obj + (size_t)oi) * 8 + (size_t)w] += v; \
+    }                                                                          \
+}
+
+DEFINE_RADIAL_ACCUM(f32, float)
+DEFINE_RADIAL_ACCUM(f64, double)
+
+/* --------------------------------------------------------------------------
+ * 10. Fast 2D Label Primitives: centers_of_labels, maximum_position, outline,
+ *     color_labels, radial_geom_extract, and MeasureObjectNeighbors overlap
+ * -------------------------------------------------------------------------- */
+
+void centers_of_labels_2d_i32(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    double *out_cy, /* length max_label */
+    double *out_cx  /* length max_label */
+) {
+    if (max_label <= 0) return;
+    double *sy = (double *)calloc((size_t)max_label, sizeof(double));
+    double *sx = (double *)calloc((size_t)max_label, sizeof(double));
+    int64_t *cnt = (int64_t *)calloc((size_t)max_label, sizeof(int64_t));
+    if (!sy || !sx || !cnt) {
+        free(sy); free(sx); free(cnt);
+        for (int32_t i = 0; i < max_label; ++i) { out_cy[i] = NAN; out_cx[i] = NAN; }
+        return;
+    }
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *row = labels + (size_t)y * (size_t)W;
+        double yd = (double)y;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t l = row[x];
+            if (l > 0 && l <= max_label) {
+                int32_t idx = l - 1;
+                sy[idx] += yd;
+                sx[idx] += (double)x;
+                cnt[idx] += 1;
+            }
+        }
+    }
+    for (int32_t i = 0; i < max_label; ++i) {
+        if (cnt[i] > 0) {
+            double inv = 1.0 / (double)cnt[i];
+            out_cy[i] = sy[i] * inv;
+            out_cx[i] = sx[i] * inv;
+        } else {
+            out_cy[i] = NAN;
+            out_cx[i] = NAN;
+        }
+    }
+    free(sy); free(sx); free(cnt);
+}
+
+/* Exact match to scipy.ndimage.maximum_position(img, labels, 1..max_label):
+ * uses >= in C-order (last tied maximum pixel wins), returns (0, 0) for empty labels. */
+void maximum_position_2d_f64(
+    const double *img,
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    int32_t *out_y, /* length max_label */
+    int32_t *out_x  /* length max_label */
+) {
+    if (max_label <= 0) return;
+    double *best = (double *)malloc((size_t)max_label * sizeof(double));
+    uint8_t *seen = (uint8_t *)calloc((size_t)max_label, 1);
+    if (!best || !seen) {
+        free(best); free(seen);
+        memset(out_y, 0, (size_t)max_label * sizeof(int32_t));
+        memset(out_x, 0, (size_t)max_label * sizeof(int32_t));
+        return;
+    }
+    for (int32_t i = 0; i < max_label; ++i) {
+        best[i] = -INFINITY;
+        out_y[i] = 0;
+        out_x[i] = 0;
+    }
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *lrow = labels + (size_t)y * (size_t)W;
+        const double *irow = img + (size_t)y * (size_t)W;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t l = lrow[x];
+            if (l > 0 && l <= max_label) {
+                int32_t idx = l - 1;
+                double v = irow[x];
+                if (!seen[idx] || v >= best[idx]) {
+                    seen[idx] = 1;
+                    best[idx] = v;
+                    out_y[idx] = y;
+                    out_x[idx] = x;
+                }
+            }
+        }
+    }
+    free(best); free(seen);
+}
+
+/* Exact match to centrosome.outline.outline(labels) + per-label perimeter counts */
+void outline_2d_i32(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    int32_t *out_outline,    /* shape (H, W) */
+    int32_t *out_perimeters  /* optional, length max_label */
+) {
+    if (out_perimeters && max_label > 0) {
+        memset(out_perimeters, 0, (size_t)max_label * sizeof(int32_t));
+    }
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *row = labels + (size_t)y * (size_t)W;
+        const int32_t *row_u = (y > 0) ? (row - W) : NULL;
+        const int32_t *row_d = (y + 1 < H) ? (row + W) : NULL;
+        int32_t *orow = out_outline + (size_t)y * (size_t)W;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t l = row[x];
+            if (l == 0) {
+                orow[x] = 0;
+                continue;
+            }
+            int is_out = (y == 0 || y == H - 1 || x == 0 || x == W - 1);
+            if (!is_out) {
+                is_out = (row_u[x - 1] != l || row_u[x] != l || row_u[x + 1] != l ||
+                          row[x - 1]   != l ||                   row[x + 1]   != l ||
+                          row_d[x - 1] != l || row_d[x] != l || row_d[x + 1] != l);
+            }
+            if (is_out) {
+                orow[x] = l;
+                if (out_perimeters && l > 0 && l <= max_label) {
+                    out_perimeters[l - 1] += 1;
+                }
+            } else {
+                orow[x] = 0;
+            }
+        }
+    }
+}
+
+/* Fast 8-connected label graph coloring in C99 (proper coloring so no two 8-adjacent
+ * labels share a color; produces 0-ULP identical EDT & propagate results to centrosome). */
+int color_labels_2d_i32(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    int32_t *out_colors,    /* shape (H, W) */
+    int32_t *out_max_color
+) {
+    if (max_label <= 0) {
+        memset(out_colors, 0, (size_t)H * (size_t)W * sizeof(int32_t));
+        *out_max_color = 0;
+        return 0;
+    }
+    /* Build compact adjacency list using flat edge array with dynamic growth */
+    size_t cap_edges = (size_t)max_label * 12 + 64;
+    int32_t *eu = (int32_t *)malloc(cap_edges * sizeof(int32_t));
+    int32_t *ev = (int32_t *)malloc(cap_edges * sizeof(int32_t));
+    if (!eu || !ev) { free(eu); free(ev); return -1; }
+    size_t n_edges = 0;
+
+    /* Check forward 4 of 8 neighbors: (0,+1), (+1,-1), (+1,0), (+1,+1) */
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *row = labels + (size_t)y * (size_t)W;
+        const int32_t *row_d = (y + 1 < H) ? (row + W) : NULL;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t a = row[x];
+            if (a <= 0 || a > max_label) continue;
+            int32_t nbs[4] = {0, 0, 0, 0};
+            int k = 0;
+            if (x + 1 < W && row[x + 1] > 0 && row[x + 1] != a) nbs[k++] = row[x + 1];
+            if (row_d) {
+                if (x > 0 && row_d[x - 1] > 0 && row_d[x - 1] != a) nbs[k++] = row_d[x - 1];
+                if (row_d[x] > 0 && row_d[x] != a) nbs[k++] = row_d[x];
+                if (x + 1 < W && row_d[x + 1] > 0 && row_d[x + 1] != a) nbs[k++] = row_d[x + 1];
+            }
+            for (int j = 0; j < k; ++j) {
+                int32_t b = nbs[j];
+                if (b > max_label) continue;
+                if (n_edges + 2 >= cap_edges) {
+                    cap_edges *= 2;
+                    int32_t *eu2 = (int32_t *)realloc(eu, cap_edges * sizeof(int32_t));
+                    int32_t *ev2 = (int32_t *)realloc(ev, cap_edges * sizeof(int32_t));
+                    if (!eu2 || !ev2) { free(eu2 ? eu2 : eu); free(ev2 ? ev2 : ev); return -1; }
+                    eu = eu2; ev = ev2;
+                }
+                /* Quick local dedup against last pushed edge */
+                if (n_edges > 0 && eu[n_edges - 1] == a && ev[n_edges - 1] == b) continue;
+                eu[n_edges] = a; ev[n_edges] = b; ++n_edges;
+            }
+        }
+    }
+
+    int32_t *deg = (int32_t *)calloc((size_t)(max_label + 1), sizeof(int32_t));
+    int32_t *head = (int32_t *)malloc((size_t)(max_label + 2) * sizeof(int32_t));
+    int32_t *lcolor = (int32_t *)calloc((size_t)(max_label + 1), sizeof(int32_t));
+    if (!deg || !head || !lcolor) {
+        free(eu); free(ev); free(deg); free(head); free(lcolor); return -1;
+    }
+    for (size_t e = 0; e < n_edges; ++e) {
+        deg[eu[e]]++;
+        deg[ev[e]]++;
+    }
+    head[0] = 0;
+    for (int32_t i = 1; i <= max_label + 1; ++i) head[i] = head[i - 1] + deg[i - 1];
+    int32_t *adj = (int32_t *)malloc((size_t)(head[max_label + 1] + 1) * sizeof(int32_t));
+    int32_t *cur = (int32_t *)malloc((size_t)(max_label + 1) * sizeof(int32_t));
+    if (!adj || !cur) {
+        free(eu); free(ev); free(deg); free(head); free(lcolor); free(adj); free(cur); return -1;
+    }
+    memcpy(cur, head, (size_t)(max_label + 1) * sizeof(int32_t));
+    for (size_t e = 0; e < n_edges; ++e) {
+        adj[cur[eu[e]]++] = ev[e];
+        adj[cur[ev[e]]++] = eu[e];
+    }
+    free(eu); free(ev); free(deg); free(cur);
+
+    /* Greedy coloring (highest-first or sequential with used-color stamp) */
+    int32_t *used = (int32_t *)calloc((size_t)(max_label + 2), sizeof(int32_t));
+    if (!used) { free(head); free(lcolor); free(adj); return -1; }
+    int32_t max_c = 0;
+    for (int32_t u = 1; u <= max_label; ++u) {
+        int32_t s = head[u], e = head[u + 1];
+        for (int32_t p = s; p < e; ++p) {
+            int32_t c = lcolor[adj[p]];
+            if (c > 0) used[c] = u;
+        }
+        int32_t c = 1;
+        while (used[c] == u) ++c;
+        lcolor[u] = c;
+        if (c > max_c) max_c = c;
+    }
+    free(used); free(head); free(adj);
+
+    size_t n_pix = (size_t)H * (size_t)W;
+    for (size_t i = 0; i < n_pix; ++i) {
+        int32_t l = labels[i];
+        out_colors[i] = (l > 0 && l <= max_label) ? lcolor[l] : 0;
+    }
+    free(lcolor);
+    *out_max_color = max_c;
+    return 0;
+}
+
+/* Fused 1-pass RadialDistribution geometry extraction: replaces np.nonzero + 8 temp arrays */
+int64_t radial_geom_extract_2d(
+    const int32_t *labels,
+    const int32_t *cl,
+    const double *ic,
+    const double *jc,
+    const double *norm_dist,
+    const uint8_t *good_mask,
+    int32_t H,
+    int32_t W,
+    int32_t bin_count,
+    int32_t *out_pix_idx,
+    int32_t *out_obj_idx,
+    int32_t *out_bin,
+    int32_t *out_wedge
+) {
+    int64_t k = 0;
+    for (int32_t y = 0; y < H; ++y) {
+        size_t row_off = (size_t)y * (size_t)W;
+        for (int32_t x = 0; x < W; ++x) {
+            size_t pos = row_off + (size_t)x;
+            if (!good_mask[pos]) continue;
+            if (out_pix_idx != NULL) {
+                int32_t c_lbl = cl[pos] - 1;
+                double icy = ic[c_lbl];
+                double jcx = jc[c_lbl];
+                int32_t b = (int32_t)(norm_dist[pos] * (double)bin_count);
+                if (b > bin_count) b = bin_count;
+                int32_t im = (y > icy) ? 1 : 0;
+                int32_t jm = (x > jcx) ? 2 : 0;
+                int32_t am = (fabs((double)y - icy) > fabs((double)x - jcx)) ? 4 : 0;
+                out_pix_idx[k] = (int32_t)pos;
+                out_obj_idx[k] = labels[pos] - 1;
+                out_bin[k] = b;
+                out_wedge[k] = im + jm + am;
+            }
+            ++k;
+        }
+    }
+    return k;
+}
+
+/* Exact 0-ULP C99 kernel for MeasureObjectNeighbors (2D, distance <= 5):
+ * Computes exact neighbor_count, percent_touching numerator (pixel_count),
+ * and sorted deduplicated (first_obj, second_obj) relate edges in 1 pass. */
+int neighbors_overlap_2d_i32(
+    const int32_t *labels,
+    const int32_t *neighbor_labels,
+    const int32_t *outline,
+    int32_t H,
+    int32_t W,
+    int32_t nobjects,
+    int32_t nneighbors,
+    const int32_t *object_numbers, /* length n_obj_nums, values in 0..nobjects */
+    int32_t n_obj_nums,
+    int32_t neighbors_are_objects,
+    int32_t is_dist1_self,         /* 1 if distance==1 and neighbors_are_objects -> only outline can reach */
+    int32_t n_strel,
+    const int32_t *strel_dy,
+    const int32_t *strel_dx,
+    int32_t n_strel_t,
+    const int32_t *strel_t_dy,
+    const int32_t *strel_t_dx,
+    double *out_neighbor_counts,   /* length nobjects, zeroed by caller */
+    double *out_pixel_counts,      /* length nobjects, zeroed by caller */
+    int32_t max_edges,
+    int32_t *out_edge_first,
+    int32_t *out_edge_second,
+    int32_t *out_n_edges
+) {
+    if (nobjects <= 0 || nneighbors <= 0 || n_obj_nums <= 0) {
+        *out_n_edges = 0;
+        return 0;
+    }
+    /* Map 1-based label L -> compact active index 0..n_active-1 (-1 if not in object_numbers) */
+    int32_t *lbl_to_act = (int32_t *)malloc((size_t)(nobjects + 1) * sizeof(int32_t));
+    if (!lbl_to_act) return -1;
+    for (int32_t i = 0; i <= nobjects; ++i) lbl_to_act[i] = -1;
+    int32_t n_active = 0;
+    for (int32_t i = 0; i < n_obj_nums; ++i) {
+        int32_t l = object_numbers[i];
+        if (l > 0 && l <= nobjects && lbl_to_act[l] < 0) {
+            lbl_to_act[l] = n_active++;
+        }
+    }
+    if (n_active == 0) {
+        free(lbl_to_act);
+        *out_n_edges = 0;
+        return 0;
+    }
+
+    size_t row_words = (size_t)((nneighbors + 64) >> 6);
+    size_t adj_bytes = (size_t)n_active * row_words * sizeof(uint64_t);
+    if (adj_bytes > 64ULL * 1024ULL * 1024ULL) {
+        free(lbl_to_act);
+        return -2; /* Fallback to Python for ultra-dense >20k object FOV */
+    }
+    uint64_t *adj_bits = (uint64_t *)calloc((size_t)n_active * row_words, sizeof(uint64_t));
+    if (!adj_bits) {
+        free(lbl_to_act);
+        return -1;
+    }
+
+    for (int32_t y = 0; y < H; ++y) {
+        size_t yw = (size_t)y * (size_t)W;
+        const int32_t *lrow = labels + yw;
+        const int32_t *orow = outline + yw;
+        for (int32_t x = 0; x < W; ++x) {
+            int32_t L = lrow[x];
+            if (L <= 0 || L > nobjects) continue;
+            int32_t act = lbl_to_act[L];
+            if (act < 0) continue;
+
+            int is_out = (orow[x] == L);
+
+            /* 1. Neighbor count & edge detection via symmetric strel_disk(distance) */
+            if (!is_dist1_self || is_out) {
+                uint64_t *bits = adj_bits + (size_t)act * row_words;
+                for (int32_t k = 0; k < n_strel; ++k) {
+                    int32_t ny = y + strel_dy[k];
+                    int32_t nx = x + strel_dx[k];
+                    if ((uint32_t)ny >= (uint32_t)H || (uint32_t)nx >= (uint32_t)W) continue;
+                    int32_t N = neighbor_labels[(size_t)ny * (size_t)W + (size_t)nx];
+                    if (N > 0 && N <= nneighbors && (!neighbors_are_objects || N != L)) {
+                        bits[(size_t)N >> 6] |= (1ULL << (N & 63));
+                    }
+                }
+            }
+
+            /* 2. Touching outline pixel count via symmetric strel_disk(distance + 0.5) */
+            if (is_out) {
+                int hit = 0;
+                if (neighbors_are_objects) {
+                    for (int32_t k = 0; k < n_strel_t; ++k) {
+                        int32_t ny = y + strel_t_dy[k];
+                        int32_t nx = x + strel_t_dx[k];
+                        if ((uint32_t)ny >= (uint32_t)H || (uint32_t)nx >= (uint32_t)W) continue;
+                        int32_t v = labels[(size_t)ny * (size_t)W + (size_t)nx];
+                        if (v != 0 && v != L) { hit = 1; break; }
+                    }
+                } else {
+                    for (int32_t k = 0; k < n_strel_t; ++k) {
+                        int32_t ny = y + strel_t_dy[k];
+                        int32_t nx = x + strel_t_dx[k];
+                        if ((uint32_t)ny >= (uint32_t)H || (uint32_t)nx >= (uint32_t)W) continue;
+                        if (neighbor_labels[(size_t)ny * (size_t)W + (size_t)nx] != 0) { hit = 1; break; }
+                    }
+                }
+                if (hit) out_pixel_counts[L - 1] += 1.0;
+            }
+        }
+    }
+
+    /* Emit counts & sorted edges in exact object_numbers iteration order */
+    int32_t n_edges = 0;
+    for (int32_t i = 0; i < n_obj_nums; ++i) {
+        int32_t L = object_numbers[i];
+        if (L <= 0 || L > nobjects) continue;
+        int32_t act = lbl_to_act[L];
+        const uint64_t *bits = adj_bits + (size_t)act * row_words;
+        int32_t nc = 0;
+        for (size_t w = 0; w < row_words; ++w) {
+            uint64_t word = bits[w];
+            while (word) {
+                int bit = __builtin_ctzll(word);
+                int32_t N = (int32_t)(w * 64 + (size_t)bit);
+                if (N > 0 && N <= nneighbors) {
+                    ++nc;
+                    if (n_edges < max_edges) {
+                        out_edge_first[n_edges] = L;
+                        out_edge_second[n_edges] = N;
+                    }
+                    ++n_edges;
+                }
+                word &= (word - 1);
+            }
+        }
+        out_neighbor_counts[L - 1] = (double)nc;
+    }
+
+    free(adj_bits);
+    free(lbl_to_act);
+    *out_n_edges = n_edges;
+    return (n_edges <= max_edges) ? 0 : 1; /* 1 = caller should retry with larger edge buffer */
+}
+
+/* --------------------------------------------------------------------------
+ * 13. Round-3 Kernels:
+ *     - unique_pos_labels_i32 + haralick_build_obj_csr_2d / haralick_objects_csr_2d_u8
+ *     - propagate_zero_within_labels_2d / propagate_zero_mask_2d (exact 8-conn Dijkstra)
+ *     - smooth_with_noise_f64 / sum_of_entropies_prep_f64 (cached seed-0 Gaussian)
+ *     - edt_binary_2d_f64 (exact 2-pass Felzenszwalb-Huttenlocher 2D binary EDT)
+ *     - min_pos_diff_f32 (4-pass radix sort for skimage.filters.threshold_li tolerance)
+ *     - fill_holes_prep_2d_i32 (fast 4-conn background CC + graph builder for fill_labeled_holes)
+ *     - separable_conv2d_edge_norm_f64 (fused IdentifyPrimaryObjects.smooth_image)
+ *     - sizeshape_core_2d_i32 (MeasureObjectSizeShape moments, perimeter, Euler, EDT radii)
+ * -------------------------------------------------------------------------- */
+
+int32_t unique_pos_labels_i32(
+    const int32_t *labels,
+    int64_t N,
+    int32_t *out_unique,
+    int32_t max_out
+) {
+    int32_t max_lbl = 0;
+    for (int64_t i = 0; i < N; ++i) {
+        int32_t v = labels[i];
+        if (v < 0) return -1;
+        if (v > max_lbl) max_lbl = v;
+    }
+    if (max_lbl == 0) return 0;
+    if (max_lbl > 262144) return -2;
+    uint8_t *seen = (uint8_t *)calloc((size_t)(max_lbl + 1), sizeof(uint8_t));
+    if (!seen) return -1;
+    for (int64_t i = 0; i < N; ++i) {
+        int32_t v = labels[i];
+        if (v > 0) seen[v] = 1;
+    }
+    int32_t cnt = 0;
+    for (int32_t l = 1; l <= max_lbl; ++l) {
+        if (seen[l]) {
+            if (out_unique && cnt < max_out) out_unique[cnt] = l;
+            ++cnt;
+        }
+    }
+    free(seen);
+    return cnt;
+}
+
+int64_t haralick_build_obj_csr_2d(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t max_label,
+    const int32_t *unique_labels,
+    int32_t n_unique,
+    int32_t *out_obj_off, /* n_unique + 1 */
+    int32_t *out_px_r,    /* NULL on count pass, else total_fg */
+    int32_t *out_px_c     /* NULL on count pass, else total_fg */
+) {
+    if (n_unique <= 0) {
+        if (out_obj_off) out_obj_off[0] = 0;
+        return 0;
+    }
+    int32_t *rev = (int32_t *)malloc((size_t)(max_label + 1) * sizeof(int32_t));
+    int32_t *cnt = (int32_t *)calloc((size_t)n_unique, sizeof(int32_t));
+    if (!rev || !cnt) { free(rev); free(cnt); return -1; }
+    for (int32_t i = 0; i <= max_label; ++i) rev[i] = -1;
+    for (int32_t u = 0; u < n_unique; ++u) rev[unique_labels[u]] = u;
+
+    int64_t total_fg = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = lrow[c];
+            if (lbl <= 0 || lbl > max_label) continue;
+            int32_t u = rev[lbl];
+            if (u >= 0) {
+                cnt[u]++;
+                total_fg++;
+            }
+        }
+    }
+    out_obj_off[0] = 0;
+    for (int32_t u = 0; u < n_unique; ++u) {
+        out_obj_off[u + 1] = out_obj_off[u] + cnt[u];
+    }
+    if (out_px_r && out_px_c && total_fg > 0) {
+        int32_t *cur = (int32_t *)malloc((size_t)n_unique * sizeof(int32_t));
+        if (!cur) { free(rev); free(cnt); return -1; }
+        memcpy(cur, out_obj_off, (size_t)n_unique * sizeof(int32_t));
+        for (int32_t r = 0; r < H; ++r) {
+            const int32_t *lrow = labels + (int64_t)r * W;
+            for (int32_t c = 0; c < W; ++c) {
+                int32_t lbl = lrow[c];
+                if (lbl <= 0 || lbl > max_label) continue;
+                int32_t u = rev[lbl];
+                if (u >= 0) {
+                    int32_t pos = cur[u]++;
+                    out_px_r[pos] = r;
+                    out_px_c[pos] = c;
+                }
+            }
+        }
+        free(cur);
+    }
+    free(rev);
+    free(cnt);
+    return total_fg;
+}
+
+int haralick_objects_csr_2d_u8(
+    const uint8_t *img_u8,
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    const int32_t *unique_labels,
+    int32_t n_unique,
+    const int32_t *obj_off,
+    const int32_t *px_r,
+    const int32_t *px_c,
+    const int32_t *scales,
+    int32_t n_scales,
+    double *out_feats /* shape (n_scales, 4, 13, n_unique) */
+) {
+    if (n_unique <= 0 || n_scales <= 0) return 0;
+    int32_t *cmat = (int32_t *)calloc(65536, sizeof(int32_t));
+    int32_t *touched = (int32_t *)malloc(65536 * sizeof(int32_t));
+    if (!cmat || !touched) { free(cmat); free(touched); return -1; }
+
+    size_t total_out = (size_t)n_scales * 4 * 13 * (size_t)n_unique;
+    memset(out_feats, 0, total_out * sizeof(double));
+
+    for (int32_t u = 0; u < n_unique; ++u) {
+        int32_t lbl = unique_labels[u];
+        int32_t p_start = obj_off[u];
+        int32_t p_end = obj_off[u + 1];
+        if (p_end <= p_start) continue;
+
+        uint8_t mv = 0;
+        for (int32_t p = p_start; p < p_end; ++p) {
+            uint8_t v = img_u8[(int64_t)px_r[p] * W + px_c[p]];
+            if (v > mv) mv = v;
+        }
+        if (mv == 0) continue;
+        int32_t maxv = (int32_t)mv + 1;
+
+        for (int32_t si = 0; si < n_scales; ++si) {
+            int32_t d = scales[si];
+            const int32_t drs[4] = {0, d, d, d};
+            const int32_t dcs[4] = {d, d, 0, -d};
+            double tmp_feats[4][13];
+            int all_ok = 1;
+
+            for (int dir = 0; dir < 4; ++dir) {
+                int32_t dr = drs[dir];
+                int32_t dc = dcs[dir];
+                int32_t n_touch = 0;
+                int64_t T = 0;
+
+                for (int32_t p = p_start; p < p_end; ++p) {
+                    uint8_t a = img_u8[(int64_t)px_r[p] * W + px_c[p]];
+                    if (a == 0) continue;
+                    int32_t r2 = px_r[p] + dr;
+                    int32_t c2 = px_c[p] + dc;
+                    if (r2 >= H || c2 < 0 || c2 >= W) continue;
+                    int64_t idx2 = (int64_t)r2 * W + c2;
+                    if (labels[idx2] != lbl) continue;
+                    uint8_t b = img_u8[idx2];
+                    if (b == 0) continue;
+                    int32_t c1_idx = ((int32_t)a << 8) | (int32_t)b;
+                    if (cmat[c1_idx] == 0) touched[n_touch++] = c1_idx;
+                    cmat[c1_idx]++;
+                    int32_t c2_idx = ((int32_t)b << 8) | (int32_t)a;
+                    if (cmat[c2_idx] == 0) touched[n_touch++] = c2_idx;
+                    cmat[c2_idx]++;
+                    T += 2;
+                }
+
+                if (T == 0) {
+                    all_ok = 0;
+                    for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+                    break;
+                }
+                compute_haralick_13_from_sparse(cmat, touched, n_touch, maxv, T, tmp_feats[dir]);
+                for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+            }
+
+            if (all_ok) {
+                for (int dir = 0; dir < 4; ++dir) {
+                    for (int f = 0; f < 13; ++f) {
+                        size_t idx = ((((size_t)si * 4 + (size_t)dir) * 13 + (size_t)f) * (size_t)n_unique) + (size_t)u;
+                        out_feats[idx] = tmp_feats[dir][f];
+                    }
+                }
+            }
+        }
+    }
+    free(cmat);
+    free(touched);
+    return 0;
+}
+
+typedef struct {
+    double dist;
+    int32_t label;
+    int32_t y;
+    int32_t x;
+} PropNode;
+
+static inline int prop_node_less(PropNode a, PropNode b) {
+    if (a.dist != b.dist) return a.dist < b.dist;
+    if (a.label != b.label) return a.label < b.label;
+    if (a.y != b.y) return a.y < b.y;
+    return a.x < b.x;
+}
+
+static inline void prop_heap_push(PropNode *heap, int64_t *sz, PropNode val) {
+    int64_t i = (*sz)++;
+    while (i > 0) {
+        int64_t p = (i - 1) >> 1;
+        if (!prop_node_less(val, heap[p])) break;
+        heap[i] = heap[p];
+        i = p;
+    }
+    heap[i] = val;
+}
+
+static inline PropNode prop_heap_pop(PropNode *heap, int64_t *sz) {
+    PropNode res = heap[0];
+    int64_t n = --(*sz);
+    if (n > 0) {
+        PropNode last = heap[n];
+        int64_t i = 0;
+        for (;;) {
+            int64_t l = (i << 1) + 1;
+            if (l >= n) break;
+            int64_t r = l + 1;
+            int64_t best = (r < n && prop_node_less(heap[r], heap[l])) ? r : l;
+            if (!prop_node_less(heap[best], last)) break;
+            heap[i] = heap[best];
+            i = best;
+        }
+        heap[i] = last;
+    }
+    return res;
+}
+
+/* Exact 0-ULP replacement for the ncolors loop of centrosome.propagate(zeros, center_labels, cmask, 1)
+ * when center_object_name is None (each label L propagates strictly within labels == L).
+ */
+int propagate_zero_within_labels_2d(
+    const int32_t *labels,
+    const int32_t *seed_labels,
+    int32_t H,
+    int32_t W,
+    int32_t *out_cl,
+    double *out_dist
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    int64_t n_fg = 0;
+    for (int64_t i = 0; i < N; ++i) {
+        if (labels[i] > 0) ++n_fg;
+    }
+    memset(out_cl, 0, (size_t)N * sizeof(int32_t));
+    for (int64_t i = 0; i < N; ++i) {
+        out_dist[i] = (labels[i] > 0) ? -1.0 : 0.0;
+    }
+    if (n_fg == 0) return 0;
+
+    double *best_d = (double *)malloc((size_t)N * sizeof(double));
+    uint8_t *settled = (uint8_t *)calloc((size_t)N, sizeof(uint8_t));
+    int64_t heap_cap = n_fg * 3 + 16;
+    PropNode *heap = (PropNode *)malloc((size_t)heap_cap * sizeof(PropNode));
+    if (!best_d || !settled || !heap) {
+        free(best_d); free(settled); free(heap);
+        return -1;
+    }
+    for (int64_t i = 0; i < N; ++i) best_d[i] = INFINITY;
+
+    int64_t hsz = 0;
+    for (int32_t y = 0; y < H; ++y) {
+        int64_t base = (int64_t)y * W;
+        for (int32_t x = 0; x < W; ++x) {
+            int64_t idx = base + x;
+            int32_t sl = seed_labels[idx];
+            if (sl > 0 && labels[idx] == sl) {
+                best_d[idx] = 0.0;
+                out_cl[idx] = sl;
+                out_dist[idx] = 0.0;
+                PropNode nd = {0.0, sl, y, x};
+                prop_heap_push(heap, &hsz, nd);
+            }
+        }
+    }
+
+    const double SQRT2 = 1.41421356237309504880;
+    while (hsz > 0) {
+        PropNode cur = prop_heap_pop(heap, &hsz);
+        int64_t idx = (int64_t)cur.y * W + cur.x;
+        if (settled[idx]) continue;
+        settled[idx] = 1;
+        out_cl[idx] = cur.label;
+        out_dist[idx] = cur.dist;
+
+        for (int32_t dy = -1; dy <= 1; ++dy) {
+            int32_t ny = cur.y + dy;
+            if ((uint32_t)ny >= (uint32_t)H) continue;
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                if (dy == 0 && dx == 0) continue;
+                int32_t nx = cur.x + dx;
+                if ((uint32_t)nx >= (uint32_t)W) continue;
+                int64_t nidx = (int64_t)ny * W + nx;
+                if (settled[nidx] || labels[nidx] != cur.label) continue;
+                double ndist = cur.dist + ((dy != 0 && dx != 0) ? SQRT2 : 1.0);
+                if (ndist < best_d[nidx]) {
+                    best_d[nidx] = ndist;
+                    if (hsz >= heap_cap) {
+                        heap_cap *= 2;
+                        PropNode *nh = (PropNode *)realloc(heap, (size_t)heap_cap * sizeof(PropNode));
+                        if (!nh) { free(best_d); free(settled); free(heap); return -1; }
+                        heap = nh;
+                    }
+                    PropNode nxt = {ndist, cur.label, ny, nx};
+                    prop_heap_push(heap, &hsz, nxt);
+                }
+            }
+        }
+    }
+
+    free(best_d);
+    free(settled);
+    free(heap);
+    return 0;
+}
+
+/* Exact 0-ULP replacement for centrosome.propagate(zeros, seed_labels, mask, 1) */
+int propagate_zero_mask_2d(
+    const int32_t *seed_labels,
+    const uint8_t *mask,
+    int32_t H,
+    int32_t W,
+    int32_t *out_cl,
+    double *out_dist
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    int64_t n_fg = 0;
+    for (int64_t i = 0; i < N; ++i) {
+        if (mask[i]) ++n_fg;
+    }
+    memset(out_cl, 0, (size_t)N * sizeof(int32_t));
+    for (int64_t i = 0; i < N; ++i) {
+        out_dist[i] = (seed_labels[i] > 0) ? 0.0 : -1.0;
+        if (seed_labels[i] > 0) out_cl[i] = seed_labels[i];
+    }
+    if (n_fg == 0) return 0;
+
+    double *best_d = (double *)malloc((size_t)N * sizeof(double));
+    int32_t *best_l = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    uint8_t *settled = (uint8_t *)calloc((size_t)N, sizeof(uint8_t));
+    int64_t heap_cap = n_fg * 4 + 16;
+    PropNode *heap = (PropNode *)malloc((size_t)heap_cap * sizeof(PropNode));
+    if (!best_d || !best_l || !settled || !heap) {
+        free(best_d); free(best_l); free(settled); free(heap);
+        return -1;
+    }
+    for (int64_t i = 0; i < N; ++i) {
+        best_d[i] = INFINITY;
+        best_l[i] = INT32_MAX;
+    }
+
+    int64_t hsz = 0;
+    for (int32_t y = 0; y < H; ++y) {
+        int64_t base = (int64_t)y * W;
+        for (int32_t x = 0; x < W; ++x) {
+            int64_t idx = base + x;
+            int32_t sl = seed_labels[idx];
+            if (sl != 0 && mask[idx]) {
+                best_d[idx] = 0.0;
+                best_l[idx] = sl;
+                PropNode nd = {0.0, sl, y, x};
+                prop_heap_push(heap, &hsz, nd);
+            }
+        }
+    }
+
+    const double SQRT2 = 1.41421356237309504880;
+    while (hsz > 0) {
+        PropNode cur = prop_heap_pop(heap, &hsz);
+        int64_t idx = (int64_t)cur.y * W + cur.x;
+        if (settled[idx]) continue;
+        settled[idx] = 1;
+        out_cl[idx] = cur.label;
+        out_dist[idx] = cur.dist;
+
+        for (int32_t dy = -1; dy <= 1; ++dy) {
+            int32_t ny = cur.y + dy;
+            if ((uint32_t)ny >= (uint32_t)H) continue;
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                if (dy == 0 && dx == 0) continue;
+                int32_t nx = cur.x + dx;
+                if ((uint32_t)nx >= (uint32_t)W) continue;
+                int64_t nidx = (int64_t)ny * W + nx;
+                if (settled[nidx] || !mask[nidx]) continue;
+                double ndist = cur.dist + ((dy != 0 && dx != 0) ? SQRT2 : 1.0);
+                if (ndist < best_d[nidx] || (ndist == best_d[nidx] && cur.label < best_l[nidx])) {
+                    best_d[nidx] = ndist;
+                    best_l[nidx] = cur.label;
+                    if (hsz >= heap_cap) {
+                        heap_cap *= 2;
+                        PropNode *nh = (PropNode *)realloc(heap, (size_t)heap_cap * sizeof(PropNode));
+                        if (!nh) { free(best_d); free(best_l); free(settled); free(heap); return -1; }
+                        heap = nh;
+                    }
+                    PropNode nxt = {ndist, cur.label, ny, nx};
+                    prop_heap_push(heap, &hsz, nxt);
+                }
+            }
+        }
+    }
+    /* Match centrosome.propagate line 72: labels_out[labels > 0] = labels[labels > 0] */
+    for (int64_t i = 0; i < N; ++i) {
+        if (seed_labels[i] > 0) out_cl[i] = seed_labels[i];
+    }
+
+    free(best_d);
+    free(best_l);
+    free(settled);
+    free(heap);
+    return 0;
+}
+
+void smooth_with_noise_f64(
+    const double *image,
+    const double *r_noise,
+    int64_t N,
+    double delta,
+    double *out_result
+) {
+    for (int64_t i = 0; i < N; ++i) {
+        double c = image[i];
+        if (c < delta) c = delta;
+        else if (c > 1.0) c = 1.0;
+        double r = r_noise[i];
+        double v = exp2(log2(c + delta) * r + (1.0 - r) * log2(c));
+        if (v > 1.0) v = 1.0;
+        else if (v < 0.0) v = 0.0;
+        out_result[i] = v;
+    }
+}
+
+/* Single-pass preparation for centrosome.threshold.sum_of_entropies (bits = 8, delta = 1/256).
+ * Returns -1 if any NaN is encountered (fallback to stock Python).
+ */
+int sum_of_entropies_prep_f64(
+    const double *image,
+    const uint8_t *mask,
+    const uint8_t *binary_img,
+    const double *r_noise,
+    int64_t N,
+    double minval,
+    double *out_log_fg,
+    double *out_log_bg,
+    int64_t *out_counts, /* [n_fg, n_bg] */
+    double *out_bounds   /* [im_min, im_max] */
+) {
+    const double delta = 1.0 / 256.0;
+    double c_min = (minval < delta) ? delta : ((minval > 1.0) ? 1.0 : minval);
+    const double lc0_min = log2(c_min);
+    const double lc1_min = log2(c_min + delta);
+
+    double min_E = INFINITY;
+    double max_E = -INFINITY;
+    int64_t n_fg = 0, n_bg = 0;
+
+    for (int64_t i = 0; i < N; ++i) {
+        double x = image[i];
+        if (isnan(x)) return -1;
+        double lc0, lc1;
+        if (x <= minval) {
+            lc0 = lc0_min;
+            lc1 = lc1_min;
+        } else {
+            double c = (x < delta) ? delta : ((x > 1.0) ? 1.0 : x);
+            lc0 = log2(c);
+            lc1 = log2(c + delta);
+        }
+        double r = r_noise[i];
+        double E = lc1 * r + (1.0 - r) * lc0;
+        if (E < min_E) min_E = E;
+        if (E > max_E) max_E = E;
+        if (mask[i]) {
+            double lv = (E >= 0.0) ? 0.0 : E;
+            if (binary_img[i]) {
+                out_log_fg[n_fg++] = lv;
+            } else {
+                out_log_bg[n_bg++] = lv;
+            }
+        }
+    }
+    out_counts[0] = n_fg;
+    out_counts[1] = n_bg;
+    out_bounds[0] = (min_E >= 0.0) ? 1.0 : ((min_E < -1074.0) ? 0.0 : exp2(min_E));
+    out_bounds[1] = (max_E >= 0.0) ? 1.0 : ((max_E < -1074.0) ? 0.0 : exp2(max_E));
+    return 0;
+}
+
+/* Exact 0-ULP 2-pass Felzenszwalb-Huttenlocher 2D binary Euclidean Distance Transform.
+ * Returns -2 if no zero (background) pixel exists in mask (fallback to scipy).
+ */
+int edt_binary_2d_f64(
+    const uint8_t *mask,
+    int32_t H,
+    int32_t W,
+    double *out_edt
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    int has_zero = 0;
+    for (int64_t i = 0; i < N; ++i) {
+        if (mask[i] == 0) { has_zero = 1; break; }
+    }
+    if (!has_zero) return -2;
+
+    const int64_t INF_D2 = (int64_t)H * (int64_t)H + (int64_t)W * (int64_t)W + 1;
+    int64_t *g = (int64_t *)malloc((size_t)N * sizeof(int64_t));
+    int32_t *v = (int32_t *)malloc((size_t)(W + 1) * sizeof(int32_t));
+    double *z = (double *)malloc((size_t)(W + 2) * sizeof(double));
+    if (!g || !v || !z) { free(g); free(v); free(z); return -1; }
+
+    /* Pass 1: exact vertical 1D squared distance along columns */
+    for (int32_t x = 0; x < W; ++x) {
+        int64_t d = INF_D2;
+        for (int32_t y = 0; y < H; ++y) {
+            int64_t idx = (int64_t)y * W + x;
+            if (mask[idx] == 0) d = 0;
+            else if (d < INF_D2) d += 1;
+            g[idx] = (d >= INF_D2) ? INF_D2 : (d * d);
+        }
+        d = INF_D2;
+        for (int32_t y = H - 1; y >= 0; --y) {
+            int64_t idx = (int64_t)y * W + x;
+            if (mask[idx] == 0) d = 0;
+            else if (d < INF_D2) d += 1;
+            int64_t d2 = (d >= INF_D2) ? INF_D2 : (d * d);
+            if (d2 < g[idx]) g[idx] = d2;
+        }
+    }
+
+    /* Pass 2: lower envelope of parabolas along each row */
+    for (int32_t y = 0; y < H; ++y) {
+        const int64_t *grow = g + (int64_t)y * W;
+        double *orow = out_edt + (int64_t)y * W;
+        int32_t k = -1;
+        for (int32_t q = 0; q < W; ++q) {
+            if (grow[q] >= INF_D2) continue;
+            if (k < 0) {
+                k = 0;
+                v[0] = q;
+                z[0] = -1e30;
+                z[1] = 1e30;
+                continue;
+            }
+            double fq = (double)(grow[q] + (int64_t)q * (int64_t)q);
+            double s = 0.0;
+            while (k >= 0) {
+                int32_t vk = v[k];
+                double fvk = (double)(grow[vk] + (int64_t)vk * (int64_t)vk);
+                s = (fq - fvk) / (double)(2 * (q - vk));
+                if (s > z[k]) break;
+                --k;
+            }
+            ++k;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = 1e30;
+        }
+        int32_t cur = 0;
+        for (int32_t q = 0; q < W; ++q) {
+            if (mask[(int64_t)y * W + q] == 0) {
+                orow[q] = 0.0;
+                continue;
+            }
+            while (z[cur + 1] < (double)q) ++cur;
+            int64_t dx = (int64_t)q - (int64_t)v[cur];
+            orow[q] = sqrt((double)(dx * dx + grow[v[cur]]));
+        }
+    }
+
+    free(g);
+    free(v);
+    free(z);
+    return 0;
+}
+
+/* Exact 0-ULP 4-pass radix sort for np.min(np.diff(np.unique(arr_f32))) in threshold_li */
+int min_pos_diff_f32(
+    const float *vals,
+    int64_t N,
+    float *out_min_diff
+) {
+    if (N <= 1) return -1;
+    uint32_t *a = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    uint32_t *b = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    if (!a || !b) { free(a); free(b); return -1; }
+
+    for (int64_t i = 0; i < N; ++i) {
+        uint32_t bits;
+        memcpy(&bits, &vals[i], sizeof(uint32_t));
+        /* Canonicalize -0.0f -> +0.0f so duplicates coalesce identically to float == */
+        if (bits == 0x80000000u) bits = 0u;
+        a[i] = (bits & 0x80000000u) ? (~bits) : (bits ^ 0x80000000u);
+    }
+
+    int64_t hist[256];
+    uint32_t *src = a, *dst = b;
+    for (int shift = 0; shift < 32; shift += 8) {
+        memset(hist, 0, sizeof(hist));
+        for (int64_t i = 0; i < N; ++i) {
+            hist[(src[i] >> shift) & 0xFFu]++;
+        }
+        int64_t sum = 0;
+        for (int k = 0; k < 256; ++k) {
+            int64_t c = hist[k];
+            hist[k] = sum;
+            sum += c;
+        }
+        for (int64_t i = 0; i < N; ++i) {
+            uint32_t x = src[i];
+            dst[hist[(x >> shift) & 0xFFu]++] = x;
+        }
+        uint32_t *tmp = src; src = dst; dst = tmp;
+    }
+
+    float prev;
+    {
+        uint32_t u0 = src[0];
+        uint32_t b0 = (u0 & 0x80000000u) ? (u0 ^ 0x80000000u) : (~u0);
+        memcpy(&prev, &b0, sizeof(float));
+    }
+    float best = INFINITY;
+    int found = 0;
+    for (int64_t i = 1; i < N; ++i) {
+        if (src[i] == src[i - 1]) continue;
+        uint32_t ui = src[i];
+        uint32_t bi = (ui & 0x80000000u) ? (ui ^ 0x80000000u) : (~ui);
+        float cur;
+        memcpy(&cur, &bi, sizeof(float));
+        float df = cur - prev;
+        if (df > 0.0f && df < best) {
+            best = df;
+            found = 1;
+        }
+        prev = cur;
+    }
+    free(a);
+    free(b);
+    if (!found) return -2;
+    *out_min_diff = best;
+    return 0;
+}
+
+/* Fused separable 2D 1D-Gaussian + rank-1 edge normalization for IdentifyPrimaryObjects.smooth_image
+ * when mask is all-True (zero masked pixels). Matches scipy.ndimage.convolve1d(..., mode='constant').
+ */
+int separable_conv2d_edge_norm_f64(
+    const double *img,
+    int32_t H,
+    int32_t W,
+    const double *kernel, /* length 2*R + 1, symmetric */
+    int32_t R,
+    double *out_img
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    double *tmp = (double *)malloc((size_t)N * sizeof(double));
+    double *edge_r = (double *)malloc((size_t)H * sizeof(double));
+    double *edge_c = (double *)malloc((size_t)W * sizeof(double));
+    if (!tmp || !edge_r || !edge_c) { free(tmp); free(edge_r); free(edge_c); return -1; }
+
+    for (int32_t r = 0; r < H; ++r) {
+        double s = 0.0;
+        for (int32_t k = -R; k <= R; ++k) {
+            int32_t rr = r - k;
+            if (rr >= 0 && rr < H) s += kernel[k + R];
+        }
+        edge_r[r] = s;
+    }
+    for (int32_t c = 0; c < W; ++c) {
+        double s = 0.0;
+        for (int32_t k = -R; k <= R; ++k) {
+            int32_t cc = c - k;
+            if (cc >= 0 && cc < W) s += kernel[k + R];
+        }
+        edge_c[c] = s;
+    }
+
+    /* Axis 0 (vertical) */
+    for (int32_t r = 0; r < H; ++r) {
+        double *trow = tmp + (int64_t)r * W;
+        memset(trow, 0, (size_t)W * sizeof(double));
+        for (int32_t k = -R; k <= R; ++k) {
+            int32_t rr = r - k;
+            if (rr < 0 || rr >= H) continue;
+            double kv = kernel[k + R];
+            const double *srow = img + (int64_t)rr * W;
+            for (int32_t c = 0; c < W; ++c) {
+                trow[c] += srow[c] * kv;
+            }
+        }
+    }
+
+    /* Axis 1 (horizontal) + divide by (edge_r[r] * edge_c[c]) */
+    for (int32_t r = 0; r < H; ++r) {
+        const double *trow = tmp + (int64_t)r * W;
+        double *orow = out_img + (int64_t)r * W;
+        double er = edge_r[r];
+        for (int32_t c = 0; c < W; ++c) {
+            double acc = 0.0;
+            for (int32_t k = -R; k <= R; ++k) {
+                int32_t cc = c - k;
+                if (cc >= 0 && cc < W) {
+                    acc += trow[cc] * kernel[k + R];
+                }
+            }
+            orow[c] = acc / (er * edge_c[c]);
+        }
+    }
+
+    free(tmp);
+    free(edge_r);
+    free(edge_c);
+    return 0;
+}
+
+static int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t ua = *(const uint64_t *)a;
+    uint64_t ub = *(const uint64_t *)b;
+    return (ua > ub) - (ua < ub);
+}
+
+/* Fast C99 4-connected background CC + compact sorted edge list builder for fill_labeled_holes.
+ * Two-stage usage:
+ *   1) fill_holes_label_bg_2d_i32 labels 4-connected background into work[H*W] (lcount+2 .. lmax)
+ *      and counts raw boundary transitions so caller allocates edge buffers.
+ *   2) fill_holes_extract_graph_2d_i32 emits deduplicated sorted (i_arr, j_arr, fwd_idx, i_count,
+ *      is_not_hole, to_do) ready for centrosome._cpmorphology2.fill_labeled_holes_loop!
+ */
+int fill_holes_label_bg_2d_i32(
+    const int32_t *labels,
+    const uint8_t *mask_or_null,
+    int32_t H,
+    int32_t W,
+    int32_t lcount,
+    int32_t *out_work,     /* H * W */
+    int32_t *out_bg_count, /* count of 4-conn bg components */
+    int64_t *out_raw_transitions
+) {
+    int64_t N = (int64_t)H * (int64_t)W;
+    int32_t *q = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    if (!q) return -1;
+
+    for (int64_t i = 0; i < N; ++i) {
+        int32_t v = labels[i];
+        if (v != 0) {
+            out_work[i] = v;
+        } else if (!mask_or_null || mask_or_null[i]) {
+            out_work[i] = -1; /* unvisited background */
+        } else {
+            out_work[i] = 0;  /* masked-out background */
+        }
+    }
+
+    int32_t bg_id = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        for (int32_t c = 0; c < W; ++c) {
+            int64_t idx = (int64_t)r * W + c;
+            if (out_work[idx] != -1) continue;
+            ++bg_id;
+            int32_t lbl_val = lcount + 1 + bg_id;
+            out_work[idx] = lbl_val;
+            int64_t qh = 0, qt = 0;
+            q[qt++] = (int32_t)idx;
+            while (qh < qt) {
+                int32_t cur = q[qh++];
+                int32_t cy = cur / W;
+                int32_t cx = cur - cy * W;
+                if (cy > 0 && out_work[cur - W] == -1) { out_work[cur - W] = lbl_val; q[qt++] = cur - W; }
+                if (cy + 1 < H && out_work[cur + W] == -1) { out_work[cur + W] = lbl_val; q[qt++] = cur + W; }
+                if (cx > 0 && out_work[cur - 1] == -1) { out_work[cur - 1] = lbl_val; q[qt++] = cur - 1; }
+                if (cx + 1 < W && out_work[cur + 1] == -1) { out_work[cur + 1] = lbl_val; q[qt++] = cur + 1; }
+            }
+        }
+    }
+    free(q);
+
+    int64_t raw_tr = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *wrow = out_work + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t u = wrow[c];
+            if (r + 1 < H && wrow[c + W] != u) raw_tr += 2;
+            if (c + 1 < W && wrow[c + 1] != u) raw_tr += 2;
+        }
+    }
+    *out_bg_count = bg_id;
+    *out_raw_transitions = raw_tr;
+    return 0;
+}
+
+int fill_holes_extract_graph_2d_i32(
+    const int32_t *work,
+    int32_t H,
+    int32_t W,
+    int32_t lmax,
+    uint32_t *out_i,           /* capacity >= raw_transitions */
+    uint32_t *out_j,           /* capacity >= raw_transitions */
+    uint32_t *out_fwd_idx,     /* lmax + 1 */
+    uint32_t *out_i_count,     /* lmax + 1 */
+    uint8_t *out_is_not_hole,  /* lmax + 1 */
+    uint32_t *out_to_do,       /* lmax + 1 */
+    int64_t *out_n_edges,
+    int32_t *out_to_do_count
+) {
+    memset(out_i_count, 0, (size_t)(lmax + 1) * sizeof(uint32_t));
+    memset(out_is_not_hole, 0, (size_t)(lmax + 1) * sizeof(uint8_t));
+    memset(out_to_do, 0, (size_t)(lmax + 1) * sizeof(uint32_t));
+
+    /* Mark 4 image borders in is_not_hole and emit sorted unique to_do */
+    for (int32_t c = 0; c < W; ++c) {
+        int32_t u0 = work[c];
+        int32_t u1 = work[(int64_t)(H - 1) * W + c];
+        if (u0 != 0) out_is_not_hole[u0] = 1;
+        if (u1 != 0) out_is_not_hole[u1] = 1;
+    }
+    for (int32_t r = 0; r < H; ++r) {
+        int32_t u0 = work[(int64_t)r * W];
+        int32_t u1 = work[(int64_t)r * W + (W - 1)];
+        if (u0 != 0) out_is_not_hole[u0] = 1;
+        if (u1 != 0) out_is_not_hole[u1] = 1;
+    }
+    int32_t td_cnt = 0;
+    for (int32_t l = 1; l <= lmax; ++l) {
+        if (out_is_not_hole[l]) out_to_do[td_cnt++] = (uint32_t)l;
+    }
+    *out_to_do_count = td_cnt;
+
+    /* Collect symmetric 4-connected transitions as packed uint64 ((u << 32) | v), skipping inline run-duplicates */
+    int64_t cap = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *wrow = work + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t u = wrow[c];
+            if (r + 1 < H && wrow[c + W] != u) cap += 2;
+            if (c + 1 < W && wrow[c + 1] != u) cap += 2;
+        }
+    }
+    if (cap == 0) {
+        memset(out_fwd_idx, 0, (size_t)(lmax + 1) * sizeof(uint32_t));
+        *out_n_edges = 0;
+        return 0;
+    }
+
+    uint64_t *pairs = (uint64_t *)malloc((size_t)cap * sizeof(uint64_t));
+    if (!pairs) return -1;
+    int64_t m = 0;
+    uint64_t last_uv = UINT64_MAX;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *wrow = work + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            uint32_t u = (uint32_t)wrow[c];
+            if (r + 1 < H) {
+                uint32_t v = (uint32_t)wrow[c + W];
+                if (u != v) {
+                    uint64_t p1 = ((uint64_t)u << 32) | (uint64_t)v;
+                    if (p1 != last_uv) {
+                        pairs[m++] = p1;
+                        pairs[m++] = ((uint64_t)v << 32) | (uint64_t)u;
+                        last_uv = p1;
+                    }
+                }
+            }
+            if (c + 1 < W) {
+                uint32_t v = (uint32_t)wrow[c + 1];
+                if (u != v) {
+                    uint64_t p1 = ((uint64_t)u << 32) | (uint64_t)v;
+                    if (p1 != last_uv) {
+                        pairs[m++] = p1;
+                        pairs[m++] = ((uint64_t)v << 32) | (uint64_t)u;
+                        last_uv = p1;
+                    }
+                }
+            }
+        }
+    }
+
+    qsort(pairs, (size_t)m, sizeof(uint64_t), cmp_u64_asc);
+    int64_t u_edges = 0;
+    for (int64_t e = 0; e < m; ++e) {
+        if (e > 0 && pairs[e] == pairs[e - 1]) continue;
+        uint32_t u = (uint32_t)(pairs[e] >> 32);
+        uint32_t v = (uint32_t)(pairs[e] & 0xFFFFFFFFu);
+        out_i[u_edges] = u;
+        out_j[u_edges] = v;
+        if (u <= (uint32_t)lmax) out_i_count[u]++;
+        u_edges++;
+    }
+    free(pairs);
+
+    uint32_t pref = 0;
+    for (int32_t l = 0; l <= lmax; ++l) {
+        out_fwd_idx[l] = pref;
+        pref += out_i_count[l];
+    }
+    *out_n_edges = u_edges;
+    return 0;
+}
+
+typedef struct { int32_t x, y; } pt2i_t;
+
+static int cmp_pt2i(const void *a, const void *b) {
+    const pt2i_t *pa = (const pt2i_t *)a;
+    const pt2i_t *pb = (const pt2i_t *)b;
+    if (pa->x != pb->x) return (pa->x > pb->x) - (pa->x < pb->x);
+    return (pa->y > pb->y) - (pa->y < pb->y);
+}
+
+static inline int64_t cross_pt2i(pt2i_t o, pt2i_t a, pt2i_t b) {
+    return (int64_t)(a.x - o.x) * (int64_t)(b.y - o.y) - (int64_t)(a.y - o.y) * (int64_t)(b.x - o.x);
+}
+
+/* MeasureObjectSizeShape 2D non-Zernike core kernel (21 features per object):
+ * Out layout shape (21, n_obj) C-contiguous:
+ *   0: Area, 1: Perimeter, 2: MajorAxisLength, 3: MinorAxisLength,
+ *   4: Eccentricity, 5: Orientation (deg), 6: Center_X, 7: Center_Y,
+ *   8: BoundingBoxArea, 9: BoundingBoxMinimum_X, 10: BoundingBoxMaximum_X,
+ *  11: BoundingBoxMinimum_Y, 12: BoundingBoxMaximum_Y, 13: FormFactor,
+ *  14: Extent, 15: Compactness, 16: EulerNumber, 17: MaximumRadius,
+ *  18: MeanRadius, 19: MedianRadius, 20: ConvexArea.
+ */
+int sizeshape_core_2d_i32(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    const int32_t *indices, /* sorted unique positive labels, length n_obj */
+    int32_t n_obj,
+    double *out_feats       /* shape (21, n_obj) */
+) {
+    if (n_obj <= 0) return 0;
+    int32_t max_lbl = 0;
+    for (int32_t i = 0; i < n_obj; ++i) {
+        if (indices[i] > max_lbl) max_lbl = indices[i];
+    }
+    if (max_lbl <= 0) return -1;
+
+    int32_t *rev = (int32_t *)malloc((size_t)(max_lbl + 1) * sizeof(int32_t));
+    int64_t *cnt = (int64_t *)calloc((size_t)n_obj, sizeof(int64_t));
+    double *sum_r = (double *)calloc((size_t)n_obj, sizeof(double));
+    double *sum_c = (double *)calloc((size_t)n_obj, sizeof(double));
+    int32_t *min_r = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+    int32_t *max_r = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+    int32_t *min_c = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+    int32_t *max_c = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+    int32_t *off = (int32_t *)malloc((size_t)(n_obj + 1) * sizeof(int32_t));
+    if (!rev || !cnt || !sum_r || !sum_c || !min_r || !max_r || !min_c || !max_c || !off) {
+        free(rev); free(cnt); free(sum_r); free(sum_c);
+        free(min_r); free(max_r); free(min_c); free(max_c); free(off);
+        return -1;
+    }
+    for (int32_t l = 0; l <= max_lbl; ++l) rev[l] = -1;
+    for (int32_t u = 0; u < n_obj; ++u) {
+        rev[indices[u]] = u;
+        min_r[u] = H; max_r[u] = -1;
+        min_c[u] = W; max_c[u] = -1;
+    }
+
+    int64_t tot_px = 0;
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = lrow[c];
+            if (lbl <= 0 || lbl > max_lbl) continue;
+            int32_t u = rev[lbl];
+            if (u < 0) continue;
+            cnt[u]++;
+            tot_px++;
+            sum_r[u] += (double)r;
+            sum_c[u] += (double)c;
+            if (r < min_r[u]) min_r[u] = r;
+            if (r > max_r[u]) max_r[u] = r;
+            if (c < min_c[u]) min_c[u] = c;
+            if (c > max_c[u]) max_c[u] = c;
+        }
+    }
+
+    off[0] = 0;
+    int64_t max_pad_area = 16;
+    int32_t max_pad_w = 8;
+    int32_t max_bh = 4;
+    int32_t max_bw = 4;
+    int64_t max_obj_area = 16;
+    for (int32_t u = 0; u < n_obj; ++u) {
+        off[u + 1] = off[u] + (int32_t)cnt[u];
+        if (cnt[u] > 0) {
+            int32_t bh = max_r[u] - min_r[u] + 1;
+            int32_t bw = max_c[u] - min_c[u] + 1;
+            int32_t ph = bh + 2;
+            int32_t pw = bw + 2;
+            int64_t pa = (int64_t)ph * (int64_t)pw;
+            if (pa > max_pad_area) max_pad_area = pa;
+            if (pw > max_pad_w) max_pad_w = pw;
+            if (bh > max_bh) max_bh = bh;
+            if (bw > max_bw) max_bw = bw;
+            if (cnt[u] > max_obj_area) max_obj_area = cnt[u];
+        }
+    }
+
+    int32_t *px_r = (int32_t *)malloc((size_t)(tot_px > 0 ? tot_px : 1) * sizeof(int32_t));
+    int32_t *px_c = (int32_t *)malloc((size_t)(tot_px > 0 ? tot_px : 1) * sizeof(int32_t));
+    int32_t *cur_p = (int32_t *)malloc((size_t)n_obj * sizeof(int32_t));
+    uint8_t *pad_m = (uint8_t *)calloc((size_t)max_pad_area, sizeof(uint8_t));
+    uint8_t *bord_m = (uint8_t *)calloc((size_t)max_pad_area, sizeof(uint8_t));
+    int64_t *edt_g = (int64_t *)malloc((size_t)max_pad_area * sizeof(int64_t));
+    int32_t *edt_v = (int32_t *)malloc((size_t)(max_pad_w + 2) * sizeof(int32_t));
+    double *edt_z = (double *)malloc((size_t)(max_pad_w + 3) * sizeof(double));
+    double *dist_buf = (double *)malloc((size_t)max_obj_area * sizeof(double));
+    int32_t *row_cnt = (int32_t *)malloc((size_t)max_bh * sizeof(int32_t));
+    int32_t *col_cnt = (int32_t *)malloc((size_t)max_bw * sizeof(int32_t));
+    double *col_s1 = (double *)malloc((size_t)max_bw * sizeof(double));
+    int32_t *row_cmin = (int32_t *)malloc((size_t)max_bh * sizeof(int32_t));
+    int32_t *row_cmax = (int32_t *)malloc((size_t)max_bh * sizeof(int32_t));
+    pt2i_t *hull_pts = (pt2i_t *)malloc((size_t)(8 * max_bh + 16) * sizeof(pt2i_t));
+    pt2i_t *hull_out = (pt2i_t *)malloc((size_t)(16 * max_bh + 32) * sizeof(pt2i_t));
+    if (!px_r || !px_c || !cur_p || !pad_m || !bord_m || !edt_g || !edt_v || !edt_z || !dist_buf ||
+        !row_cnt || !col_cnt || !col_s1 || !row_cmin || !row_cmax || !hull_pts || !hull_out) {
+        free(rev); free(cnt); free(sum_r); free(sum_c);
+        free(min_r); free(max_r); free(min_c); free(max_c); free(off);
+        free(px_r); free(px_c); free(cur_p); free(pad_m); free(bord_m);
+        free(edt_g); free(edt_v); free(edt_z); free(dist_buf);
+        free(row_cnt); free(col_cnt); free(col_s1); free(row_cmin); free(row_cmax);
+        free(hull_pts); free(hull_out);
+        return -1;
+    }
+    memcpy(cur_p, off, (size_t)n_obj * sizeof(int32_t));
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *lrow = labels + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t lbl = lrow[c];
+            if (lbl <= 0 || lbl > max_lbl) continue;
+            int32_t u = rev[lbl];
+            if (u < 0) continue;
+            int32_t pos = cur_p[u]++;
+            px_r[pos] = r;
+            px_c[pos] = c;
+        }
+    }
+
+    double perim_w[50];
+    memset(perim_w, 0, sizeof(perim_w));
+    const double SQRT2 = 1.41421356237309504880;
+    const double HALF_1_SQRT2 = 0.5 * (1.0 + SQRT2);
+    perim_w[5] = perim_w[7] = perim_w[15] = perim_w[17] = perim_w[25] = perim_w[27] = 1.0;
+    perim_w[21] = perim_w[33] = SQRT2;
+    perim_w[13] = perim_w[23] = HALF_1_SQRT2;
+
+    static const int32_t EULER8[16] = {0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, 0, -1, 0};
+
+    memset(out_feats, 0, (size_t)21 * (size_t)n_obj * sizeof(double));
+
+    for (int32_t u = 0; u < n_obj; ++u) {
+        int64_t area_i = cnt[u];
+        if (area_i <= 0) continue;
+        double area = (double)area_i;
+        int32_t r0 = min_r[u], r1 = max_r[u] + 1;
+        int32_t c0 = min_c[u], c1 = max_c[u] + 1;
+        int32_t bh = r1 - r0, bw = c1 - c0;
+        int32_t ph = bh + 2, pw = bw + 2;
+        double bbox_area = (double)bh * (double)bw;
+        double cy = sum_r[u] / area;
+        double cx = sum_c[u] / area;
+
+        memset(row_cnt, 0, (size_t)bh * sizeof(int32_t));
+        memset(col_cnt, 0, (size_t)bw * sizeof(int32_t));
+        memset(col_s1, 0, (size_t)bw * sizeof(double));
+        for (int32_t lr = 0; lr < bh; ++lr) {
+            row_cmin[lr] = bw;
+            row_cmax[lr] = -1;
+        }
+
+        /* Populate 1-px padded binary crop + row/col marginals in local crop coordinates */
+        int64_t sum_lr = 0, sum_lc = 0;
+        int32_t ps = off[u], pe = off[u + 1];
+        for (int32_t p = ps; p < pe; ++p) {
+            int32_t lr = px_r[p] - r0;
+            int32_t lc = px_c[p] - c0;
+            pad_m[(int64_t)(lr + 1) * pw + (lc + 1)] = 1;
+            row_cnt[lr]++;
+            col_cnt[lc]++;
+            if (lc < row_cmin[lr]) row_cmin[lr] = lc;
+            if (lc > row_cmax[lr]) row_cmax[lr] = lc;
+            sum_lr += (int64_t)lr;
+            sum_lc += (int64_t)lc;
+        }
+
+        /* Separable central 2nd moments in local crop coordinates (0-ULP match to skimage moments_central) */
+        double lcy = (double)sum_lr / area;
+        double lcx = (double)sum_lc / area;
+        double mu20 = 0.0, mu02 = 0.0, mu11 = 0.0;
+        for (int32_t lr = 0; lr < bh; ++lr) {
+            if (row_cnt[lr] > 0) {
+                double dr = (double)lr - lcy;
+                mu20 += (double)row_cnt[lr] * (dr * dr);
+            }
+        }
+        for (int32_t p = ps; p < pe; ++p) {
+            int32_t lr = px_r[p] - r0;
+            int32_t lc = px_c[p] - c0;
+            col_s1[lc] += ((double)lr - lcy);
+        }
+        for (int32_t lc = 0; lc < bw; ++lc) {
+            if (col_cnt[lc] > 0) {
+                double dc = (double)lc - lcx;
+                mu02 += (double)col_cnt[lc] * (dc * dc);
+                mu11 += col_s1[lc] * dc;
+            }
+        }
+
+        /* Inertia tensor T = [[mu02/area, -mu11/area], [-mu11/area, mu20/area]] */
+        double a_t = mu02 / area;
+        double b_t = -mu11 / area;
+        double c_t = mu20 / area;
+        double tr_half = 0.5 * (a_t + c_t);
+        double rad = hypot(0.5 * (a_t - c_t), b_t);
+        double l1 = tr_half + rad;
+        double l2 = tr_half - rad;
+        if (l1 < 0.0) l1 = 0.0;
+        if (l2 < 0.0) l2 = 0.0;
+        double maj_len = 4.0 * sqrt(l1);
+        double min_len = 4.0 * sqrt(l2);
+        double ecc = (l1 == 0.0) ? 0.0 : sqrt(1.0 - l2 / l1);
+        double orient_rad;
+        if (a_t - c_t == 0.0) {
+            orient_rad = (b_t < 0.0) ? (-0.25 * M_PI) : (0.25 * M_PI);
+        } else {
+            orient_rad = 0.5 * atan2(-2.0 * b_t, c_t - a_t);
+        }
+        double orient_deg = orient_rad * (180.0 / M_PI);
+
+        /* Exact integer 2D diamond convex hull + closed half-plane scanline pixel count (ConvexArea) */
+        int32_t n_pts = 0;
+        for (int32_t lr = 0; lr < bh; ++lr) {
+            int32_t c_lo_r = row_cmin[lr];
+            if (c_lo_r >= bw) continue;
+            int32_t c_hi_r = row_cmax[lr];
+            int32_t y2 = 2 * lr;
+            int32_t x2 = 2 * c_lo_r;
+            hull_pts[n_pts++] = (pt2i_t){x2 - 1, y2};
+            hull_pts[n_pts++] = (pt2i_t){x2 + 1, y2};
+            hull_pts[n_pts++] = (pt2i_t){x2, y2 - 1};
+            hull_pts[n_pts++] = (pt2i_t){x2, y2 + 1};
+            if (c_hi_r != c_lo_r) {
+                x2 = 2 * c_hi_r;
+                hull_pts[n_pts++] = (pt2i_t){x2 - 1, y2};
+                hull_pts[n_pts++] = (pt2i_t){x2 + 1, y2};
+                hull_pts[n_pts++] = (pt2i_t){x2, y2 - 1};
+                hull_pts[n_pts++] = (pt2i_t){x2, y2 + 1};
+            }
+        }
+        qsort(hull_pts, (size_t)n_pts, sizeof(pt2i_t), cmp_pt2i);
+        int32_t n_uniq = 0;
+        for (int32_t i = 0; i < n_pts; ++i) {
+            if (i == 0 || hull_pts[i].x != hull_pts[i - 1].x || hull_pts[i].y != hull_pts[i - 1].y) {
+                hull_pts[n_uniq++] = hull_pts[i];
+            }
+        }
+        int32_t hk = 0;
+        for (int32_t i = 0; i < n_uniq; ++i) {
+            while (hk >= 2 && cross_pt2i(hull_out[hk - 2], hull_out[hk - 1], hull_pts[i]) <= 0) --hk;
+            hull_out[hk++] = hull_pts[i];
+        }
+        for (int32_t i = n_uniq - 2, ht = hk + 1; i >= 0; --i) {
+            while (hk >= ht && cross_pt2i(hull_out[hk - 2], hull_out[hk - 1], hull_pts[i]) <= 0) --hk;
+            hull_out[hk++] = hull_pts[i];
+        }
+        int32_t H_cnt = hk - 1;
+        int64_t conv_cnt = 0;
+        for (int32_t lr = 0; lr < bh; ++lr) {
+            int64_t y2 = 2 * (int64_t)lr;
+            int64_t c_lo = 0, c_hi = (int64_t)(bw - 1);
+            for (int32_t e = 0; e < H_cnt; ++e) {
+                pt2i_t pa = hull_out[e];
+                pt2i_t pb = hull_out[(e + 1 == H_cnt) ? 0 : (e + 1)];
+                int64_t dx = (int64_t)pb.x - pa.x;
+                int64_t dy = (int64_t)pb.y - pa.y;
+                int64_t rhs = dx * (y2 - pa.y) + dy * (int64_t)pa.x;
+                if (dy == 0) {
+                    if (rhs < 0) { c_lo = 1; c_hi = 0; break; }
+                } else if (dy > 0) {
+                    int64_t den = 2 * dy;
+                    int64_t hi_e = (rhs >= 0) ? (rhs / den) : -((-rhs + den - 1) / den);
+                    if (hi_e < c_hi) c_hi = hi_e;
+                } else {
+                    int64_t den = -2 * dy;
+                    int64_t num = -rhs;
+                    int64_t lo_e = (num >= 0) ? ((num + den - 1) / den) : -((-num) / den);
+                    if (lo_e > c_lo) c_lo = lo_e;
+                }
+                if (c_lo > c_hi) break;
+            }
+            if (c_lo <= c_hi) conv_cnt += (c_hi - c_lo + 1);
+        }
+
+        /* 4-border image (mini_image - binary_erosion(mini_image, STREL_4, border_value=0)) */
+        for (int32_t p = ps; p < pe; ++p) {
+            int32_t pr = (px_r[p] - r0) + 1;
+            int32_t pc = (px_c[p] - c0) + 1;
+            int64_t pidx = (int64_t)pr * pw + pc;
+            uint8_t er = pad_m[pidx - pw] & pad_m[pidx + pw] & pad_m[pidx - 1] & pad_m[pidx + 1];
+            bord_m[pidx] = (uint8_t)(1u - er);
+        }
+
+        /* Exact skimage 0.18.3 perimeter over unpadded bh x bw crop with constant=0 border
+         * (note: bord_m is surrounded by a 1-px ring of 0s, so 3x3 stencil inside 1..bh, 1..bw IS mode='constant', cval=0!)
+         */
+        int64_t phist[50];
+        memset(phist, 0, sizeof(phist));
+        for (int32_t pr = 1; pr <= bh; ++pr) {
+            const uint8_t *ru = bord_m + (int64_t)(pr - 1) * pw;
+            const uint8_t *rm = bord_m + (int64_t)pr * pw;
+            const uint8_t *rd = bord_m + (int64_t)(pr + 1) * pw;
+            for (int32_t pc = 1; pc <= bw; ++pc) {
+                int32_t code = 10 * ((int32_t)ru[pc - 1] + (int32_t)ru[pc + 1] + (int32_t)rd[pc - 1] + (int32_t)rd[pc + 1])
+                             +  2 * ((int32_t)ru[pc] + (int32_t)rm[pc - 1] + (int32_t)rm[pc + 1] + (int32_t)rd[pc])
+                             +  (int32_t)rm[pc];
+                phist[code]++;
+            }
+        }
+        double perim = 0.0;
+        for (int k = 0; k < 50; ++k) {
+            if (phist[k] > 0 && perim_w[k] != 0.0) {
+                perim += (double)phist[k] * perim_w[k];
+            }
+        }
+        double formfactor = (perim > 0.0) ? (4.0 * M_PI * area / (perim * perim)) : INFINITY;
+        double denom_c = 4.0 * M_PI * area;
+        if (denom_c < 1.0) denom_c = 1.0;
+        double compactness = (perim * perim) / denom_c;
+
+        /* Exact skimage 0.18.3 Euler number (2D connectivity=2 -> EULER_COEFS2D_8 on 1-px zero-padded image)
+         * ndi.convolve(padded_image, [[0,0,0],[0,1,4],[0,2,8]]) flips kernel by 180 deg:
+         * XF[r, c] = 1*I[r, c] + 4*I[r, c-1] + 2*I[r-1, c] + 8*I[r-1, c-1] over r=1..ph-1, c=1..pw-1!
+         */
+        int64_t euler = 0;
+        for (int32_t pr = 1; pr < ph; ++pr) {
+            const uint8_t *rm = pad_m + (int64_t)pr * pw;
+            const uint8_t *ru = pad_m + (int64_t)(pr - 1) * pw;
+            for (int32_t pc = 1; pc < pw; ++pc) {
+                int32_t xf = (int32_t)rm[pc]
+                           | ((int32_t)ru[pc] << 1)
+                           | ((int32_t)rm[pc - 1] << 2)
+                           | ((int32_t)ru[pc - 1] << 3);
+                euler += (int64_t)EULER8[xf];
+            }
+        }
+
+        /* Exact 2-pass Felzenszwalb-Huttenlocher 2D EDT on 1-px zero-padded crop ph x pw */
+        const int64_t INF_D2 = (int64_t)ph * (int64_t)ph + (int64_t)pw * (int64_t)pw + 1;
+        for (int32_t x = 0; x < pw; ++x) {
+            int64_t d = 0; /* row 0 is guaranteed 0 */
+            for (int32_t y = 0; y < ph; ++y) {
+                int64_t idx = (int64_t)y * pw + x;
+                if (pad_m[idx] == 0) d = 0;
+                else d += 1;
+                edt_g[idx] = d * d;
+            }
+            d = 0; /* row ph-1 is guaranteed 0 */
+            for (int32_t y = ph - 1; y >= 0; --y) {
+                int64_t idx = (int64_t)y * pw + x;
+                if (pad_m[idx] == 0) d = 0;
+                else d += 1;
+                int64_t d2 = d * d;
+                if (d2 < edt_g[idx]) edt_g[idx] = d2;
+            }
+        }
+
+        int32_t d_cnt = 0;
+        double max_rad = 0.0, sum_rad = 0.0;
+        for (int32_t y = 1; y <= bh; ++y) {
+            const int64_t *grow = edt_g + (int64_t)y * pw;
+            const uint8_t *mrow = pad_m + (int64_t)y * pw;
+            int32_t k = -1;
+            for (int32_t q = 0; q < pw; ++q) {
+                if (grow[q] >= INF_D2) continue;
+                if (k < 0) {
+                    k = 0; edt_v[0] = q; edt_z[0] = -1e30; edt_z[1] = 1e30;
+                    continue;
+                }
+                double fq = (double)(grow[q] + (int64_t)q * (int64_t)q);
+                double s = 0.0;
+                while (k >= 0) {
+                    int32_t vk = edt_v[k];
+                    double fvk = (double)(grow[vk] + (int64_t)vk * (int64_t)vk);
+                    s = (fq - fvk) / (double)(2 * (q - vk));
+                    if (s > edt_z[k]) break;
+                    --k;
+                }
+                ++k; edt_v[k] = q; edt_z[k] = s; edt_z[k + 1] = 1e30;
+            }
+            int32_t cur = 0;
+            for (int32_t q = 1; q <= bw; ++q) {
+                if (!mrow[q]) continue;
+                while (edt_z[cur + 1] < (double)q) ++cur;
+                int64_t dx = (int64_t)q - (int64_t)edt_v[cur];
+                double dv = sqrt((double)(dx * dx + grow[edt_v[cur]]));
+                dist_buf[d_cnt++] = dv;
+                sum_rad += dv;
+                if (dv > max_rad) max_rad = dv;
+            }
+        }
+        double mean_rad = sum_rad / area;
+        double med_rad = cpm_exact_median_f64(dist_buf, d_cnt);
+
+        /* Clean up only the touched pixels in pad_m and bord_m (O(area) instead of O(max_pad_area)!) */
+        for (int32_t p = ps; p < pe; ++p) {
+            int64_t pidx = (int64_t)((px_r[p] - r0) + 1) * pw + ((px_c[p] - c0) + 1);
+            pad_m[pidx] = 0;
+            bord_m[pidx] = 0;
+        }
+
+        out_feats[0 * n_obj + u] = area;
+        out_feats[1 * n_obj + u] = perim;
+        out_feats[2 * n_obj + u] = maj_len;
+        out_feats[3 * n_obj + u] = min_len;
+        out_feats[4 * n_obj + u] = ecc;
+        out_feats[5 * n_obj + u] = orient_deg;
+        out_feats[6 * n_obj + u] = cx;
+        out_feats[7 * n_obj + u] = cy;
+        out_feats[8 * n_obj + u] = bbox_area;
+        out_feats[9 * n_obj + u] = (double)c0;
+        out_feats[10 * n_obj + u] = (double)c1;
+        out_feats[11 * n_obj + u] = (double)r0;
+        out_feats[12 * n_obj + u] = (double)r1;
+        out_feats[13 * n_obj + u] = formfactor;
+        out_feats[14 * n_obj + u] = area / bbox_area;
+        out_feats[15 * n_obj + u] = compactness;
+        out_feats[16 * n_obj + u] = (double)euler;
+        out_feats[17 * n_obj + u] = max_rad;
+        out_feats[18 * n_obj + u] = mean_rad;
+        out_feats[19 * n_obj + u] = med_rad;
+        out_feats[20 * n_obj + u] = (double)conv_cnt;
+    }
+
+    free(rev); free(cnt); free(sum_r); free(sum_c);
+    free(min_r); free(max_r); free(min_c); free(max_c); free(off);
+    free(px_r); free(px_c); free(cur_p); free(pad_m); free(bord_m);
+    free(edt_g); free(edt_v); free(edt_z); free(dist_buf);
+    free(row_cnt); free(col_cnt); free(col_s1); free(row_cmin); free(row_cmax);
+    free(hull_pts); free(hull_out);
+    return 0;
+}
+
+/* Exact 0-ULP O(1)-expected pigeonhole tol + single-pass 2-way partition for Threshold.get_global_threshold (Li):
+ *   tol = max(np.min(np.diff(np.unique(image_data))) / 2.0, 0.5 / 65536.0)
+ *   Partitioning into contiguous fg[] and bg[] arrays preserves exact index order so NumPy's SIMD np.mean
+ *   produces 0.0-ULP bit-identical thresholds across both float32 and float64 images.
+ */
+#define DEFINE_FAST_CP_LI_HELPERS(SUFFIX, T)                                   \
+int cp_li_prep_##SUFFIX(                                                       \
+    const T *vals,                                                             \
+    int64_t N,                                                                 \
+    T *out_shifted,                                                            \
+    T *out_vmin,                                                               \
+    double *out_tol                                                            \
+) {                                                                            \
+    if (N <= 0) return -1;                                                     \
+    T vmin = vals[0], vmax = vals[0];                                          \
+    for (int64_t i = 0; i < N; ++i) {                                          \
+        T v = vals[i];                                                         \
+        if (!isfinite((double)v)) return -1;                                   \
+        if (v < vmin) vmin = v;                                                \
+        if (v > vmax) vmax = v;                                                \
+    }                                                                          \
+    *out_vmin = vmin;                                                          \
+    if (vmin == vmax) { *out_tol = 0.0; return 1; }                            \
+    double span = (double)vmax - (double)vmin;                                 \
+    if (span > 8.0) return -1;                                                 \
+    const double FLOOR_TOL = 0.5 / 65536.0;                                    \
+    double tol = FLOOR_TOL;                                                    \
+    int64_t nb = (int64_t)ceil(span * 65536.0) + 3;                            \
+    uint8_t *occ = (uint8_t *)calloc((size_t)nb, sizeof(uint8_t));             \
+    T *bval = (T *)malloc((size_t)nb * sizeof(T));                             \
+    if (!occ || !bval) { free(occ); free(bval); return -1; }                   \
+    int hit_floor = 0;                                                         \
+    for (int64_t i = 0; i < N; ++i) {                                          \
+        T v = vals[i];                                                         \
+        int64_t b = (int64_t)floor(((double)v - (double)vmin) * 65536.0);      \
+        if (!occ[b]) {                                                         \
+            occ[b] = 1;                                                        \
+            bval[b] = v;                                                       \
+        } else if (bval[b] != v) {                                             \
+            hit_floor = 1;                                                     \
+            break;                                                             \
+        }                                                                      \
+    }                                                                          \
+    if (!hit_floor) {                                                          \
+        int have_prev = 0;                                                     \
+        T prev_v = vmin;                                                       \
+        double min_d = INFINITY;                                               \
+        for (int64_t b = 0; b < nb; ++b) {                                     \
+            if (!occ[b]) continue;                                             \
+            T cur_v = bval[b];                                                 \
+            if (have_prev) {                                                   \
+                double df = (double)(cur_v - prev_v);                          \
+                if (df > 0.0 && df < min_d) min_d = df;                        \
+            }                                                                  \
+            prev_v = cur_v;                                                    \
+            have_prev = 1;                                                     \
+        }                                                                      \
+        if (isfinite(min_d) && 0.5 * min_d > FLOOR_TOL) {                      \
+            tol = 0.5 * min_d;                                                 \
+        }                                                                      \
+    }                                                                          \
+    free(occ);                                                                 \
+    free(bval);                                                                \
+    for (int64_t i = 0; i < N; ++i) {                                          \
+        out_shifted[i] = vals[i] - vmin;                                       \
+    }                                                                          \
+    *out_tol = tol;                                                            \
+    return 0;                                                                  \
+}                                                                              \
+                                                                               \
+int64_t cp_li_part_##SUFFIX(                                                   \
+    const T *shifted,                                                          \
+    int64_t N,                                                                 \
+    T t_curr,                                                                  \
+    T *out_fg,                                                                 \
+    T *out_bg                                                                  \
+) {                                                                            \
+    int64_t nf = 0, nb = 0;                                                    \
+    for (int64_t i = 0; i < N; ++i) {                                          \
+        T v = shifted[i];                                                      \
+        if (v > t_curr) out_fg[nf++] = v;                                      \
+        else out_bg[nb++] = v;                                                 \
+    }                                                                          \
+    return nf;                                                                 \
+}
+
+DEFINE_FAST_CP_LI_HELPERS(f32, float)
+DEFINE_FAST_CP_LI_HELPERS(f64, double)
+
+/* Multi-channel per-object initial sums for MeasureGranularity (1 label scan per compartment instead of C scans) */
+void bincount_multich_2d_f32(
+    const int32_t *labels,
+    const float *imgs_stack, /* shape (C, N_pix) */
+    int32_t C,
+    int64_t N_pix,
+    int32_t nobjects,
+    double *out_sums         /* shape (C, nobjects) */
+) {
+    memset(out_sums, 0, (size_t)C * (size_t)nobjects * sizeof(double));
+    if (nobjects <= 0 || C <= 0) return;
+    for (int64_t i = 0; i < N_pix; ++i) {
+        int32_t l = labels[i];
+        if (l <= 0 || l > nobjects) continue;
+        int32_t u = l - 1;
+        for (int32_t c = 0; c < C; ++c) {
+            out_sums[(size_t)c * (size_t)nobjects + (size_t)u] += (double)imgs_stack[(int64_t)c * N_pix + i];
+        }
+    }
+}
+
+/* Exact 0-ULP Luc Vincent (1993) Fast Hybrid Grayscale Reconstruction by Dilation (4-connected) on HxW float32 */
+static void vincent_reconstruct_4conn_f32(
+    float *marker,
+    const float *mask,
+    int32_t H,
+    int32_t W,
+    int32_t *q,
+    uint8_t *in_q
+) {
+    int32_t N = H * W;
+    int32_t QCAP = N + 1;
+    /* 1. Raster scan */
+    for (int32_t r = 0; r < H; ++r) {
+        int32_t row_off = r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t idx = row_off + c;
+            float v = marker[idx];
+            if (r > 0) { float u = marker[idx - W]; if (u > v) v = u; }
+            if (c > 0) { float l = marker[idx - 1]; if (l > v) v = l; }
+            float m = mask[idx];
+            if (v > m) v = m;
+            marker[idx] = v;
+        }
+    }
+    /* 2. Anti-raster scan + FIFO seed */
+    memset(in_q, 0, (size_t)N);
+    int32_t qh = 0, qt = 0;
+    for (int32_t r = H - 1; r >= 0; --r) {
+        int32_t row_off = r * W;
+        for (int32_t c = W - 1; c >= 0; --c) {
+            int32_t idx = row_off + c;
+            float v = marker[idx];
+            if (r + 1 < H) { float d = marker[idx + W]; if (d > v) v = d; }
+            if (c + 1 < W) { float rg = marker[idx + 1]; if (rg > v) v = rg; }
+            float m = mask[idx];
+            if (v > m) v = m;
+            marker[idx] = v;
+
+            int need = 0;
+            if (r + 1 < H) {
+                int32_t ni = idx + W;
+                float nv = marker[ni], nm = mask[ni];
+                if (nv < v && nv < nm) need = 1;
+            }
+            if (!need && c + 1 < W) {
+                int32_t ni = idx + 1;
+                float nv = marker[ni], nm = mask[ni];
+                if (nv < v && nv < nm) need = 1;
+            }
+            if (need) {
+                q[qt++] = idx;
+                if (qt == QCAP) qt = 0;
+                in_q[idx] = 1;
+            }
+        }
+    }
+    /* 3. FIFO propagation to exact lattice fixed point */
+    while (qh != qt) {
+        int32_t idx = q[qh++];
+        if (qh == QCAP) qh = 0;
+        in_q[idx] = 0;
+        float v = marker[idx];
+        int32_t r = idx / W;
+        int32_t c = idx - r * W;
+
+        if (r > 0) {
+            int32_t ni = idx - W;
+            float nv = marker[ni], nm = mask[ni];
+            if (nv < v && nv != nm) {
+                float cand = (v < nm) ? v : nm;
+                if (cand > nv) {
+                    marker[ni] = cand;
+                    if (!in_q[ni]) { q[qt++] = ni; if (qt == QCAP) qt = 0; in_q[ni] = 1; }
+                }
+            }
+        }
+        if (r + 1 < H) {
+            int32_t ni = idx + W;
+            float nv = marker[ni], nm = mask[ni];
+            if (nv < v && nv != nm) {
+                float cand = (v < nm) ? v : nm;
+                if (cand > nv) {
+                    marker[ni] = cand;
+                    if (!in_q[ni]) { q[qt++] = ni; if (qt == QCAP) qt = 0; in_q[ni] = 1; }
+                }
+            }
+        }
+        if (c > 0) {
+            int32_t ni = idx - 1;
+            float nv = marker[ni], nm = mask[ni];
+            if (nv < v && nv != nm) {
+                float cand = (v < nm) ? v : nm;
+                if (cand > nv) {
+                    marker[ni] = cand;
+                    if (!in_q[ni]) { q[qt++] = ni; if (qt == QCAP) qt = 0; in_q[ni] = 1; }
+                }
+            }
+        }
+        if (c + 1 < W) {
+            int32_t ni = idx + 1;
+            float nv = marker[ni], nm = mask[ni];
+            if (nv < v && nv != nm) {
+                float cand = (v < nm) ? v : nm;
+                if (cand > nv) {
+                    marker[ni] = cand;
+                    if (!in_q[ni]) { q[qt++] = ni; if (qt == QCAP) qt = 0; in_q[ni] = 1; }
+                }
+            }
+        }
+    }
+}
+
+static void bilinear_resample_2d_exact_f32(
+    const float *src,
+    int32_t src_h,
+    int32_t src_w,
+    float *dst,
+    int32_t dst_h,
+    int32_t dst_w,
+    double scale_y,
+    double scale_x
+) {
+    for (int32_t y = 0; y < dst_h; ++y) {
+        double cy = (double)y * scale_y;
+        int in_y = (cy >= 0.0 && cy <= (double)(src_h - 1));
+        int32_t y0 = in_y ? (int32_t)floor(cy) : 0;
+        int32_t y1 = (y0 + 1 < src_h) ? (y0 + 1) : (src_h - 1);
+        double fy = cy - (double)y0;
+        double om_fy = 1.0 - fy;
+        const float *r0 = src + (size_t)y0 * (size_t)src_w;
+        const float *r1 = src + (size_t)y1 * (size_t)src_w;
+        float *drow = dst + (size_t)y * (size_t)dst_w;
+        for (int32_t x = 0; x < dst_w; ++x) {
+            double cx = (double)x * scale_x;
+            if (!in_y || cx < 0.0 || cx > (double)(src_w - 1)) {
+                drow[x] = 0.0f;
+                continue;
+            }
+            int32_t x0 = (int32_t)floor(cx);
+            int32_t x1 = (x0 + 1 < src_w) ? (x0 + 1) : (src_w - 1);
+            double fx = cx - (double)x0;
+            double om_fx = 1.0 - fx;
+            double row0 = om_fx * (double)r0[x0] + fx * (double)r0[x1];
+            double row1 = om_fx * (double)r1[x0] + fx * (double)r1[x1];
+            drow[x] = (float)(om_fy * row0 + fy * row1);
+        }
+    }
+}
+
+/* Full C99 batched MeasureGranularity pipeline (0-ULP match to gpu_granularity_full_batch_f32 & stock CP 4.2.8) */
+int c99_granularity_full_batch_f32(
+    const float *imgs_full,   /* (C, H, W) */
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    double subsample_size,
+    double image_sample_size,
+    int32_t radius,
+    const int32_t *dx_table,
+    int32_t ng,
+    int32_t total_obj,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *csr_data,
+    const int32_t *areas,
+    double *out_start_means,  /* (C,) */
+    double *out_img_means,    /* (ng, C) */
+    double *out_obj_means     /* (ng, C, total_obj) */
+) {
+    if (C <= 0 || H <= 0 || W <= 0 || ng <= 0 || radius < 1) return -1;
+    int32_t sub_h = (subsample_size < 1.0) ? (int32_t)ceil((double)H * subsample_size) : H;
+    int32_t sub_w = (subsample_size < 1.0) ? (int32_t)ceil((double)W * subsample_size) : W;
+    double new_h_f = (subsample_size < 1.0) ? ((double)H * subsample_size) : (double)H;
+    double new_w_f = (subsample_size < 1.0) ? ((double)W * subsample_size) : (double)W;
+    int32_t back_h = (image_sample_size < 1.0) ? (int32_t)ceil(new_h_f * image_sample_size) : sub_h;
+    int32_t back_w = (image_sample_size < 1.0) ? (int32_t)ceil(new_w_f * image_sample_size) : sub_w;
+    double back_h_f = (image_sample_size < 1.0) ? (new_h_f * image_sample_size) : new_h_f;
+    double back_w_f = (image_sample_size < 1.0) ? (new_w_f * image_sample_size) : new_w_f;
+
+    size_t n_full_1 = (size_t)H * (size_t)W;
+    size_t n_sub_1 = (size_t)sub_h * (size_t)sub_w;
+    size_t n_back_1 = (size_t)back_h * (size_t)back_w;
+    double inv_n_sub = 1.0 / (double)n_sub_1;
+
+    float *sub_raw = (float *)malloc(n_sub_1 * sizeof(float));
+    float *mask_img = (float *)malloc(n_sub_1 * sizeof(float));
+    float *ero_a = (float *)malloc(n_sub_1 * sizeof(float));
+    float *ero_b = (float *)malloc(n_sub_1 * sizeof(float));
+    float *rec = (float *)malloc(n_sub_1 * sizeof(float));
+    float *back_a = (float *)malloc(n_back_1 * sizeof(float));
+    float *back_b = (float *)malloc(n_back_1 * sizeof(float));
+    float *back_up = (float *)malloc(n_sub_1 * sizeof(float));
+    int32_t *q_buf = (int32_t *)malloc((n_sub_1 + 2) * sizeof(int32_t));
+    uint8_t *inq_buf = (uint8_t *)malloc(n_sub_1);
+
+    if (!sub_raw || !mask_img || !ero_a || !ero_b || !rec || !back_a || !back_b || !back_up || !q_buf || !inq_buf) {
+        free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
+        free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+        return -1;
+    }
+
+    for (int32_t c = 0; c < C; ++c) {
+        const float *src_ch = imgs_full + (size_t)c * n_full_1;
+        if (subsample_size < 1.0) {
+            bilinear_resample_2d_exact_f32(src_ch, H, W, sub_raw, sub_h, sub_w, 1.0 / subsample_size, 1.0 / subsample_size);
+        } else {
+            memcpy(sub_raw, src_ch, n_sub_1 * sizeof(float));
+        }
+
+        if (image_sample_size < 1.0) {
+            bilinear_resample_2d_exact_f32(sub_raw, sub_h, sub_w, back_a, back_h, back_w, 1.0 / image_sample_size, 1.0 / image_sample_size);
+        } else {
+            memcpy(back_a, sub_raw, n_back_1 * sizeof(float));
+        }
+
+        if (disk_rank_filter_f32(back_a, back_h, back_w, radius, dx_table, 0, back_b) != 0 ||
+            disk_rank_filter_f32(back_b, back_h, back_w, radius, dx_table, 1, back_a) != 0) {
+            free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
+            free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+            return -1;
+        }
+
+        if (image_sample_size < 1.0) {
+            double up_sy = (back_h_f - 1.0) / (new_h_f - 1.0);
+            double up_sx = (back_w_f - 1.0) / (new_w_f - 1.0);
+            bilinear_resample_2d_exact_f32(back_a, back_h, back_w, back_up, sub_h, sub_w, up_sy, up_sx);
+            for (size_t i = 0; i < n_sub_1; ++i) {
+                float d = sub_raw[i] - back_up[i];
+                mask_img[i] = (d < 0.0f) ? 0.0f : d;
+            }
+        } else {
+            for (size_t i = 0; i < n_sub_1; ++i) {
+                float d = sub_raw[i] - back_a[i];
+                mask_img[i] = (d < 0.0f) ? 0.0f : d;
+            }
+        }
+
+        double s_init = 0.0;
+        for (size_t i = 0; i < n_sub_1; ++i) {
+            s_init += (double)mask_img[i];
+            ero_a[i] = mask_img[i];
+        }
+        out_start_means[c] = s_init * inv_n_sub;
+
+        for (int32_t step = 0; step < ng; ++step) {
+            for (int32_t r = 0; r < sub_h; ++r) {
+                int32_t ro = r * sub_w;
+                for (int32_t x = 0; x < sub_w; ++x) {
+                    int32_t idx = ro + x;
+                    float m = ero_a[idx];
+                    if (r > 0 && ero_a[idx - sub_w] < m) m = ero_a[idx - sub_w];
+                    if (r + 1 < sub_h && ero_a[idx + sub_w] < m) m = ero_a[idx + sub_w];
+                    if (x > 0 && ero_a[idx - 1] < m) m = ero_a[idx - 1];
+                    if (x + 1 < sub_w && ero_a[idx + 1] < m) m = ero_a[idx + 1];
+                    ero_b[idx] = m;
+                    rec[idx] = m;
+                }
+            }
+            float *swp = ero_a; ero_a = ero_b; ero_b = swp;
+
+            vincent_reconstruct_4conn_f32(rec, mask_img, sub_h, sub_w, q_buf, inq_buf);
+
+            double s_step = 0.0;
+            for (size_t i = 0; i < n_sub_1; ++i) {
+                s_step += (double)rec[i];
+            }
+            out_img_means[(size_t)step * (size_t)C + (size_t)c] = s_step * inv_n_sub;
+
+            if (total_obj > 0) {
+                double *om = out_obj_means + ((size_t)step * (size_t)C + (size_t)c) * (size_t)total_obj;
+                for (int32_t l = 0; l < total_obj; ++l) {
+                    if (areas[l] <= 0) {
+                        om[l] = NAN;
+                    } else {
+                        double acc = 0.0;
+                        int32_t k0 = indptr[l], k1 = indptr[l + 1];
+                        for (int32_t k = k0; k < k1; ++k) {
+                            acc += csr_data[k] * (double)rec[indices[k]];
+                        }
+                        om[l] = acc;
+                    }
+                }
+            }
+        }
+    }
+
+    free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
+    free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+    return 0;
+}
+
+/* Fast single-pass 2D IJV extractor for cellprofiler_core Objects.get_ijv (avoids Segmentation.sparse record array) */
+int64_t extract_ijv_2d_i32(
+    const int32_t *labels,
+    int32_t H,
+    int32_t W,
+    int32_t *out_ijv /* NULL -> count nonzero; non-NULL -> shape (nnz, 3) C-contiguous (y, x, label) */
+) {
+    int64_t nnz = 0;
+    if (!out_ijv) {
+        int64_t N = (int64_t)H * (int64_t)W;
+        for (int64_t i = 0; i < N; ++i) {
+            if (labels[i] != 0) ++nnz;
+        }
+        return nnz;
+    }
+    for (int32_t r = 0; r < H; ++r) {
+        const int32_t *row = labels + (int64_t)r * W;
+        for (int32_t c = 0; c < W; ++c) {
+            int32_t v = row[c];
+            if (v != 0) {
+                int64_t off = nnz * 3;
+                out_ijv[off + 0] = r;
+                out_ijv[off + 1] = c;
+                out_ijv[off + 2] = v;
+                ++nnz;
+            }
+        }
+    }
+    return nnz;
+}
+
+/* Fast buffered C99 CSV formatter for ExportToSpreadsheet.make_object_file (0-ULP %.17g round-trip)
+ * col_types[j]:
+ *   0 = float64 column at f64_cols[col_slots[j] * n_rows + r]
+ *   1 = int64   column at i64_cols[col_slots[j] * n_rows + r]
+ *   2 = constant string str_cols[col_slots[j]] (already CSV-quoted)
+ */
+int write_object_csv_f64_i64(
+    const char *filepath,
+    int32_t append_mode,
+    const char *header_or_null,
+    int32_t n_rows,
+    int32_t n_cols,
+    const int32_t *col_types,
+    const int32_t *col_slots,
+    const double *f64_cols,
+    const int64_t *i64_cols,
+    const char **str_cols,
+    int32_t nans_as_nulls
+) {
+    FILE *fp = fopen(filepath, append_mode ? "ab" : "wb");
+    if (!fp) return -1;
+
+    if (header_or_null && header_or_null[0] != '\0') {
+        size_t hlen = strlen(header_or_null);
+        if (fwrite(header_or_null, 1, hlen, fp) != hlen) {
+            fclose(fp);
+            return -2;
+        }
+    }
+    if (n_rows <= 0 || n_cols <= 0) {
+        fclose(fp);
+        return 0;
+    }
+
+    const size_t BUF_CAP = 512 * 1024;
+    char *buf = (char *)malloc(BUF_CAP);
+    size_t *str_lens = (size_t *)malloc((size_t)n_cols * sizeof(size_t));
+    if (!buf || !str_lens) {
+        free(buf);
+        free(str_lens);
+        fclose(fp);
+        return -3;
+    }
+    for (int32_t j = 0; j < n_cols; ++j) {
+        if (col_types[j] == 2) {
+            const char *s = str_cols[col_slots[j]];
+            str_lens[j] = s ? strlen(s) : 0;
+        } else {
+            str_lens[j] = 0;
+        }
+    }
+
+    size_t pos = 0;
+    for (int32_t r = 0; r < n_rows; ++r) {
+        for (int32_t j = 0; j < n_cols; ++j) {
+            int32_t ct = col_types[j];
+            int32_t sl = col_slots[j];
+            size_t need = (ct == 2) ? (str_lens[j] + 8) : 48;
+            if (pos + need >= BUF_CAP) {
+                if (fwrite(buf, 1, pos, fp) != pos) {
+                    free(buf); free(str_lens); fclose(fp);
+                    return -4;
+                }
+                pos = 0;
+            }
+            if (ct == 0) {
+                double v = f64_cols[(size_t)sl * (size_t)n_rows + (size_t)r];
+                if (isfinite(v)) {
+                    /* Normalize -0.0 -> 0.0 */
+                    if (v == 0.0) v = 0.0;
+                    int n = snprintf(buf + pos, 40, "%.17g", v);
+                    if (n > 0) {
+                        int has_dot_or_exp = 0;
+                        for (int k = 0; k < n; ++k) {
+                            char ch = buf[pos + (size_t)k];
+                            if (ch == '.' || ch == 'e' || ch == 'E') {
+                                has_dot_or_exp = 1;
+                                break;
+                            }
+                        }
+                        pos += (size_t)n;
+                        if (!has_dot_or_exp) {
+                            buf[pos++] = '.';
+                            buf[pos++] = '0';
+                        }
+                    }
+                } else if (!nans_as_nulls) {
+                    int n = snprintf(buf + pos, 16, "%s", isnan(v) ? "nan" : (v < 0 ? "-inf" : "inf"));
+                    if (n > 0) pos += (size_t)n;
+                }
+            } else if (ct == 1) {
+                int64_t iv = i64_cols[(size_t)sl * (size_t)n_rows + (size_t)r];
+                int n = snprintf(buf + pos, 32, "%" PRId64, iv);
+                if (n > 0) pos += (size_t)n;
+            } else if (ct == 2) {
+                size_t slen = str_lens[j];
+                if (slen > 0) {
+                    if (slen >= BUF_CAP / 2) {
+                        if (pos > 0 && fwrite(buf, 1, pos, fp) != pos) {
+                            free(buf); free(str_lens); fclose(fp);
+                            return -4;
+                        }
+                        pos = 0;
+                        if (fwrite(str_cols[sl], 1, slen, fp) != slen) {
+                            free(buf); free(str_lens); fclose(fp);
+                            return -4;
+                        }
+                    } else {
+                        memcpy(buf + pos, str_cols[sl], slen);
+                        pos += slen;
+                    }
+                }
+            }
+            if (j + 1 < n_cols) {
+                buf[pos++] = ',';
+            } else {
+                buf[pos++] = '\n';
+            }
+        }
+    }
+    if (pos > 0) {
+        if (fwrite(buf, 1, pos, fp) != pos) {
+            free(buf); free(str_lens); fclose(fp);
+            return -5;
+        }
+    }
+    free(buf);
+    free(str_lens);
+    fclose(fp);
+    return 0;
+}

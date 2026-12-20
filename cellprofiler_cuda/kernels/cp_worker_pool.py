@@ -1,0 +1,634 @@
+"""Persistent multi-worker CellProfiler 4.2.8 executor (runs inside CP 4.2.8 container).
+
+Eliminates per-shard Docker/JVM cold starts and static-shard stragglers via:
+  1. `illumination`: Multi-core map-reduce for CorrectIlluminationCalculate (All mode),
+     using exact CP 4.2.8 skimage.transform.resize + centrosome strel_disk + skimage median.
+  2. `analysis`: Single persistent container with N worker processes dynamically pulling
+     1 FOV at a time from a shared work queue and streaming exact ExportToSpreadsheet
+     tables into per-worker shard directories.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import queue
+import shutil
+import sys
+import threading
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import Image as PILImage
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _set_single_thread_env() -> None:
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = "1"
+
+
+def _read_uint16_tiff_as_cp_float32(path: str) -> np.ndarray:
+    """Read a 2D single-frame uint16 TIFF bit-identically to CellProfiler BioFormats rescale=True."""
+    with PILImage.open(path) as im:
+        n_frames = getattr(im, "n_frames", 1)
+        if n_frames != 1:
+            raise ValueError(f"Multi-frame TIFF ({n_frames} frames) not supported by fast PIL loader: {path}")
+        raw = np.asarray(im)
+    if raw.ndim != 2 or raw.dtype != np.uint16:
+        raise ValueError(f"Expected 2D uint16 TIFF, got shape={raw.shape} dtype={raw.dtype} for {path}")
+    return raw.astype(np.float32) / np.float32(65535.0)
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 1: 48-core Bit-Exact Map-Reduce Illumination Calculation
+# ---------------------------------------------------------------------------
+def _illum_resize_worker(
+    args: Tuple[
+        List[Tuple[int, Dict[str, str]]],
+        List[Tuple[str, Tuple[int, int], str]],
+        int,
+    ]
+) -> int:
+    """Map worker: load FOV TIFFs, apply exact CP 4.2.8 skimage.transform.resize, write float32 tiles into mmap."""
+    import skimage.transform
+
+    _set_single_thread_env()
+    indexed_rows, ch_specs, n_total = args
+    mmaps = {
+        ch: np.memmap(mm_path, dtype=np.float32, mode="r+", shape=(n_total, sh, sw))
+        for ch, (sh, sw), mm_path in ch_specs
+    }
+    try:
+        for row_idx, row in indexed_rows:
+            for ch, (sh, sw), _ in ch_specs:
+                fpath = os.path.join(row[f"PathName_Orig{ch}"], row[f"FileName_Orig{ch}"])
+                img = _read_uint16_tiff_as_cp_float32(fpath)
+                small = skimage.transform.resize(img, (sh, sw), order=1, mode="symmetric")
+                mmaps[ch][row_idx] = small.astype(np.float32, copy=False)
+        return len(indexed_rows)
+    finally:
+        for mm in mmaps.values():
+            mm.flush()
+            del mm
+
+
+def run_illumination_mapreduce(
+    cppipe_path: Path,
+    load_data_csv: Path,
+    out_dir: Path,
+    channels: Sequence[str],
+    n_workers: int,
+) -> None:
+    """Execute bit-exact 48-core map-reduce CellProfiler 4.2.8 illumination calculation.
+
+    All 48 workers decode & resize TIFFs in parallel into pre-allocated float32 memmaps,
+    then the parent reduces tiles in exact sequential float32 order (0..N-1) matching
+    CorrectIlluminationImageProvider.add_image bit-for-bit so uint16 median-filter
+    quantization boundaries are 100% identical to stock CellProfiler 4.2.8.
+    """
+    import cellprofiler_core.preferences as cpprefs
+    cpprefs.set_headless()
+    import cellprofiler_core.pipeline as cppipe
+    import cellprofiler_core.modules
+    import cellprofiler.modules
+    import skimage.transform
+    from cellprofiler_core.image import Image as CPImage
+
+    _set_single_thread_env()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(load_data_csv, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows:
+        raise ValueError(f"Empty illumination LoadData CSV: {load_data_csv}")
+
+    if not channels or (len(channels) == 1 and channels[0].lower() == "auto"):
+        channels = [
+            col[len("FileName_Orig") :]
+            for col in rows[0].keys()
+            if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in rows[0]
+        ]
+    if not channels:
+        raise ValueError(f"Could not infer Orig<Channel> columns from {load_data_csv}")
+
+    plate_id = rows[0].get("Metadata_Plate", "Plate")
+    # Load actual CP pipeline to read exact Resize, CorrectIlluminationCalculate & SaveImages module objects
+    pipeline = cppipe.Pipeline()
+    pipeline.load(str(cppipe_path))
+    modules = list(pipeline.modules())
+
+    # Resolve per-channel Resize(down) -> CorrectIlluminationCalculate -> Resize(up) [-> SaveImages] chain
+    chains: Dict[str, Tuple[object, object, object, str]] = {}
+    for ch in channels:
+        orig_name = f"Orig{ch}"
+        mod_down = mod_calc = mod_up = mod_save = None
+        for m in modules:
+            if not m.enabled:
+                continue
+            if m.module_name == "Resize" and m.x_name.value == orig_name:
+                mod_down = m
+            elif m.module_name == "CorrectIlluminationCalculate" and mod_down is not None and m.image_name.value == mod_down.y_name.value:
+                mod_calc = m
+            elif m.module_name == "Resize" and mod_calc is not None and m.x_name.value == mod_calc.illumination_image_name.value:
+                mod_up = m
+            elif m.module_name == "SaveImages" and mod_up is not None and m.image_name.value == mod_up.y_name.value:
+                mod_save = m
+        if mod_down is None or mod_calc is None or mod_up is None:
+            raise ValueError(f"Could not resolve Resize->Calc->Resize chain for channel {ch} in {cppipe_path}")
+        if mod_calc.intensity_choice.value != "Regular" or mod_down.spline_order() != 1 or mod_up.spline_order() != 1:
+            raise ValueError(f"Unsupported illumination pipeline config for map-reduce on {ch}")
+        out_fname = f"{plate_id}_Illum{ch}.npy"
+        if mod_save is not None and hasattr(mod_save, "single_file_name"):
+            tmpl = str(mod_save.single_file_name.value)
+            rendered = tmpl.replace("\\g<Plate>", str(plate_id))
+            if rendered and "\\g<" not in rendered:
+                ext = str(getattr(mod_save, "file_format", None).value if hasattr(mod_save, "file_format") else "npy").lower()
+                out_fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
+        chains[ch] = (mod_down, mod_calc, mod_up, out_fname)
+
+    # Probe image dimensions from first FOV
+    first_ch = channels[0]
+    sample_path = os.path.join(rows[0][f"PathName_Orig{first_ch}"], rows[0][f"FileName_Orig{first_ch}"])
+    with PILImage.open(sample_path) as im0:
+        orig_w, orig_h = im0.size
+
+    n_total = len(rows)
+    est_bytes = 0
+    for ch in channels:
+        mod_down = chains[ch][0]
+        sh_est = int(np.round(float(orig_h) * float(mod_down.resizing_factor_y.value)))
+        sw_est = int(np.round(float(orig_w) * float(mod_down.resizing_factor_x.value)))
+        est_bytes += n_total * sh_est * sw_est * 4
+
+    use_shm_mm = False
+    if Path("/dev/shm").is_dir():
+        try:
+            shm_free = shutil.disk_usage("/dev/shm").free
+            use_shm_mm = shm_free >= max(512 * 1024 * 1024, int(est_bytes * 2.2))
+        except OSError:
+            use_shm_mm = False
+
+    tmp_base = Path("/tmp") if Path("/tmp").is_dir() and os.access("/tmp", os.W_OK) else out_dir
+    mmap_dir = (
+        Path(f"/dev/shm/cp_illum_mm_{os.getpid()}_{int(time.time() * 1e6)}")
+        if use_shm_mm
+        else (tmp_base / f".cp_illum_mm_{os.getpid()}_{int(time.time() * 1e6)}")
+    )
+    mmap_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[cp_accel] Illumination map-reduce: {n_total} FOVs × {len(channels)} ch "
+        f"({n_workers} workers, {'/dev/shm' if use_shm_mm else 'disk'} mmap)",
+        flush=True,
+    )
+
+    try:
+        ch_specs: List[Tuple[str, Tuple[int, int], str]] = []
+        for ch in channels:
+            mod_down = chains[ch][0]
+            fy = float(mod_down.resizing_factor_y.value)
+            fx = float(mod_down.resizing_factor_x.value)
+            sh = int(np.round(float(orig_h) * fy))
+            sw = int(np.round(float(orig_w) * fx))
+            mm_path = str(mmap_dir / f"tiles_{ch}.f32")
+            mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(n_total, sh, sw))
+            mm.flush()
+            del mm
+            ch_specs.append((ch, (sh, sw), mm_path))
+
+        workers = min(max(1, int(n_workers)), n_total, os.cpu_count() or 48)
+        indexed = list(enumerate(rows))
+        splits = [indexed[i::workers] for i in range(workers)]
+        splits = [s for s in splits if s]
+        tasks = [(s, ch_specs, n_total) for s in splits]
+
+        total_count = 0
+        if len(tasks) == 1:
+            total_count = _illum_resize_worker(tasks[0])
+        else:
+            ctx = mp.get_context("fork")
+            with ctx.Pool(processes=len(tasks)) as pool:
+                for cnt in pool.map(_illum_resize_worker, tasks):
+                    total_count += cnt
+        if total_count != n_total:
+            raise RuntimeError(f"Expected {n_total} illumination FOVs processed, got {total_count}")
+
+        # Exact sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
+        mask_count = np.int32(total_count)
+        for ch, (sh, sw), mm_path in ch_specs:
+            _, mod_calc, mod_up, out_fname = chains[ch]
+            tiles = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(n_total, sh, sw))
+            img_sum = np.zeros((sh, sw), dtype=np.float32)
+            for idx in range(n_total):
+                img_sum = img_sum + tiles[idx]
+            del tiles
+            avg_pixels = (img_sum / mask_count).astype(np.float32)
+            mask = np.ones((sh, sw), dtype=bool)
+            avg_img = CPImage(avg_pixels, mask=mask)
+            dilated_img = mod_calc.apply_dilation(avg_img)
+            smoothed_img = mod_calc.apply_smoothing(dilated_img)
+            scaled_img = mod_calc.apply_scaling(smoothed_img)
+
+            up_factor_y = float(mod_up.resizing_factor_y.value)
+            up_factor_x = float(mod_up.resizing_factor_x.value)
+            up_shape = (
+                int(np.round(float(scaled_img.pixel_data.shape[0]) * up_factor_y)),
+                int(np.round(float(scaled_img.pixel_data.shape[1]) * up_factor_x)),
+            )
+            upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
+            out_path = out_dir / out_fname
+            np.save(str(out_path), upsampled)
+    finally:
+        shutil.rmtree(mmap_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 2: Persistent Dynamic Work-Stealing Analysis Pool
+# ---------------------------------------------------------------------------
+_WORKER_PIPE_PATH: str = ""
+_WORKER_HEADER: List[str] = []
+_WORKER_ROWS: List[List[str]] = []
+_WORKER_STAGE_DIR: str = ""
+_WORKER_ACCEL: bool = True
+_WORKER_GPU_SOCKET: str = ""
+
+
+def _append_cp_csv_rewriting_imgnum(
+    src_csv: Path,
+    dst_csv: Path,
+    new_image_number: int,
+    write_header: bool,
+) -> bool:
+    """Append a single-FOV ExportToSpreadsheet CSV into the worker's shard CSV with monotonic ImageNumber."""
+    if not src_csv.is_file() or src_csv.stat().st_size == 0:
+        return write_header
+    mode = "w" if write_header else "a"
+    with open(src_csv, "r", encoding="utf-8", newline="") as fin:
+        header_line = fin.readline()
+        if not header_line:
+            return write_header
+        cols = header_line.rstrip("\r\n").split(",")
+        img_col_idx = cols.index("ImageNumber") if "ImageNumber" in cols else -1
+        with open(dst_csv, mode, encoding="utf-8", newline="") as fout:
+            if write_header:
+                fout.write(header_line)
+            if img_col_idx == 0:
+                prefix = f"{new_image_number},"
+                for line in fin:
+                    if not line.strip():
+                        continue
+                    comma = line.find(",")
+                    if comma < 0:
+                        continue
+                    fout.write(prefix)
+                    fout.write(line[comma + 1 :])
+            elif img_col_idx > 0:
+                reader = csv.reader(fin)
+                writer = csv.writer(fout, lineterminator="\n")
+                for row in reader:
+                    if not row:
+                        continue
+                    row[img_col_idx] = str(new_image_number)
+                    writer.writerow(row)
+            else:
+                for line in fin:
+                    if line.strip():
+                        fout.write(line)
+    return False
+
+
+def _analysis_worker_loop(
+    worker_id: int,
+    task_q: "mp.Queue[Optional[int]]",
+    result_q: "mp.Queue[Tuple[int, int, float, Optional[str]]]",
+    done_counter: object = None,
+) -> None:
+    """Persistent worker loop: pulls 1 FOV index at a time, runs CP pipeline, streams into shard_{worker_id:03d}."""
+    _set_single_thread_env()
+    import cellprofiler_core.preferences as cpprefs
+    cpprefs.set_headless()
+    import cellprofiler_core.pipeline as cppipe
+    import cellprofiler_core.utilities.java as cpjava
+    from cellprofiler_cuda.kernels.cp_patch import (
+        apply_cp_accel_patches,
+        set_direct_shard_sink,
+        set_gpu_backend,
+    )
+
+    if _WORKER_ACCEL:
+        apply_cp_accel_patches(enable_fast_tiff=True)
+    else:
+        cpjava.start_java()
+
+    gpu_client = None
+    if _WORKER_GPU_SOCKET:
+        from cellprofiler_cuda.kernels.gpu_rpc_client import CudaRpcClient
+        gpu_client = CudaRpcClient(_WORKER_GPU_SOCKET)
+        set_gpu_backend(gpu_client)
+
+    stage_dir = Path(_WORKER_STAGE_DIR)
+    shard_dir = stage_dir / f"shard_{worker_id:03d}"
+    tmp_dir = stage_dir / f"_tmp_w{worker_id:03d}"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_csv = tmp_dir / "load_one.csv"
+    tmp_out = tmp_dir / "out"
+    tmp_out.mkdir(parents=True, exist_ok=True)
+
+    cpprefs.set_default_output_directory(str(tmp_out))
+    pipeline = cppipe.Pipeline()
+    pipeline.load(_WORKER_PIPE_PATH)
+    load_mod = pipeline.modules()[0]
+    load_mod.csv_directory.dir_choice = "Elsewhere..."
+    load_mod.csv_directory.custom_path = str(tmp_dir)
+    load_mod.csv_file_name.value = tmp_csv.name
+
+    need_header: Dict[str, bool] = {}
+    local_img_num = 0
+    plate_col = _WORKER_HEADER.index("Metadata_Plate") if "Metadata_Plate" in _WORKER_HEADER else -1
+    well_col = _WORKER_HEADER.index("Metadata_Well") if "Metadata_Well" in _WORKER_HEADER else -1
+    site_col = _WORKER_HEADER.index("Metadata_Site") if "Metadata_Site" in _WORKER_HEADER else -1
+    im_col_cache: Optional[Tuple[int, int, int]] = None
+    t_start = time.perf_counter()
+
+    try:
+        while True:
+            row_idx = task_q.get()
+            if row_idx is None:
+                break
+            local_img_num += 1
+            cur_row = _WORKER_ROWS[row_idx]
+            with open(tmp_csv, "w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(_WORKER_HEADER)
+                w.writerow(cur_row)
+
+            for old_fp in tmp_out.glob("*.csv"):
+                old_fp.unlink()
+
+            if _WORKER_ACCEL:
+                set_direct_shard_sink((shard_dir, local_img_num, need_header))
+            try:
+                pipeline.run(image_set_start=1, image_set_end=1)
+            finally:
+                if _WORKER_ACCEL:
+                    set_direct_shard_sink(None)
+
+            # Fail-closed guard: CellProfiler's run_with_yield catches module exceptions
+            # and cancels the image set without raising; verify Image.csv (or *Image.csv) emitted 1 row!
+            img_candidates = [tmp_out / "Image.csv"] + sorted(
+                p for p in tmp_out.glob("*Image.csv") if p.name != "Image.csv"
+            )
+            img_csv = next((p for p in img_candidates if p.is_file() and p.stat().st_size > 0), tmp_out / "Image.csv")
+            if not img_csv.is_file() or img_csv.stat().st_size == 0:
+                fov_label = (
+                    f"{cur_row[well_col]} site {cur_row[site_col]}"
+                    if well_col >= 0 and site_col >= 0
+                    else f"row_idx={row_idx}"
+                )
+                raise RuntimeError(
+                    f"CellProfiler silently dropped FOV {fov_label}: Image.csv was not written"
+                )
+            with open(img_csv, "r", encoding="utf-8", newline="") as imf:
+                rdr = csv.reader(imf)
+                im_hdr = next(rdr, None)
+                im_data_rows = [r for r in rdr if r]
+            if not im_hdr or len(im_data_rows) != 1:
+                raise RuntimeError(
+                    f"CellProfiler Image.csv expected 1 row for row_idx={row_idx}, got {len(im_data_rows)}"
+                )
+            if im_col_cache is None:
+                im_col_cache = (
+                    im_hdr.index("Metadata_Well") if "Metadata_Well" in im_hdr else -1,
+                    im_hdr.index("Metadata_Site") if "Metadata_Site" in im_hdr else -1,
+                    im_hdr.index("Metadata_Plate") if "Metadata_Plate" in im_hdr else -1,
+                )
+            im_well_i, im_site_i, im_plate_i = im_col_cache
+            im_row0 = im_data_rows[0]
+            if well_col >= 0 and 0 <= im_well_i < len(im_row0):
+                if str(im_row0[im_well_i]) != str(cur_row[well_col]):
+                    raise RuntimeError(
+                        f"Image.csv well mismatch: expected {cur_row[well_col]}, got {im_row0[im_well_i]}"
+                    )
+            if site_col >= 0 and 0 <= im_site_i < len(im_row0):
+                if int(float(im_row0[im_site_i])) != int(float(cur_row[site_col])):
+                    raise RuntimeError(
+                        f"Image.csv site mismatch: expected {cur_row[site_col]}, got {im_row0[im_site_i]}"
+                    )
+            if plate_col >= 0 and 0 <= im_plate_i < len(im_row0):
+                if str(im_row0[im_plate_i]) != str(cur_row[plate_col]):
+                    raise RuntimeError(
+                        f"Image.csv plate mismatch: expected {cur_row[plate_col]}, got {im_row0[im_plate_i]}"
+                    )
+
+            for fp in sorted(tmp_out.glob("*.csv")):
+                fn = fp.name
+                if fn.endswith("Experiment.csv"):
+                    continue
+                need_header[fn] = _append_cp_csv_rewriting_imgnum(
+                    fp,
+                    shard_dir / fn,
+                    local_img_num,
+                    need_header.get(fn, True),
+                )
+            if done_counter is not None:
+                with done_counter.get_lock():  # type: ignore[attr-defined]
+                    done_counter.value += 1  # type: ignore[attr-defined]
+        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, None))
+    except Exception as exc:
+        import traceback
+        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, traceback.format_exc()))
+    finally:
+        if gpu_client is not None:
+            gpu_client.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if not _WORKER_ACCEL:
+            try:
+                cpjava.stop_java()
+            except Exception:
+                pass
+
+
+def run_analysis_pool(
+    cppipe_path: Path,
+    load_data_csv: Path,
+    stage_dir: Path,
+    n_workers: int,
+    accelerated: bool = True,
+    gpu_socket: str = "",
+) -> Dict[str, object]:
+    """Run persistent N-worker dynamic work-stealing CellProfiler analysis inside one container."""
+    global _WORKER_PIPE_PATH, _WORKER_HEADER, _WORKER_ROWS, _WORKER_STAGE_DIR, _WORKER_ACCEL, _WORKER_GPU_SOCKET
+
+    _set_single_thread_env()
+    # Pre-import CellProfiler modules once before fork so all 48 workers share read-only pages via COW!
+    import cellprofiler_core.preferences as cpprefs
+    cpprefs.set_headless()
+    import cellprofiler_core.pipeline  # noqa: F401
+    import cellprofiler_core.modules  # noqa: F401
+    import cellprofiler.modules  # noqa: F401
+    if accelerated:
+        from cellprofiler_cuda.kernels.cp_patch import apply_cp_accel_patches
+        apply_cp_accel_patches(enable_fast_tiff=True)
+
+    with open(load_data_csv, "r", encoding="utf-8", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader)
+        rows = [r for r in reader if r]
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    n_fovs = len(rows)
+    if n_fovs == 0:
+        return {"n_fovs": 0, "n_workers": 0, "shards": []}
+
+    eff_workers = min(max(1, int(n_workers)), n_fovs, os.cpu_count() or 48)
+    _WORKER_PIPE_PATH = str(cppipe_path.resolve())
+    _WORKER_HEADER = header
+    _WORKER_ROWS = rows
+    _WORKER_STAGE_DIR = str(stage_dir.resolve())
+    _WORKER_ACCEL = bool(accelerated)
+    _WORKER_GPU_SOCKET = str(gpu_socket)
+
+    t0 = time.perf_counter()
+    ctx = mp.get_context("fork")
+    task_q: "mp.Queue[Optional[int]]" = ctx.Queue()
+    result_q: "mp.Queue[Tuple[int, int, float, Optional[str]]]" = ctx.Queue()
+    done_counter = ctx.Value("i", 0)
+
+    for idx in range(n_fovs):
+        task_q.put(idx)
+    for _ in range(eff_workers):
+        task_q.put(None)
+
+    print(
+        f"[cp_accel] Starting CellProfiler 4.2.8 analysis: {n_fovs} FOVs across {eff_workers} workers",
+        flush=True,
+    )
+    procs = [
+        ctx.Process(target=_analysis_worker_loop, args=(wid, task_q, result_q, done_counter))
+        for wid in range(eff_workers)
+    ]
+    for p in procs:
+        p.start()
+
+    stop_prog = threading.Event()
+
+    def _report_progress() -> None:
+        while not stop_prog.wait(15.0):
+            done_now = int(done_counter.value)
+            el = time.perf_counter() - t0
+            pct = 100.0 * done_now / max(1, n_fovs)
+            eta_str = ""
+            if done_now > 0 and done_now < n_fovs:
+                eta_s = el * (n_fovs - done_now) / done_now
+                eta_str = f" · ETA ~{eta_s / 60.0:.1f}m" if eta_s >= 90 else f" · ETA ~{eta_s:.0f}s"
+            print(
+                f"[cp_accel] {done_now}/{n_fovs} FOVs ({pct:.1f}%) · {eff_workers}w · {el:.0f}s elapsed{eta_str}",
+                flush=True,
+            )
+
+    prog_thread = threading.Thread(target=_report_progress, daemon=True)
+    prog_thread.start()
+
+    worker_stats: List[Dict[str, object]] = []
+    errors: List[str] = []
+    try:
+        for _ in range(eff_workers):
+            wid, n_done, elapsed, err = result_q.get()
+            worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
+            if err is not None:
+                errors.append(f"Worker {wid}:\n{err}")
+
+        for p in procs:
+            p.join()
+            if p.exitcode != 0 and not errors:
+                errors.append(f"Worker pid={p.pid} exited with code {p.exitcode}")
+    finally:
+        stop_prog.set()
+        prog_thread.join(timeout=2.0)
+
+    if errors:
+        raise RuntimeError("Persistent CP analysis pool failed:\n" + "\n---\n".join(errors[:3]))
+
+    total_done = sum(int(s["fovs"]) for s in worker_stats)
+    if total_done != n_fovs:
+        raise RuntimeError(f"Expected {n_fovs} FOVs completed, got {total_done}")
+
+    wall_sec = round(time.perf_counter() - t0, 3)
+    print(
+        f"[cp_accel] Completed {total_done}/{n_fovs} FOVs (100.0%) across {eff_workers} workers in {wall_sec:.1f}s",
+        flush=True,
+    )
+
+    active_shards = sorted(
+        f"shard_{int(s['worker_id']):03d}" for s in worker_stats if int(s["fovs"]) > 0
+    )
+    summary = {
+        "n_fovs": n_fovs,
+        "n_workers": eff_workers,
+        "accelerated": bool(accelerated),
+        "gpu_socket": gpu_socket or None,
+        "wall_seconds": round(time.perf_counter() - t0, 3),
+        "worker_min_sec": round(min(float(s["seconds"]) for s in worker_stats), 3),
+        "worker_max_sec": round(max(float(s["seconds"]) for s in worker_stats), 3),
+        "shards": active_shards,
+    }
+    (stage_dir / "pool_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Persistent multi-worker CellProfiler 4.2.8 engine.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ill = sub.add_parser("illumination")
+    p_ill.add_argument("--cppipe", type=Path, required=True)
+    p_ill.add_argument("--load-data-csv", type=Path, required=True)
+    p_ill.add_argument("--out-dir", type=Path, required=True)
+    p_ill.add_argument("--channels", type=str, default="auto")
+    p_ill.add_argument("--workers", type=int, default=48)
+
+    p_an = sub.add_parser("analysis")
+    p_an.add_argument("--cppipe", type=Path, required=True)
+    p_an.add_argument("--load-data-csv", type=Path, required=True)
+    p_an.add_argument("--stage-dir", type=Path, required=True)
+    p_an.add_argument("--workers", type=int, default=48)
+    p_an.add_argument("--no-accel", action="store_true")
+    p_an.add_argument("--gpu-socket", type=str, default="")
+
+    args = parser.parse_args()
+    if args.cmd == "illumination":
+        chs = [c.strip() for c in args.channels.split(",") if c.strip()]
+        run_illumination_mapreduce(
+            cppipe_path=args.cppipe,
+            load_data_csv=args.load_data_csv,
+            out_dir=args.out_dir,
+            channels=chs,
+            n_workers=args.workers,
+        )
+    elif args.cmd == "analysis":
+        run_analysis_pool(
+            cppipe_path=args.cppipe,
+            load_data_csv=args.load_data_csv,
+            stage_dir=args.stage_dir,
+            n_workers=args.workers,
+            accelerated=not args.no_accel,
+            gpu_socket=args.gpu_socket,
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,98 @@
+{
+  "dataset": "5-channel 1080x1080 uint16 Opera Phenix neuronal Cell Painting plate (1,110 FOVs, 36,001 segmented cells)",
+  "n_fovs": 1110,
+  "n_cells": 36001,
+  "n_single_cell_features_verified": 3520,
+  "total_feature_values_verified": 126723520,
+  "failed_features_1e4": 0,
+  "max_abs_diff_vs_baseline": 1.1388124425693036e-06,
+  "illumination_5ch_mapreduce_seconds": 12.58,
+  "stock_cp428_48shard_analysis_seconds": 493.6,
+  "cpu_c99_48w": {
+    "analysis_wall_seconds": 164.498,
+    "fov_per_second": 6.748,
+    "speedup_vs_stock_48shard": 3.0,
+    "telemetry": {
+      "logical_cpu_cores": 48,
+      "cpu_busy_pct": {
+        "samples": 110,
+        "mean": 98.29,
+        "p90": 100.0,
+        "max": 100.0
+      },
+      "loadavg_1m": {
+        "samples": 110,
+        "mean": 45.62,
+        "p90": 47.77,
+        "max": 47.97
+      }
+    }
+  },
+  "rtx_6000_ada_48w": {
+    "device_name": "NVIDIA RTX 6000 Ada Generation",
+    "compute_cap": "8.9",
+    "analysis_wall_seconds": 104.5,
+    "fov_per_second": 10.622,
+    "speedup_vs_stock_48shard": 4.72
+  },
+  "rtx_pro_6000_blackwell_48w": {
+    "device_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "compute_cap": "12.0",
+    "n_streams": 24,
+    "analysis_wall_seconds": 103.95,
+    "fov_per_second": 10.678,
+    "speedup_vs_stock_48shard": 4.75,
+    "op_counts": {
+      "illum_bg_gauss_f64": 1110,
+      "rwc_ranks_f32": 2715,
+      "granularity_full_batch_f32": 1108,
+      "edt_2d_colors_f64": 3330,
+      "granularity_cpu_cosched": 2,
+      "zernike_2d": 3330,
+      "haralick_image_u8": 5550
+    },
+    "op_seconds": {
+      "illum_bg_gauss_f64": 12.249,
+      "rwc_ranks_f32": 8.4481,
+      "granularity_full_batch_f32": 166.0902,
+      "edt_2d_colors_f64": 29.2266,
+      "granularity_cpu_cosched": 0.0,
+      "zernike_2d": 13.0094,
+      "haralick_image_u8": 15.9421
+    },
+    "telemetry": {
+      "logical_cpu_cores": 48,
+      "cpu_busy_pct": {
+        "samples": 68,
+        "mean": 96.21,
+        "p90": 99.53,
+        "max": 99.69
+      },
+      "loadavg_1m": {
+        "samples": 68,
+        "mean": 32.66,
+        "p90": 42.03,
+        "max": 43.33
+      },
+      "gpu_id": "0",
+      "gpu_sm_util_pct": {
+        "samples": 68,
+        "mean": 64.38,
+        "p90": 99.0,
+        "max": 100.0
+      },
+      "gpu_vram_used_mib": {
+        "samples": 68,
+        "mean": 5018.44,
+        "p90": 5348.0,
+        "max": 5348.0
+      },
+      "gpu_power_watts": {
+        "samples": 68,
+        "mean": 146.96,
+        "p90": 183.16,
+        "max": 230.05
+      }
+    }
+  }
+}

@@ -1,0 +1,386 @@
+{
+  "dataset": "Broad Institute JUMP-CP cpg0002-jump-scope (CPBroadPhenixC1PlaneP1, 5-ch 1080x1080 uint16)",
+  "source_s3_url": "https://cellpainting-gallery.s3.amazonaws.com/cpg0002-jump-scope/source_4/workspace/load_data_csv/2020_11_16_Scope1_PE/CPBroadPhenixC1PlaneP1/load_data_with_illum.csv",
+  "n_fovs": 192,
+  "disable_image_quality": true,
+  "illumination": null,
+  "speedup_vs_stock_analysis": {},
+  "runs": {
+    "cpu_c99": {
+      "docker_image": "cellprofiler/cellprofiler:4.2.8",
+      "accelerated": true,
+      "backend": "cpu",
+      "n_fovs": 192,
+      "n_workers": 48,
+      "image_size": [
+        1080,
+        1080
+      ],
+      "staging_mode": "shm",
+      "analysis_wall_seconds": 56.54,
+      "merge_wall_seconds": 16.046,
+      "total_wall_seconds": 74.122,
+      "fov_per_second": 3.396,
+      "tables": [
+        {
+          "table": "Cells.csv",
+          "rows": 58909,
+          "columns": 1182
+        },
+        {
+          "table": "Cytoplasm.csv",
+          "rows": 58909,
+          "columns": 1167
+        },
+        {
+          "table": "Image.csv",
+          "rows": 192,
+          "columns": 980
+        },
+        {
+          "table": "Nuclei.csv",
+          "rows": 58909,
+          "columns": 1175
+        }
+      ],
+      "gpu_rpc": null,
+      "telemetry": {
+        "logical_cpu_cores": 48,
+        "cpu_busy_pct": {
+          "samples": 49,
+          "mean": 80.91,
+          "p90": 99.99,
+          "max": 100.0
+        },
+        "loadavg_1m": {
+          "samples": 49,
+          "mean": 29.46,
+          "p90": 35.98,
+          "max": 38.85
+        }
+      }
+    },
+    "gpu_cuda_1": {
+      "docker_image": "cellprofiler/cellprofiler:4.2.8",
+      "accelerated": true,
+      "backend": "cuda:1",
+      "n_fovs": 192,
+      "n_workers": 48,
+      "image_size": [
+        1080,
+        1080
+      ],
+      "staging_mode": "shm",
+      "analysis_wall_seconds": 42.517,
+      "merge_wall_seconds": 15.983,
+      "total_wall_seconds": 61.51,
+      "fov_per_second": 4.516,
+      "tables": [
+        {
+          "table": "Cells.csv",
+          "rows": 58909,
+          "columns": 1182
+        },
+        {
+          "table": "Cytoplasm.csv",
+          "rows": 58909,
+          "columns": 1167
+        },
+        {
+          "table": "Image.csv",
+          "rows": 192,
+          "columns": 980
+        },
+        {
+          "table": "Nuclei.csv",
+          "rows": 58909,
+          "columns": 1175
+        }
+      ],
+      "gpu_rpc": {
+        "device_id": 0,
+        "visible_gpu": "1",
+        "device_name": "NVIDIA RTX 6000 Ada Generation",
+        "compute_cap": "8.9",
+        "total_vram_mib": 48477.2,
+        "free_vram_at_init_mib": 44111.2,
+        "n_streams": 24,
+        "cosched_timeout_ms": 150.0,
+        "op_counts": {
+          "illum_bg_gauss_f64": 192,
+          "granularity_full_batch_f32": 192,
+          "edt_2d_colors_f64": 576,
+          "rwc_ranks_f32": 2740,
+          "zernike_2d": 576,
+          "haralick_image_u8": 960
+        },
+        "op_seconds": {
+          "illum_bg_gauss_f64": 5.5637,
+          "granularity_full_batch_f32": 17.1599,
+          "edt_2d_colors_f64": 3.3933,
+          "rwc_ranks_f32": 5.1907,
+          "zernike_2d": 1.4111,
+          "haralick_image_u8": 2.1842
+        },
+        "costes_scipy_fallbacks": 0
+      },
+      "telemetry": {
+        "logical_cpu_cores": 48,
+        "cpu_busy_pct": {
+          "samples": 39,
+          "mean": 77.03,
+          "p90": 99.85,
+          "max": 99.92
+        },
+        "loadavg_1m": {
+          "samples": 39,
+          "mean": 38.11,
+          "p90": 40.58,
+          "max": 40.6
+        },
+        "gpu_id": "1",
+        "gpu_sm_util_pct": {
+          "samples": 39,
+          "mean": 21.72,
+          "p90": 66.8,
+          "max": 88.0
+        },
+        "gpu_vram_used_mib": {
+          "samples": 39,
+          "mean": 8097.95,
+          "p90": 10474.0,
+          "max": 10474.0
+        },
+        "gpu_power_watts": {
+          "samples": 39,
+          "mean": 78.9,
+          "p90": 111.69,
+          "max": 134.38
+        }
+      }
+    },
+    "gpu_cuda_0": {
+      "docker_image": "cellprofiler/cellprofiler:4.2.8",
+      "accelerated": true,
+      "backend": "cuda:0",
+      "n_fovs": 192,
+      "n_workers": 48,
+      "image_size": [
+        1080,
+        1080
+      ],
+      "staging_mode": "shm",
+      "analysis_wall_seconds": 42.634,
+      "merge_wall_seconds": 15.977,
+      "total_wall_seconds": 61.185,
+      "fov_per_second": 4.503,
+      "tables": [
+        {
+          "table": "Cells.csv",
+          "rows": 58909,
+          "columns": 1182
+        },
+        {
+          "table": "Cytoplasm.csv",
+          "rows": 58909,
+          "columns": 1167
+        },
+        {
+          "table": "Image.csv",
+          "rows": 192,
+          "columns": 980
+        },
+        {
+          "table": "Nuclei.csv",
+          "rows": 58909,
+          "columns": 1175
+        }
+      ],
+      "gpu_rpc": {
+        "device_id": 0,
+        "visible_gpu": "0",
+        "device_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "compute_cap": "12.0",
+        "total_vram_mib": 97250.1,
+        "free_vram_at_init_mib": 96658.8,
+        "n_streams": 24,
+        "cosched_timeout_ms": 150.0,
+        "op_counts": {
+          "illum_bg_gauss_f64": 192,
+          "granularity_full_batch_f32": 192,
+          "edt_2d_colors_f64": 576,
+          "rwc_ranks_f32": 2740,
+          "zernike_2d": 576,
+          "haralick_image_u8": 960
+        },
+        "op_seconds": {
+          "illum_bg_gauss_f64": 5.2256,
+          "granularity_full_batch_f32": 18.933,
+          "edt_2d_colors_f64": 3.4778,
+          "rwc_ranks_f32": 4.8128,
+          "zernike_2d": 1.2352,
+          "haralick_image_u8": 1.9137
+        },
+        "costes_scipy_fallbacks": 0
+      },
+      "telemetry": {
+        "logical_cpu_cores": 48,
+        "cpu_busy_pct": {
+          "samples": 39,
+          "mean": 77.45,
+          "p90": 99.85,
+          "max": 99.92
+        },
+        "loadavg_1m": {
+          "samples": 39,
+          "mean": 38.98,
+          "p90": 41.22,
+          "max": 41.85
+        },
+        "gpu_id": "0",
+        "gpu_sm_util_pct": {
+          "samples": 39,
+          "mean": 26.31,
+          "p90": 83.8,
+          "max": 97.0
+        },
+        "gpu_vram_used_mib": {
+          "samples": 39,
+          "mean": 4381.85,
+          "p90": 6738.0,
+          "max": 6738.0
+        },
+        "gpu_power_watts": {
+          "samples": 39,
+          "mean": 93.35,
+          "p90": 131.91,
+          "max": 163.54
+        }
+      }
+    }
+  },
+  "parity": {
+    "gpu_cuda_1": {
+      "passed": true,
+      "abs_tol": 0.0001,
+      "rel_tol": 0.0001,
+      "ref_dir": "/dev/shm/cp4_cuda_jump_192_cache/runs_192fov/analysis_cpu_c99",
+      "test_dir": "/dev/shm/cp4_cuda_jump_192_cache/runs_192fov/analysis_gpu_cuda_1",
+      "total_numeric_columns": 4438,
+      "total_exact_zero_ulp_columns": 4051,
+      "total_failed_columns": 0,
+      "global_max_abs_diff": 3.2153114304378505e-07,
+      "tables": [
+        {
+          "table": "Cells.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1180,
+          "n_exact_zero_ulp_columns": 1151,
+          "n_failed_columns": 0,
+          "max_abs_diff": 2.758904216193514e-14,
+          "max_rel_at_max_abs": 3.9121505213508765e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        },
+        {
+          "table": "Cytoplasm.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1165,
+          "n_exact_zero_ulp_columns": 1136,
+          "n_failed_columns": 0,
+          "max_abs_diff": 2.4966140266258208e-14,
+          "max_rel_at_max_abs": 1.5370666912659703e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        },
+        {
+          "table": "Image.csv",
+          "passed": true,
+          "n_rows": 192,
+          "n_numeric_columns": 920,
+          "n_exact_zero_ulp_columns": 620,
+          "n_failed_columns": 0,
+          "max_abs_diff": 3.2153114304378505e-07,
+          "max_rel_at_max_abs": 2.4871033756127107e-08,
+          "worst_column": "Threshold_SumOfEntropies_Nuclei",
+          "failed_examples": []
+        },
+        {
+          "table": "Nuclei.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1173,
+          "n_exact_zero_ulp_columns": 1144,
+          "n_failed_columns": 0,
+          "max_abs_diff": 7.507883204027621e-15,
+          "max_rel_at_max_abs": 2.033153916963308e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        }
+      ]
+    },
+    "gpu_cuda_0": {
+      "passed": true,
+      "abs_tol": 0.0001,
+      "rel_tol": 0.0001,
+      "ref_dir": "/dev/shm/cp4_cuda_jump_192_cache/runs_192fov/analysis_cpu_c99",
+      "test_dir": "/dev/shm/cp4_cuda_jump_192_cache/runs_192fov/analysis_gpu_cuda_0",
+      "total_numeric_columns": 4438,
+      "total_exact_zero_ulp_columns": 4051,
+      "total_failed_columns": 0,
+      "global_max_abs_diff": 3.2153114304378505e-07,
+      "tables": [
+        {
+          "table": "Cells.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1180,
+          "n_exact_zero_ulp_columns": 1151,
+          "n_failed_columns": 0,
+          "max_abs_diff": 2.862293735361732e-14,
+          "max_rel_at_max_abs": 2.9720054484189123e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        },
+        {
+          "table": "Cytoplasm.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1165,
+          "n_exact_zero_ulp_columns": 1136,
+          "n_failed_columns": 0,
+          "max_abs_diff": 2.5229818234606682e-14,
+          "max_rel_at_max_abs": 1.931978556023649e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        },
+        {
+          "table": "Image.csv",
+          "passed": true,
+          "n_rows": 192,
+          "n_numeric_columns": 920,
+          "n_exact_zero_ulp_columns": 620,
+          "n_failed_columns": 0,
+          "max_abs_diff": 3.2153114304378505e-07,
+          "max_rel_at_max_abs": 2.4871033756127107e-08,
+          "worst_column": "Threshold_SumOfEntropies_Nuclei",
+          "failed_examples": []
+        },
+        {
+          "table": "Nuclei.csv",
+          "passed": true,
+          "n_rows": 58909,
+          "n_numeric_columns": 1173,
+          "n_exact_zero_ulp_columns": 1144,
+          "n_failed_columns": 0,
+          "max_abs_diff": 7.051650929845721e-15,
+          "max_rel_at_max_abs": 2.4950154719603675e-12,
+          "worst_column": "AreaShape_Zernike_1_1",
+          "failed_examples": []
+        }
+      ]
+    }
+  }
+}

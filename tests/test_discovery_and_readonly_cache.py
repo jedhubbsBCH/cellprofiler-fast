@@ -958,3 +958,255 @@ def test_run_analysis_delivers_non_table_saveimages_exports_in_stock_and_accel(t
         assert (out_accel / rel).is_file() and (out_accel / rel).stat().st_size > 0
         with PILImage.open(out_stock / rel) as im_s, PILImage.open(out_accel / rel) as im_a:
             assert np.array_equal(np.asarray(im_s), np.asarray(im_a)), f"Export mismatch on {rel}"
+
+
+def test_illum_channel_subfolders_and_collision_rejection_stock_and_accel(tmp_path: Path) -> None:
+    """Verify channel-specific illumination subfolders (e.g. `<ch>/map.tiff`) stay separate and
+    bit-identical to stock CP 4.2.8, while flat filename collisions across channels fail closed.
+    """
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(77)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    row = {"Metadata_Plate": "P1", "Metadata_Well": "A01", "Metadata_Site": "1"}
+    for idx, ch in enumerate(channels, start=1):
+        # Distinct spatial gradients per channel so flattening would be immediately detectable
+        grad = np.linspace(100 * idx, 4000 * idx, 80, dtype=np.float32)
+        arr = np.clip(np.outer(grad, np.linspace(0.5, 1.5, 80)) + rng.integers(0, 50, (80, 80)), 1, 65000).astype(
+            np.uint16
+        )
+        fn = f"img_{ch}.tif"
+        PILImage.fromarray(arr).save(img_dir / fn)
+        row[f"FileName_Orig{ch}"] = fn
+        row[f"PathName_Orig{ch}"] = str(img_dir)
+
+    ld_csv = tmp_path / "ld_illum.csv"
+    pd.DataFrame([row]).to_csv(ld_csv, index=False)
+
+    # Rewrite all 5 SaveImages modules in bundled illum pipeline to save `map.tiff` in `<Channel>/` subfolders
+    raw_txt = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+    sub_txt = (
+        raw_txt.replace("Saved file format:npy", "Saved file format:tiff")
+        .replace("Image bit depth:8-bit integer", "Image bit depth:32-bit floating point")
+    )
+    out_lines: list[str] = []
+    cur_ch = ""
+    for ln in sub_txt.splitlines(keepends=True):
+        if "Select the image to save:UpsampledIllum" in ln:
+            cur_ch = ln.split("UpsampledIllum", 1)[1].strip()
+        if "Enter single file name:" in ln:
+            ln = "    Enter single file name:map\n"
+        elif "Output file location:Default Output Folder|" in ln and cur_ch:
+            ln = f"    Output file location:Default Output Folder sub-folder|{cur_ch}\n"
+        out_lines.append(ln)
+    sub_pipe = tmp_path / "illum_subfolders.cppipe"
+    sub_pipe.write_text("".join(out_lines), encoding="utf-8")
+
+    expected = sorted(f"{ch}/map.tiff" for ch in channels)
+    out_stock = tmp_path / "out_stock_sub"
+    res_stock = run_illumination(sub_pipe, ld_csv, out_stock, channels="auto", workers=1, accelerated=False)
+    assert res_stock["outputs"] == expected
+
+    out_accel = tmp_path / "out_accel_sub"
+    res_accel = run_illumination(sub_pipe, ld_csv, out_accel, channels="auto", workers=1, accelerated=True)
+    assert res_accel["outputs"] == expected
+    assert res_accel["outputs_by_plate_channel"]["P1"] == {ch: f"{ch}/map.tiff" for ch in channels}
+
+    # Every channel subfolder map must match stock bit-identically and remain distinct across channels
+    arrays = {}
+    for ch in channels:
+        rel = f"{ch}/map.tiff"
+        with PILImage.open(out_stock / rel) as im_s, PILImage.open(out_accel / rel) as im_a:
+            a_s = np.asarray(im_s)
+            a_a = np.asarray(im_a)
+            assert np.array_equal(a_s, a_a), f"Subfolder illum mismatch on {rel}"
+            arrays[ch] = a_a
+    # Confirm channels were not collapsed to a single channel's map
+    assert not np.array_equal(arrays["DNA"], arrays["RNA"])
+
+    # Flat collision (all 5 channels writing `map.tiff` to root) must fail closed
+    flat_pipe = tmp_path / "illum_flat_collision.cppipe"
+    flat_pipe.write_text(
+        "".join(
+            "    Output file location:Default Output Folder|\n"
+            if "Output file location:Default Output Folder sub-folder|" in ln
+            else ln
+            for ln in out_lines
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="collision"):
+        run_illumination(flat_pipe, ld_csv, tmp_path / "out_flat_fail", channels="auto", workers=1, accelerated=True)
+
+
+def test_sequential_saveimages_multiworker_collision_guard_and_path_recording(tmp_path: Path) -> None:
+    """Verify:
+    1. Two-FOV `Sequential numbers` SaveImages (PNG + subfolder TIFF = 4 files) delivers 4/4 distinct
+       bit-identical files for Stock (1w & 2w) and Accelerated (1w & 2w).
+    2. Enabling `Record the file and path information to the saved image?:Yes` merges cleanly with
+       zero KeyError and rewrites PathName_*/URL_* from deleted staging dirs to `output_dir`.
+    3. Constant-filename SaveImages collisions across FOVs fail closed rather than overwriting.
+    """
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    arr1 = np.full((64, 64), 12000, dtype=np.uint16)
+    arr1[:32, :] = 35000
+    arr2 = np.full((64, 64), 48000, dtype=np.uint16)
+    arr2[:, :32] = 6000
+    PILImage.fromarray(arr1).save(img_dir / "fov1_dna.tif")
+    PILImage.fromarray(arr2).save(img_dir / "fov2_dna.tif")
+
+    ld_csv = tmp_path / "ld_2fov.csv"
+    pd.DataFrame(
+        [
+            {
+                "Metadata_Plate": "P1",
+                "Metadata_Well": "A01",
+                "Metadata_Site": "1",
+                "FileName_OrigDNA": "fov1_dna.tif",
+                "PathName_OrigDNA": str(img_dir),
+            },
+            {
+                "Metadata_Plate": "P1",
+                "Metadata_Well": "A01",
+                "Metadata_Site": "2",
+                "FileName_OrigDNA": "fov2_dna.tif",
+                "PathName_OrigDNA": str(img_dir),
+            },
+        ]
+    ).to_csv(ld_csv, index=False)
+
+    seq_pipe = tmp_path / "seq_exports_with_path_record.cppipe"
+    seq_pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\nDateRevision:428\nGitHash:\nModuleCount:4\nHasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Default Input Folder|\n"
+        "    Name of the file:ld_2fov.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:None|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:No\n"
+        "    Select metadata tags for grouping:\n"
+        "    Rescale intensities?:Yes\n\n"
+        "SaveImages:[module_num:2|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Select method for constructing file names:Sequential numbers\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:seq_png_\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:png\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Image bit depth:8-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Every cycle\n"
+        "    Record the file and path information to the saved image?:Yes\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere...|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:Yes\n\n"
+        "SaveImages:[module_num:3|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Select method for constructing file names:Sequential numbers\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:seq_tif_\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:tiff\n"
+        "    Output file location:Default Output Folder sub-folder|qa_sub\n"
+        "    Image bit depth:16-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Every cycle\n"
+        "    Record the file and path information to the saved image?:Yes\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere...|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:Yes\n\n"
+        "ExportToSpreadsheet:[module_num:4|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    expected = ["qa_sub/seq_tif_0001.tiff", "qa_sub/seq_tif_0002.tiff", "seq_png_0001.png", "seq_png_0002.png"]
+    ref_pixels = {}
+
+    for label, accel, w in (
+        ("stock_1w", False, 1),
+        ("stock_2w", False, 2),
+        ("accel_1w", True, 1),
+        ("accel_2w", True, 2),
+    ):
+        out_d = tmp_path / f"out_{label}"
+        res = run_analysis(seq_pipe, ld_csv, out_d, workers=w, gpu="cpu", accelerated=accel, disable_outlines=True)
+        assert res["exported_files"] == expected, (label, res["exported_files"])
+        for rel in expected:
+            fp = out_d / rel
+            assert fp.is_file() and fp.stat().st_size > 0
+            with PILImage.open(fp) as im:
+                px = np.asarray(im)
+                if label == "stock_1w":
+                    ref_pixels[rel] = px
+                else:
+                    assert np.array_equal(px, ref_pixels[rel]), f"Pixel mismatch ({label}) on {rel}"
+
+        # Confirm FOV 1 and FOV 2 actually have distinct pixel contents
+        assert not np.array_equal(ref_pixels["seq_png_0001.png"], ref_pixels["seq_png_0002.png"])
+        assert not np.array_equal(ref_pixels["qa_sub/seq_tif_0001.tiff"], ref_pixels["qa_sub/seq_tif_0002.tiff"])
+
+        # Verify Image.csv merged cleanly with global ImageNumber 1..2 and zero deleted temp-dir references
+        img_df = pd.read_csv(out_d / "Image.csv")
+        assert list(img_df["ImageNumber"]) == [1, 2]
+        assert list(img_df["Metadata_Site"]) == [1, 2]
+        for col in img_df.columns:
+            if col.startswith("PathName_") or col.startswith("URL_"):
+                for val in img_df[col].dropna().astype(str):
+                    assert "_tmp_w" not in val and "cp_cuda_analysis_run_" not in val and "/shard_" not in val, (
+                        label,
+                        col,
+                        val,
+                    )
+        # PathName_OrigDNA was recorded by Module 3 (qa_sub), so it must point to existing out_d/qa_sub
+        assert all(Path(p).resolve() == (out_d / "qa_sub").resolve() for p in img_df["PathName_OrigDNA"])
+
+    # 3. Constant-filename SaveImages collision across 2 FOVs must fail closed (both 1w and 2w)
+    coll_pipe = tmp_path / "const_collision.cppipe"
+    coll_pipe.write_text(
+        seq_pipe.read_text(encoding="utf-8")
+        .replace("Select method for constructing file names:Sequential numbers", "Select method for constructing file names:Single name")
+        .replace("Record the file and path information to the saved image?:Yes", "Record the file and path information to the saved image?:No"),
+        encoding="utf-8",
+    )
+    for w in (1, 2):
+        with pytest.raises(RuntimeError, match="Export filename collision"):
+            run_analysis(coll_pipe, ld_csv, tmp_path / f"out_coll_{w}w", workers=w, gpu="cpu", accelerated=True)

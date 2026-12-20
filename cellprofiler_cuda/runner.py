@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
+import urllib.request
 import uuid
 import warnings
 
@@ -1504,10 +1505,60 @@ def _norm_meta_lookup_val(col: str, val: Any) -> str:
     return s
 
 
+def _has_sequential_save_images(cppipe_path: Path) -> bool:
+    """Return True if an enabled `SaveImages` module uses `Sequential numbers` file naming."""
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None or hm.group(1) != "SaveImages":
+            continue
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                if k.strip() == "Select method for constructing file names":
+                    if decode_cp3_value(v.strip()).strip() == "Sequential numbers":
+                        return True
+    return False
+
+
+def _build_stage_path_rewrites(stage_dir: Optional[Path], output_dir: Path) -> Tuple[Optional[str], Optional[str], str, str]:
+    """Return `(path_regex_pattern, url_regex_pattern, dst_path_str, dst_url_prefix)` to replace
+    ephemeral per-worker/per-shard staging directories recorded by `SaveImages` with `output_dir`.
+    """
+    if stage_dir is None:
+        return None, None, "", ""
+    out_resolved = str(Path(output_dir).resolve())
+    out_url = "file:" + urllib.request.pathname2url(out_resolved)
+
+    path_prefixes = sorted({str(Path(stage_dir).resolve()).rstrip("/\\"), to_container_path(stage_dir).rstrip("/")})
+    path_alt = "|".join(re.escape(p) for p in path_prefixes if p)
+    path_pat = rf"^(?:{path_alt})[\\/](?:_tmp_w\d+[\\/]out|shard_\d+)(?=[\\/]|$)"
+
+    url_prefixes = sorted(
+        {
+            urllib.request.pathname2url(str(Path(stage_dir).resolve())).rstrip("/"),
+            urllib.request.pathname2url(to_container_path(stage_dir)).rstrip("/"),
+        }
+    )
+    url_alt = "|".join(re.escape(u) for u in url_prefixes if u)
+    url_pat = rf"^file:(?:{url_alt})/(?:_tmp_w\d+/out|shard_\d+)(?=/|$)"
+    return path_pat, url_pat, out_resolved, out_url
+
+
 def _merge_single_table_worker(
-    args: Tuple[str, List[Tuple[str, Dict[int, int]]], str, bool, Dict[int, str]]
+    args: Tuple[
+        str,
+        List[Tuple[str, Dict[int, int]]],
+        str,
+        bool,
+        Dict[int, str],
+        Tuple[Optional[str], Optional[str], str, str],
+    ]
 ) -> Dict[str, Any]:
-    table_name, shard_entries, out_dir_s, write_parquet, global_plate_by_img = args
+    table_name, shard_entries, out_dir_s, write_parquet, global_plate_by_img, path_rewrite = args
     out_dir = Path(out_dir_s)
     csv_conv = pacsv.ConvertOptions(
         column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
@@ -1539,6 +1590,21 @@ def _merge_single_table_worker(
         merged["Metadata_Plate"] = merged["ImageNumber"].map(
             lambda v: global_plate_by_img.get(int(v), "")
         )
+
+    path_pat, url_pat, dst_path_s, dst_url_s = path_rewrite
+    if not merged.empty and path_pat and url_pat:
+        path_re = re.compile(path_pat)
+        url_re = re.compile(url_pat)
+        for col in merged.columns:
+            if col.startswith("PathName_"):
+                merged[col] = merged[col].map(
+                    lambda v: path_re.sub(lambda _m: dst_path_s, v) if isinstance(v, str) else v
+                )
+            elif col.startswith("URL_"):
+                merged[col] = merged[col].map(
+                    lambda v: url_re.sub(lambda _m: dst_url_s, v) if isinstance(v, str) else v
+                )
+
     sort_cols = [c for c in ("ImageNumber", "ObjectNumber") if c in merged.columns]
     if sort_cols and not merged.empty:
         merged = merged.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
@@ -1558,6 +1624,9 @@ def merge_shard_csvs(
     *,
     write_parquet: bool = False,
     n_workers: int = 8,
+    explicit_shard_maps: Optional[Dict[str, Dict[int, int]]] = None,
+    preserve_image_numbers: bool = False,
+    stage_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Merge per-worker shard CSV tables into `output_dir` with deterministic global `ImageNumber` `1..N`."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1577,37 +1646,65 @@ def merge_shard_csvs(
     meta_cols = [c for c in ("Metadata_Plate", "Metadata_Well", "Metadata_Site") if c in load_data_df.columns]
 
     shard_maps: Dict[str, Dict[int, int]] = {}
-    if img_table is not None:
+    if explicit_shard_maps is not None:
+        shard_maps = dict(explicit_shard_maps)
+    elif preserve_image_numbers:
+        shard_maps = {}
+    elif img_table is not None:
         sample_img = next((Path(sd) / img_table for sd in shard_dirs if (Path(sd) / img_table).is_file()), None)
         sample_cols = set(pacsv.read_csv(str(sample_img)).column_names) if sample_img else set()
         shared_fn = [c for c in fn_cols if c in sample_cols]
         shared_meta = [c for c in meta_cols if c in sample_cols]
-        key_cols = shared_fn if shared_fn else shared_meta
-
-        global_lookup: Dict[Tuple[str, ...], int] = {}
-        if key_cols:
-            for idx, (_, row) in enumerate(load_data_df[key_cols].iterrows(), start=1):
-                global_lookup[tuple(_norm_meta_lookup_val(c, row[c]) for c in key_cols)] = idx
 
         csv_conv = pacsv.ConvertOptions(
             column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
         )
-        running_offset = 0
+        shard_dfs: List[Tuple[str, pd.DataFrame]] = []
         for sd in shard_dirs:
             img_p = Path(sd) / img_table
-            if not img_p.is_file():
+            if img_p.is_file():
+                shard_dfs.append((str(sd), pacsv.read_csv(str(img_p), convert_options=csv_conv).to_pandas()))
+
+        # Try shared FileName_* first, falling back to Metadata_* if SaveImages path-recording overwrote FileName_*
+        candidate_key_sets: List[List[str]] = []
+        if shared_fn:
+            candidate_key_sets.append(shared_fn)
+        if shared_meta:
+            candidate_key_sets.append(shared_meta)
+
+        matched = False
+        for key_cols in candidate_key_sets:
+            global_lookup: Dict[Tuple[str, ...], int] = {}
+            for idx, (_, row) in enumerate(load_data_df[key_cols].iterrows(), start=1):
+                global_lookup[tuple(_norm_meta_lookup_val(c, row[c]) for c in key_cols)] = idx
+            if len(global_lookup) != len(load_data_df):
                 continue
-            sdf = pacsv.read_csv(str(img_p), convert_options=csv_conv).to_pandas()
-            l2g: Dict[int, int] = {}
-            if key_cols and len(global_lookup) == len(load_data_df):
+            cand_maps: Dict[str, Dict[int, int]] = {}
+            ok = True
+            for sd_s, sdf in shard_dfs:
+                l2g: Dict[int, int] = {}
                 for _, row in sdf[key_cols + ["ImageNumber"]].iterrows():
                     k = tuple(_norm_meta_lookup_val(c, row[c]) for c in key_cols)
+                    if k not in global_lookup:
+                        ok = False
+                        break
                     l2g[int(row["ImageNumber"])] = global_lookup[k]
-            else:
+                if not ok:
+                    break
+                cand_maps[sd_s] = l2g
+            if ok:
+                shard_maps = cand_maps
+                matched = True
+                break
+
+        if not matched:
+            running_offset = 0
+            for sd_s, sdf in shard_dfs:
+                l2g = {}
                 for _, row in sdf[["ImageNumber"]].iterrows():
                     running_offset += 1
                     l2g[int(row["ImageNumber"])] = running_offset
-            shard_maps[str(sd)] = l2g
+                shard_maps[sd_s] = l2g
 
     global_plate_by_img: Dict[int, str] = {}
     if "Metadata_Plate" in load_data_df.columns:
@@ -1615,6 +1712,7 @@ def merge_shard_csvs(
             idx: str(val) for idx, val in enumerate(load_data_df["Metadata_Plate"].tolist(), start=1)
         }
 
+    path_rewrite = _build_stage_path_rewrites(stage_dir, output_dir)
     merge_tasks = [
         (
             tbl_name,
@@ -1622,6 +1720,7 @@ def merge_shard_csvs(
             str(output_dir),
             bool(write_parquet),
             global_plate_by_img,
+            path_rewrite,
         )
         for tbl_name in all_tables
     ]
@@ -1638,7 +1737,9 @@ def merge_shard_csvs(
 
 
 def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) -> List[str]:
-    """Move non-table outputs (e.g. SaveImages PNG/TIFF/NPY/H5, subfolders) from shard dirs into `output_dir`."""
+    """Move non-table outputs (e.g. SaveImages PNG/TIFF/NPY/H5, subfolders) from shard dirs into `output_dir`,
+    failing closed if multiple shards collide on the same relative output path.
+    """
     unique_moves: Dict[str, Tuple[Path, Path, str]] = {}
     for sd in shard_dirs:
         sd_p = Path(sd)
@@ -1649,6 +1750,12 @@ def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) 
                 continue
             rel = fp.relative_to(sd_p)
             rel_s = rel.as_posix()
+            if rel_s in unique_moves:
+                raise RuntimeError(
+                    f"Export filename collision across shards on {rel_s!r}: multiple FOVs wrote the same "
+                    "SaveImages output path. Use unique metadata tags (e.g. \\g<Well>_s\\g<Site>), "
+                    "'From image filename', or 'Sequential numbers'."
+                )
             unique_moves[rel_s] = (fp, output_dir / rel, rel_s)
 
     moves = list(unique_moves.values())
@@ -1816,6 +1923,7 @@ def _inspect_illum_cppipe_contract(
 
     expected: List[str] = []
     expected_by_plate_channel: Dict[str, Dict[str, str]] = {pid: {} for pid in unique_plates}
+    seen_expected_paths: Dict[str, Tuple[str, str]] = {}
     if not accelerated and save_specs:
         # Stock CP executes every enabled SaveImages step in the pipeline regardless of extra CSV columns
         for pid in unique_plates:
@@ -1823,6 +1931,13 @@ def _inspect_illum_cppipe_contract(
                 if method == "Single name" and sfn:
                     fn = _render_save_filename(sfn, ext, pid, sub_dir=sub_dir)
                     if fn is not None:
+                        if fn in seen_expected_paths:
+                            p_pid, p_ch = seen_expected_paths[fn]
+                            raise ValueError(
+                                f"Illumination SaveImages collision on {fn!r} between "
+                                f"(plate={p_pid}, channel={p_ch}) and (plate={pid}, channel={ch or '?'})"
+                            )
+                        seen_expected_paths[fn] = (pid, ch or "?")
                         expected.append(fn)
                         if ch:
                             expected_by_plate_channel[pid][ch] = fn
@@ -1832,10 +1947,16 @@ def _inspect_illum_cppipe_contract(
                 fname = f"{pid}_Illum{ch}.npy"
                 if ch in save_tmpl:
                     tmpl, ext, sub_dir = save_tmpl[ch]
-                    # Accelerated map-reduce writes flat files directly into stage_out
-                    fn = _render_save_filename(tmpl, ext, pid, sub_dir="")
+                    fn = _render_save_filename(tmpl, ext, pid, sub_dir=sub_dir)
                     if fn is not None:
                         fname = fn
+                if fname in seen_expected_paths:
+                    p_pid, p_ch = seen_expected_paths[fname]
+                    raise ValueError(
+                        f"Illumination SaveImages collision on {fname!r} between "
+                        f"(plate={p_pid}, channel={p_ch}) and (plate={pid}, channel={ch})"
+                    )
+                seen_expected_paths[fname] = (pid, ch)
                 expected.append(fname)
                 expected_by_plate_channel[pid][ch] = fname
     return {
@@ -2310,8 +2431,16 @@ def run_analysis(
         else:
             in_container_wall_sec = None
             n_shards = min(max(1, eff_workers), n_fovs)
+            if n_shards > 1 and _has_sequential_save_images(runtime_pipe):
+                print(
+                    "[cp4-cuda] Stock pipeline uses `Sequential numbers` SaveImages -> running 1 stock shard "
+                    "to preserve global 1..N export numbering without overwrites",
+                    flush=True,
+                )
+                n_shards = 1
             shard_indices = np.array_split(np.arange(n_fovs), n_shards)
             shard_tasks: List[Tuple[Path, Path]] = []
+            stock_shard_maps: Dict[str, Dict[int, int]] = {}
             for sid, idxs in enumerate(shard_indices):
                 if len(idxs) == 0:
                     continue
@@ -2321,6 +2450,9 @@ def run_analysis(
                 shard_out = stage_dir / f"shard_{sid:03d}"
                 shard_out.mkdir(parents=True, exist_ok=True)
                 shard_tasks.append((csv_p, shard_out))
+                stock_shard_maps[str(shard_out)] = {
+                    local_k: int(global_idx) + 1 for local_k, global_idx in enumerate(idxs, start=1)
+                }
 
             with cf.ThreadPoolExecutor(max_workers=len(shard_tasks)) as pool:
                 futs = [
@@ -2350,6 +2482,9 @@ def run_analysis(
                 output_dir,
                 write_parquet=write_parquet,
                 n_workers=min(eff_workers, 16),
+                explicit_shard_maps=None if accelerated else stock_shard_maps,
+                preserve_image_numbers=bool(accelerated),
+                stage_dir=stage_dir,
             )
             exported_files = _collect_shard_exported_files(shard_dirs, output_dir)
         else:

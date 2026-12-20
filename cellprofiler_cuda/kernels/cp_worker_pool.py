@@ -176,15 +176,39 @@ def run_illumination_mapreduce(
             raise ValueError(f"Unsupported illumination pipeline config for map-reduce on {ch}")
         chains[ch] = (mod_down, mod_calc, mod_up, mod_save)
 
-    def _render_illum_filename(ch: str, pid: str, mod_save: Optional[object]) -> str:
+    # Pre-index per-plate single-valued Metadata_* tags for rendering templates & subfolders
+    plate_meta_by_pid: Dict[str, Dict[str, str]] = {}
+    meta_cols = [c for c in rows[0].keys() if c.startswith("Metadata_")]
+    for pid, idxs in plate_groups.items():
+        pm: Dict[str, str] = {"Plate": str(pid)}
+        for mc in meta_cols:
+            vals = [str(rows[i].get(mc, "")) for i in idxs if str(rows[i].get(mc, ""))]
+            uniq = list(dict.fromkeys(vals))
+            if len(uniq) == 1:
+                pm[mc[len("Metadata_") :]] = uniq[0]
+        plate_meta_by_pid[pid] = pm
+
+    def _render_illum_relpath(ch: str, pid: str, mod_save: Optional[object]) -> Path:
         out_fname = f"{pid}_Illum{ch}.npy"
+        sub_dir = ""
+        pm = plate_meta_by_pid.get(pid, {"Plate": str(pid)})
         if mod_save is not None and hasattr(mod_save, "single_file_name"):
             tmpl = str(mod_save.single_file_name.value)
-            rendered = tmpl.replace("\\g<Plate>", str(pid))
+            rendered = tmpl
+            for tag, val in pm.items():
+                rendered = rendered.replace(f"\\g<{tag}>", val)
             if rendered and "\\g<" not in rendered:
                 ext = str(getattr(mod_save, "file_format", None).value if hasattr(mod_save, "file_format") else "npy").lower()
                 out_fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
-        return out_fname
+        if mod_save is not None and hasattr(mod_save, "pathname"):
+            pn = mod_save.pathname
+            if getattr(pn, "dir_choice", "") == "Default Output Folder sub-folder":
+                raw_sub = str(getattr(pn, "custom_path", "")).strip("/\\")
+                for tag, val in pm.items():
+                    raw_sub = raw_sub.replace(f"\\g<{tag}>", val)
+                if raw_sub and "\\g<" not in raw_sub:
+                    sub_dir = raw_sub
+        return (Path(sub_dir) / out_fname) if sub_dir else Path(out_fname)
 
     # Probe image dimensions from first FOV
     first_ch = channels[0]
@@ -253,6 +277,7 @@ def run_illumination_mapreduce(
             raise RuntimeError(f"Expected {n_total} illumination FOVs processed, got {total_count}")
 
         # Exact per-plate sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
+        written_rel_paths: Dict[str, Tuple[str, str]] = {}
         for ch, (sh, sw), mm_path in ch_specs:
             _, mod_calc, mod_up, mod_save = chains[ch]
             tiles = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(n_total, sh, sw))
@@ -276,8 +301,17 @@ def run_illumination_mapreduce(
                         int(np.round(float(scaled_img.pixel_data.shape[1]) * up_factor_x)),
                     )
                     upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
-                    out_fname = _render_illum_filename(ch, pid, mod_save)
-                    out_path = out_dir / out_fname
+                    rel_path = _render_illum_relpath(ch, pid, mod_save)
+                    rel_key = rel_path.as_posix()
+                    if rel_key in written_rel_paths:
+                        prev_pid, prev_ch = written_rel_paths[rel_key]
+                        raise ValueError(
+                            f"Illumination output filename collision on {rel_key!r} between "
+                            f"(plate={prev_pid}, channel={prev_ch}) and (plate={pid}, channel={ch})."
+                        )
+                    written_rel_paths[rel_key] = (pid, ch)
+                    out_path = out_dir / rel_path
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
                     fmt = (
                         str(mod_save.file_format.value).lower()
                         if (mod_save is not None and hasattr(mod_save, "file_format"))
@@ -426,6 +460,30 @@ def _analysis_worker_loop(
     tmp_out.mkdir(parents=True, exist_ok=True)
 
     cpprefs.set_default_output_directory(str(tmp_out))
+    # Patch SaveImages sequential numbering so per-FOV execution writes exact global 1..N sequence numbers
+    import cellprofiler.modules.saveimages as _si_mod
+
+    _seq_ctx = [0, len(_WORKER_ROWS)]
+    _orig_si_get_filename = _si_mod.SaveImages.get_filename
+
+    def _global_seq_get_filename(self, workspace, make_dirs=True, check_overwrite=True):
+        if self.file_name_method == _si_mod.FN_SEQUENTIAL and _seq_ctx[0] > 0:
+            g_num, g_tot = _seq_ctx[0], _seq_ctx[1]
+            orig_method = self.file_name_method.value
+            orig_sfn = self.single_file_name.value
+            ndigits = max(int(np.ceil(np.log10(g_tot + 1))), int(self.number_of_digits.value))
+            padded = str(g_num).zfill(ndigits)
+            self.file_name_method.value = _si_mod.FN_SINGLE_NAME
+            self.single_file_name.value = f"{orig_sfn}{padded}"
+            try:
+                return _orig_si_get_filename(self, workspace, make_dirs=make_dirs, check_overwrite=check_overwrite)
+            finally:
+                self.file_name_method.value = orig_method
+                self.single_file_name.value = orig_sfn
+        return _orig_si_get_filename(self, workspace, make_dirs=make_dirs, check_overwrite=check_overwrite)
+
+    _si_mod.SaveImages.get_filename = _global_seq_get_filename
+
     pipeline = cppipe.Pipeline()
     pipeline.load(_WORKER_PIPE_PATH)
     load_mod = pipeline.modules()[0]
@@ -447,6 +505,8 @@ def _analysis_worker_loop(
             if row_idx is None:
                 break
             local_img_num += 1
+            global_img_num = int(row_idx) + 1
+            _seq_ctx[0] = global_img_num
             cur_row = _WORKER_ROWS[row_idx]
             with open(tmp_csv, "w", encoding="utf-8", newline="") as fh:
                 w = csv.writer(fh)
@@ -457,7 +517,7 @@ def _analysis_worker_loop(
                 old_fp.unlink()
 
             if _WORKER_ACCEL:
-                set_direct_shard_sink((shard_dir, local_img_num, need_header))
+                set_direct_shard_sink((shard_dir, global_img_num, need_header))
             try:
                 pipeline.run(image_set_start=1, image_set_end=1)
             finally:
@@ -518,15 +578,22 @@ def _analysis_worker_loop(
                 need_header[fn] = _append_cp_csv_rewriting_imgnum(
                     fp,
                     shard_dir / fn,
-                    local_img_num,
+                    global_img_num,
                     need_header.get(fn, True),
                 )
-            # Preserve any non-table exports written by SaveImages / SaveCroppedObjects / etc.
+            # Preserve any non-table exports written by SaveImages / SaveCroppedObjects / etc.,
+            # failing closed on intra-run filename collisions rather than silently overwriting earlier FOVs.
             for fp in sorted(p for p in tmp_out.rglob("*") if p.is_file()):
                 if fp.parent == tmp_out and fp.suffix.lower() == ".csv":
                     continue
                 rel = fp.relative_to(tmp_out)
                 dst_fp = shard_dir / rel
+                if dst_fp.exists():
+                    raise RuntimeError(
+                        f"Export filename collision on {rel.as_posix()!r}: multiple FOVs wrote the same "
+                        "SaveImages output path. Use unique metadata tags (e.g. \\g<Well>_s\\g<Site>), "
+                        "'From image filename', or 'Sequential numbers'."
+                    )
                 dst_fp.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(fp), str(dst_fp))
             if done_counter is not None:

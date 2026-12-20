@@ -108,7 +108,9 @@ def run_illumination_mapreduce(
     import cellprofiler_core.pipeline as cppipe
     import cellprofiler_core.modules
     import cellprofiler.modules
+    import skimage.io
     import skimage.transform
+    import skimage.util
     from cellprofiler_core.image import Image as CPImage
 
     _set_single_thread_env()
@@ -119,15 +121,6 @@ def run_illumination_mapreduce(
     if not rows:
         raise ValueError(f"Empty illumination LoadData CSV: {load_data_csv}")
 
-    if not channels or (len(channels) == 1 and channels[0].lower() == "auto"):
-        channels = [
-            col[len("FileName_Orig") :]
-            for col in rows[0].keys()
-            if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in rows[0]
-        ]
-    if not channels:
-        raise ValueError(f"Could not infer Orig<Channel> columns from {load_data_csv}")
-
     plate_groups: Dict[str, List[int]] = {}
     for r_idx, r in enumerate(rows):
         pid = str(r.get("Metadata_Plate", "Plate")).strip() or "Plate"
@@ -137,6 +130,29 @@ def run_illumination_mapreduce(
     pipeline = cppipe.Pipeline()
     pipeline.load(str(cppipe_path))
     modules = list(pipeline.modules())
+
+    auto_channels = not channels or (len(channels) == 1 and channels[0].lower() == "auto")
+    if auto_channels:
+        # Derive channels from enabled Resize(Orig*) pipelines first so unused CSV columns are ignored
+        pipe_chs: List[str] = []
+        for m in modules:
+            if not m.enabled:
+                continue
+            if m.module_name == "Resize" and str(m.x_name.value).startswith("Orig"):
+                ch_nm = str(m.x_name.value)[len("Orig") :]
+                if (
+                    ch_nm not in pipe_chs
+                    and f"FileName_Orig{ch_nm}" in rows[0]
+                    and f"PathName_Orig{ch_nm}" in rows[0]
+                ):
+                    pipe_chs.append(ch_nm)
+        channels = pipe_chs or [
+            col[len("FileName_Orig") :]
+            for col in rows[0].keys()
+            if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in rows[0]
+        ]
+    if not channels:
+        raise ValueError(f"Could not infer Orig<Channel> columns from {load_data_csv}")
 
     # Resolve per-channel Resize(down) -> CorrectIlluminationCalculate -> Resize(up) [-> SaveImages] chain
     chains: Dict[str, Tuple[object, object, object, Optional[object]]] = {}
@@ -262,7 +278,30 @@ def run_illumination_mapreduce(
                     upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
                     out_fname = _render_illum_filename(ch, pid, mod_save)
                     out_path = out_dir / out_fname
-                    np.save(str(out_path), upsampled)
+                    fmt = (
+                        str(mod_save.file_format.value).lower()
+                        if (mod_save is not None and hasattr(mod_save, "file_format"))
+                        else "npy"
+                    )
+                    if fmt == "npy":
+                        np.save(str(out_path), upsampled)
+                    else:
+                        pixels = upsampled
+                        bit_depth = mod_save.get_bit_depth() if (mod_save is not None and hasattr(mod_save, "get_bit_depth")) else ""
+                        if bit_depth == "8-bit integer":
+                            pixels = skimage.util.img_as_ubyte(pixels)
+                        elif bit_depth == "16-bit integer":
+                            pixels = skimage.util.img_as_uint(pixels)
+                        elif bit_depth == "32-bit floating point":
+                            pixels = skimage.util.img_as_float32(pixels)
+                        save_kwargs = {}
+                        if fmt == "tiff" and mod_save is not None and getattr(getattr(mod_save, "tiff_compress", None), "value", False):
+                            save_kwargs["compress"] = 6
+                        if fmt == "h5":
+                            from cellprofiler.modules.saveimages import save_h5
+                            save_h5(str(out_path), pixels, volumetric=False)
+                        else:
+                            skimage.io.imsave(str(out_path), pixels, **save_kwargs)
             finally:
                 del tiles
     finally:

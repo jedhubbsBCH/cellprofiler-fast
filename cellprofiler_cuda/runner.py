@@ -550,6 +550,7 @@ def prepare_runtime_cppipe(
     cp3_enc = _is_cp3_encoded_pipeline(raw_text.splitlines())
 
     normalized_modules: List[List[str]] = []
+    disabled_outline_outputs: Set[str] = set()
     for mod in modules:
         head_match = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
         if head_match is None:
@@ -580,6 +581,13 @@ def prepare_runtime_cppipe(
 
         elif mod_name == "OverlayOutlines" and disable_outlines:
             out_mod[0] = out_mod[0].replace("|enabled:True|", "|enabled:False|")
+            for ln in out_mod[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    if k.strip() == "Name the output image":
+                        out_nm = decode_cp3_value(v.strip()).strip()
+                        if out_nm:
+                            disabled_outline_outputs.add(out_nm)
 
         elif mod_name == "SaveImages":
             is_outline_png = False
@@ -587,10 +595,10 @@ def prepare_runtime_cppipe(
                 if ":" in ln:
                     k, v = ln.split(":", 1)
                     ks = k.strip()
-                    vs = decode_cp3_value(v.strip())
+                    vs = decode_cp3_value(v.strip()).strip()
                     if ks == "Saved file format" and vs.lower() == "png":
                         is_outline_png = True
-                    if ks == "Select the image to save" and "Outline" in vs:
+                    if ks == "Select the image to save" and ("Outline" in vs or vs in disabled_outline_outputs):
                         is_outline_png = True
             if disable_outlines and is_outline_png:
                 out_mod[0] = out_mod[0].replace("|enabled:True|", "|enabled:False|")
@@ -605,29 +613,47 @@ def prepare_runtime_cppipe(
     return dst_cppipe
 
 
-# Complete 94-module CellProfiler 4.2.8 ImageName / ImageSubscriber / ImageListSubscriber setting catalog
+# Official CellProfiler 4.2.8 renamed/legacy module aliases (mirrors cellprofiler_core.utilities.core.modules)
+_CP428_RENAMED_MODULES: Dict[str, str] = {
+    "ApplyThreshold": "Threshold",
+    "CalculateImageOverlap": "MeasureImageOverlap",
+    "CropObjects": "SaveCroppedObjects",
+    "Dilation": "DilateImage",
+    "Erosion": "ErodeImage",
+    "MeasureCorrelation": "MeasureColocalization",
+    "MeasureNeurons": "MeasureObjectSkeleton",
+    "MeasureObjectRadialDistribution": "MeasureObjectIntensityDistribution",
+    "NoiseReduction": "ReduceNoise",
+    "ReassignObjectNumbers": "SplitOrMergeObjects",
+    "SplitIntoContiguousObjects": "SplitOrMergeObjects",
+}
+
+# Complete 94-module CellProfiler 4.2.8 catalog + official renamed/replaced legacy aliases
 _CP428_KNOWN_MODULES: Set[str] = {
-    "Align", "ApplyThreshold", "AssignParent", "Background", "Closing", "ClassifyObjects",
-    "Colocalization", "ColorToGray", "CombineObjects", "ConvertImageToObjects", "ConvertObjectsToImage",
-    "CorrectIlluminationApply", "CorrectIlluminationCalculate", "CreateBatchFiles", "Crop",
-    "DefineGrid", "DilateImage", "DilateObjects", "DisplayDataOnImage", "DisplayDensityPlot",
-    "DisplayHistogram", "DisplayPlatemap", "DisplayScatterPlot", "EditObjectsManually",
-    "EnhanceEdges", "EnhanceOrSuppressFeatures", "ErodeImage", "ErodeObjects", "ExpandOrShrinkObjects",
-    "ExportToDatabase", "ExportToSpreadsheet", "FileNameMetadata", "FillObjects", "FilterObjects",
-    "FlagImage", "FlipAndRotate", "GaussianFilter", "GrayToColor", "Groups", "HistogramMatching",
-    "IdentifyObjectsInGrid", "IdentifyPrimaryObjects", "IdentifySecondaryObjects",
-    "IdentifyTertiaryObjects", "ImageMath", "Images", "InvertForPrinting", "LabelImages",
-    "LoadData", "LoadImages", "LoadSingleImage", "MakeProjection", "MaskImage", "MaskObjects",
-    "MatchTemplate", "MeasureColocalization", "MeasureGranularity", "MeasureImageAreaOccupied",
-    "MeasureImageIntensity", "MeasureImageOverlap", "MeasureImageQuality", "MeasureImageSkeleton",
-    "MeasureObjectIntensity", "MeasureObjectIntensityDistribution", "MeasureObjectNeighbors",
-    "MeasureObjectOverlap", "MeasureObjectRadialDistribution", "MeasureObjectSizeShape",
-    "MeasureObjectSkeleton", "MeasureTexture", "MedialAxis", "MedianFilter", "Metadata",
-    "Morph", "MorphologicalSkeleton", "NamesAndTypes", "Opening", "OverlayObjects",
-    "OverlayOutlines", "ReduceNoise", "RelateObjects", "RemoveHoles", "RescaleIntensity",
-    "Resize", "ResizeObjects", "SaveCroppedObjects", "SaveImages", "ShrinkToObjectCenters",
-    "Smooth", "SplitOrMergeObjects", "StraightenWorms", "Threshold", "Tile", "TrackObjects",
-    "UnmixColors", "UntangleWorms", "Watershed",
+    "Align", "CalculateMath", "CalculateStatistics", "ClassifyObjects", "Closing", "ColorToGray",
+    "CombineObjects", "ConvertImageToObjects", "ConvertObjectsToImage", "CorrectIlluminationApply",
+    "CorrectIlluminationCalculate", "CreateBatchFiles", "Crop", "DefineGrid", "DilateImage",
+    "DilateObjects", "DisplayDataOnImage", "DisplayDensityPlot", "DisplayHistogram", "DisplayPlatemap",
+    "DisplayScatterPlot", "EditObjectsManually", "EnhanceEdges", "EnhanceOrSuppressFeatures",
+    "ErodeImage", "ErodeObjects", "ExpandOrShrinkObjects", "ExportToDatabase", "ExportToSpreadsheet",
+    "FillObjects", "FilterObjects", "FindMaxima", "FlagImage", "FlipAndRotate", "GaussianFilter",
+    "GrayToColor", "Groups", "IdentifyDeadWorms", "IdentifyObjectsInGrid", "IdentifyObjectsManually",
+    "IdentifyPrimaryObjects", "IdentifySecondaryObjects", "IdentifyTertiaryObjects", "ImageMath",
+    "Images", "InvertForPrinting", "LabelImages", "LoadData", "MakeProjection", "MaskImage",
+    "MaskObjects", "MatchTemplate", "MeasureColocalization", "MeasureGranularity",
+    "MeasureImageAreaOccupied", "MeasureImageIntensity", "MeasureImageOverlap", "MeasureImageQuality",
+    "MeasureImageSkeleton", "MeasureObjectIntensity", "MeasureObjectIntensityDistribution",
+    "MeasureObjectNeighbors", "MeasureObjectOverlap", "MeasureObjectSizeShape", "MeasureObjectSkeleton",
+    "MeasureTexture", "MedialAxis", "MedianFilter", "Metadata", "Morph", "MorphologicalSkeleton",
+    "NamesAndTypes", "Opening", "OverlayObjects", "OverlayOutlines", "ReduceNoise", "RelateObjects",
+    "RemoveHoles", "RescaleIntensity", "Resize", "ResizeObjects", "RunImageJMacro",
+    "SaveCroppedObjects", "SaveImages", "ShrinkToObjectCenters", "Smooth", "SplitOrMergeObjects",
+    "StraightenWorms", "Threshold", "Tile", "TrackObjects", "UnmixColors", "UntangleWorms",
+    "Watershed",
+    # Official CP 4.2.8 replaced_modules & deprecated aliases
+    "FileNameMetadata", "GroupMovieFrames", "IdentifyPrimLoG", "LoadImageDirectory", "LoadImages",
+    "LoadSingleImage",
+    *_CP428_RENAMED_MODULES.keys(),
 }
 
 _CP428_IMAGE_PROVIDERS: Set[str] = {
@@ -728,19 +754,27 @@ _IMAGEMATH_UNARY_OPS: Set[str] = {
 _IGNORED_IMAGE_TOKENS: Set[str] = {
     "",
     "None",
+    "Leave blank",
     "Leave this black",
     "Do not use",
     "From image filename",
 }
 
 
-def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -> None:
+def _validate_load_data_against_cppipe(
+    cppipe_path: Path,
+    ld_df: pd.DataFrame,
+    *,
+    disable_outlines: bool = False,
+    disable_image_quality: bool = False,
+) -> None:
     """Fail closed before container launch if `ld_df` is missing image columns required by `cppipe_path`."""
     raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
     _, modules = _split_cppipe_modules(raw_text)
     has_load_data = False
     has_unknown_plugin_module = False
     produced: Set[str] = set()
+    disabled_outline_outputs: Set[str] = set()
     required_external: List[str] = []
 
     for mod in modules:
@@ -749,31 +783,61 @@ def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -
         hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
         if hm is None:
             continue
-        mod_name = hm.group(1)
-        if mod_name == "LoadData":
+        raw_mod_name = hm.group(1)
+        if raw_mod_name == "LoadData":
             has_load_data = True
             continue
-        if mod_name not in _CP428_KNOWN_MODULES:
+        if raw_mod_name not in _CP428_KNOWN_MODULES:
             has_unknown_plugin_module = True
+        mod_name = _CP428_RENAMED_MODULES.get(raw_mod_name, raw_mod_name)
 
-        mod_produced: Set[str] = set()
-        mod_consumed: List[str] = []
-
-        # Module-specific state for conditional settings so inactive GUI fields are ignored
-        im_operation = ""
-        im_operand_kind = "Image"
-        im_select_idx = 0
-        miq_mode = "Select..."
-        save_name_method = ""
-
+        # First pass over module settings to capture conditional GUI toggle values
+        parsed_pairs: List[Tuple[str, str]] = []
+        mod_kv: Dict[str, str] = {}
         for ln in mod[1:]:
             if ":" not in ln:
                 continue
             k, v = ln.split(":", 1)
             ks = k.strip()
             val = decode_cp3_value(v.strip()).strip()
+            parsed_pairs.append((ks, val))
+            mod_kv[ks] = val
 
-            if mod_name == "ImageMath":
+        # Mirror prepare_runtime_cppipe module disabling when called from run_analysis
+        if mod_name == "MeasureImageQuality" and disable_image_quality:
+            continue
+        if mod_name == "OverlayOutlines" and disable_outlines:
+            out_nm = mod_kv.get("Name the output image", "")
+            if out_nm:
+                disabled_outline_outputs.add(out_nm)
+            continue
+        if mod_name == "SaveImages" and disable_outlines:
+            saved_img = mod_kv.get("Select the image to save", "")
+            is_outline_png = (
+                mod_kv.get("Saved file format", "").lower() == "png"
+                or "Outline" in saved_img
+                or saved_img in disabled_outline_outputs
+            )
+            if is_outline_png:
+                continue
+
+        mod_produced: Set[str] = set()
+        mod_consumed: List[str] = []
+
+        # Sequential state for repeated ImageMath operand pairs
+        im_operation = mod_kv.get("Operation", "")
+        im_operand_kind = "Image"
+        im_select_idx = 0
+
+        for ks, val in parsed_pairs:
+            # Module-specific conditional visibility gating (exact CP 4.2.8 visible_settings() rules)
+            if mod_name == "OverlayOutlines":
+                if (
+                    ks == "Select image on which to display outlines"
+                    and mod_kv.get("Display outlines on a blank image?", "No").lower() == "yes"
+                ):
+                    continue
+            elif mod_name == "ImageMath":
                 if ks == "Operation":
                     im_operation = val
                     continue
@@ -787,19 +851,161 @@ def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -
                     if im_operand_kind != "Image":
                         continue
             elif mod_name == "MeasureImageQuality":
-                if ks == "Calculate metrics for which images?":
-                    miq_mode = val
+                if (
+                    ks in _CP428_LIST_CONSUMERS
+                    and mod_kv.get("Calculate metrics for which images?", "Select...") == "All loaded images"
+                ):
                     continue
-                if ks in _CP428_LIST_CONSUMERS and miq_mode == "All loaded images":
+            elif mod_name == "MeasureImageAreaOccupied":
+                if (
+                    ks == "Select binary images to measure"
+                    and mod_kv.get("Measure the area occupied by", "Binary Image") == "Objects"
+                ):
                     continue
             elif mod_name == "SaveImages":
-                if ks == "Select method for constructing file names":
-                    save_name_method = val
-                    continue
                 if ks in ("Select image name for file prefix", "Select image name to use as a prefix"):
-                    if save_name_method == "From image filename" and val not in _IGNORED_IMAGE_TOKENS:
+                    if (
+                        mod_kv.get("Select method for constructing file names", "") == "From image filename"
+                        and val not in _IGNORED_IMAGE_TOKENS
+                    ):
                         mod_consumed.append(val)
                     continue
+            elif mod_name == "SaveCroppedObjects":
+                if (
+                    ks == "Image to crop"
+                    and mod_kv.get("Do you want to save cropped images or object masks?", "Images") != "Images"
+                ):
+                    continue
+                if ks in ("Select image name for file prefix", "Select image name to use as a prefix"):
+                    if (
+                        mod_kv.get("Prefix saved crop image name with input image name?", "No").lower() == "yes"
+                        and val not in _IGNORED_IMAGE_TOKENS
+                    ):
+                        mod_consumed.append(val)
+                    continue
+            elif mod_name == "Crop":
+                shape = mod_kv.get("Select the cropping shape", "Rectangle")
+                if ks == "Select the masking image" and shape != "Image":
+                    continue
+                if ks == "Select the image with a cropping mask" and shape != "Previous cropping":
+                    continue
+            elif mod_name == "DefineGrid":
+                if ks == "Select the image to display when drawing":
+                    if not (
+                        mod_kv.get("Select the method to define the grid", "Automatic") == "Manual"
+                        and mod_kv.get("Select the method to define the grid manually", "Mouse") == "Mouse"
+                    ):
+                        continue
+            elif mod_name == "EditObjectsManually":
+                if (
+                    ks == "Select the guiding image"
+                    and mod_kv.get("Display a guiding image?", "Yes").lower() != "yes"
+                ):
+                    continue
+            elif mod_name == "ExportToSpreadsheet":
+                if ks == "Select the image to use as the identifier":
+                    if not (
+                        mod_kv.get("Create a GenePattern GCT file?", "No").lower() == "yes"
+                        and mod_kv.get("Select source of sample row name", "Metadata") == "Image filename"
+                    ):
+                        continue
+            elif mod_name == "FindMaxima":
+                if (
+                    ks == "Select the image to use as a mask"
+                    and mod_kv.get("Method for excluding background", "Threshold") != "Mask"
+                ):
+                    continue
+            elif mod_name == "GrayToColor":
+                scheme = mod_kv.get("Select a color scheme", "RGB")
+                if ks in (
+                    "Select the image to be colored red",
+                    "Select the image to be colored green",
+                    "Select the image to be colored blue",
+                ) and scheme != "RGB":
+                    continue
+                if ks in (
+                    "Select the image to be colored cyan",
+                    "Select the image to be colored magenta",
+                    "Select the image to be colored yellow",
+                    "Select the image that determines brightness",
+                ) and scheme != "CMYK":
+                    continue
+                if ks == "Image name" and scheme not in ("Stack", "Composite"):
+                    continue
+            elif mod_name == "InvertForPrinting":
+                in_type = mod_kv.get("Input image type", "Color")
+                if ks == "Select the color image" and in_type != "Color":
+                    continue
+                if ks == "Select the red image" and not (
+                    in_type == "Grayscale" and mod_kv.get("Use a red image?", "Yes").lower() == "yes"
+                ):
+                    continue
+                if ks == "Select the green image" and not (
+                    in_type == "Grayscale" and mod_kv.get("Use a green image?", "Yes").lower() == "yes"
+                ):
+                    continue
+                if ks == "Select the blue image" and not (
+                    in_type == "Grayscale" and mod_kv.get("Use a blue image?", "Yes").lower() == "yes"
+                ):
+                    continue
+            elif mod_name == "MaskImage":
+                if (
+                    ks == "Select image for mask"
+                    and mod_kv.get("Use objects or an image as a mask?", "Objects") != "Image"
+                ):
+                    continue
+            elif mod_name == "MaskObjects":
+                if (
+                    ks == "Select the masking image"
+                    and mod_kv.get(
+                        "Mask using a region defined by other objects or by binary image?", "Objects"
+                    )
+                    != "Image"
+                ):
+                    continue
+            elif mod_name == "MeasureObjectSkeleton":
+                if (
+                    ks == "Intensity image"
+                    and mod_kv.get("Export the skeleton graph relationships?", "No").lower() != "yes"
+                ):
+                    continue
+            elif mod_name == "RescaleIntensity":
+                if (
+                    ks == "Select image to match in maximum intensity"
+                    and mod_kv.get("Rescaling method", "")
+                    != "Match the image's maximum to another image's maximum"
+                ):
+                    continue
+            elif mod_name == "Resize":
+                if ks == "Select the image with the desired dimensions":
+                    if not (
+                        mod_kv.get("Resizing method", "") == "Resize by specifying desired final dimensions"
+                        and mod_kv.get("Method to specify the dimensions", "Manual") == "Image"
+                    ):
+                        continue
+            elif mod_name == "ResizeObjects":
+                if (
+                    ks == "Select the image with the desired dimensions"
+                    and mod_kv.get("Method", "Factor") != "Match Image"
+                ):
+                    continue
+            elif mod_name == "SplitOrMergeObjects":
+                if ks == "Select the grayscale image to guide merging":
+                    if not (
+                        mod_kv.get("Operation", "Merge") == "Merge"
+                        and mod_kv.get("Merging method", "Distance") == "Distance"
+                        and mod_kv.get("Merge using a grayscale image?", "No").lower() == "yes"
+                    ):
+                        continue
+            elif mod_name == "Watershed":
+                if ks in ("Markers", "Mask") and mod_kv.get("Generate from", "Distance") != "Markers":
+                    continue
+                if ks == "Reference Image":
+                    if not (
+                        mod_kv.get("Use advanced settings?", "No").lower() == "yes"
+                        and mod_kv.get("Declump method", "Shape") == "Intensity"
+                    ):
+                        continue
 
             if val in _IGNORED_IMAGE_TOKENS:
                 continue
@@ -1441,8 +1647,15 @@ def _parse_illum_cppipe_contract(
     cppipe_path: Path,
     ld_df: pd.DataFrame,
     channels: Union[str, Sequence[str]],
+    *,
+    accelerated: bool = True,
 ) -> Tuple[List[str], List[str], List[str]]:
-    """Resolve `(unique_plates, resolved_channels, expected_npy_filenames)` and validate multi-plate grouping."""
+    """Resolve `(unique_plates, resolved_channels, expected_filenames)` from pipeline `SaveImages` steps
+    and validate multi-plate grouping.
+
+    Extra unused `Orig*` columns in `ld_df` (e.g. `OrigBrightfield` when the pipeline only calculates
+    and saves fluorescence channels) are excluded automatically.
+    """
     if "Metadata_Plate" in ld_df.columns:
         unique_plates = [str(p).strip() or "Plate" for p in dict.fromkeys(ld_df["Metadata_Plate"].tolist())]
     else:
@@ -1452,23 +1665,21 @@ def _parse_illum_cppipe_contract(
         ch_tokens = [c.strip() for c in channels.split(",") if c.strip()]
     else:
         ch_tokens = [str(c).strip() for c in channels if str(c).strip()]
-    if not ch_tokens or (len(ch_tokens) == 1 and ch_tokens[0].lower() == "auto"):
-        resolved_channels = [
-            col[len("FileName_Orig") :]
-            for col in ld_df.columns
-            if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in ld_df.columns
-        ]
-    else:
-        resolved_channels = ch_tokens
-    if not resolved_channels:
-        raise ValueError("Could not infer illumination Orig<Channel> columns from LoadData.")
+    explicit_channels = bool(ch_tokens) and not (len(ch_tokens) == 1 and ch_tokens[0].lower() == "auto")
 
     raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
     _, modules = _split_cppipe_modules(raw_text)
     groups_by_plate = False
-    down_out: Dict[str, str] = {}
-    calc_out: Dict[str, str] = {}
-    up_out: Dict[str, str] = {}
+
+    # Track image-to-channel lineage across Resize, CorrectIlluminationCalculate, and intermediate transforms
+    img_to_channel: Dict[str, str] = {}
+    for col in ld_df.columns:
+        if col.startswith("FileName_"):
+            img_nm = col[len("FileName_") :]
+            img_to_channel[img_nm] = img_nm[len("Orig") :] if img_nm.startswith("Orig") else img_nm
+
+    calc_channels: List[str] = []
+    save_specs: List[Tuple[Optional[str], str, str, str]] = []  # (linked_ch, method, sfn, ext)
     save_tmpl: Dict[str, Tuple[str, str]] = {}
 
     for mod in modules:
@@ -1477,7 +1688,7 @@ def _parse_illum_cppipe_contract(
         hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
         if hm is None:
             continue
-        mname = hm.group(1)
+        mname = _CP428_RENAMED_MODULES.get(hm.group(1), hm.group(1))
         kv: Dict[str, str] = {}
         for ln in mod[1:]:
             if ":" in ln:
@@ -1491,25 +1702,34 @@ def _parse_illum_cppipe_contract(
         elif mname == "Resize":
             inp = kv.get("Select the input image", "")
             out = kv.get("Name the output image", "")
-            if inp.startswith("Orig") and out:
-                down_out[inp[len("Orig") :]] = out
-            else:
-                for ch, calc_img in calc_out.items():
-                    if inp == calc_img and out:
-                        up_out[ch] = out
+            if out:
+                if inp in img_to_channel:
+                    img_to_channel[out] = img_to_channel[inp]
+                elif inp.startswith("Orig"):
+                    img_to_channel[out] = inp[len("Orig") :]
         elif mname == "CorrectIlluminationCalculate":
             inp = kv.get("Select the input image", "")
             out = kv.get("Name the output image", "")
-            for ch, d_img in down_out.items():
-                if inp == d_img and out:
-                    calc_out[ch] = out
+            ch = img_to_channel.get(inp) or (inp[len("Orig") :] if inp.startswith("Orig") else "")
+            if ch:
+                if ch not in calc_channels:
+                    calc_channels.append(ch)
+                if out:
+                    img_to_channel[out] = ch
         elif mname == "SaveImages":
             inp = kv.get("Select the image to save", "")
+            method = kv.get("Select method for constructing file names", "Single name")
             sfn = kv.get("Enter single file name", "")
             ext = kv.get("Saved file format", "npy").lower()
-            for ch, u_img in up_out.items():
-                if inp == u_img and sfn:
-                    save_tmpl[ch] = (sfn, ext)
+            ch = img_to_channel.get(inp)
+            save_specs.append((ch, method, sfn, ext))
+            if ch and method == "Single name" and sfn:
+                save_tmpl[ch] = (sfn, ext)
+        else:
+            inp = kv.get("Select the input image", "")
+            out = kv.get("Name the output image", "")
+            if inp in img_to_channel and out:
+                img_to_channel[out] = img_to_channel[inp]
 
     if len(unique_plates) > 1 and not groups_by_plate:
         raise ValueError(
@@ -1518,16 +1738,65 @@ def _parse_illum_cppipe_contract(
             "or separate per-plate LoadData CSVs."
         )
 
+    if explicit_channels:
+        resolved_channels = ch_tokens
+    else:
+        saved_chs = [ch for ch, _, _, _ in save_specs if ch]
+        if saved_chs:
+            resolved_channels = list(dict.fromkeys(saved_chs))
+        elif calc_channels:
+            resolved_channels = list(dict.fromkeys(calc_channels))
+        else:
+            resolved_channels = [
+                col[len("FileName_Orig") :]
+                for col in ld_df.columns
+                if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in ld_df.columns
+            ]
+    if not resolved_channels:
+        raise ValueError("Could not infer illumination channels from pipeline or LoadData.")
+
+    # Pre-index per-plate unique metadata tags for rendering non-Plate tags like \g<Batch>
+    plate_meta_by_pid: Dict[str, Dict[str, str]] = {}
+    meta_cols = [c for c in ld_df.columns if c.startswith("Metadata_")]
+    if "Metadata_Plate" in ld_df.columns:
+        for pid in unique_plates:
+            sub = ld_df[ld_df["Metadata_Plate"] == pid]
+            pm: Dict[str, str] = {"Plate": str(pid)}
+            for mc in meta_cols:
+                vals = [str(v) for v in dict.fromkeys(sub[mc].tolist()) if str(v)]
+                if len(vals) == 1:
+                    pm[mc[len("Metadata_") :]] = vals[0]
+            plate_meta_by_pid[pid] = pm
+    else:
+        plate_meta_by_pid[unique_plates[0]] = {"Plate": str(unique_plates[0])}
+
+    def _render_save_filename(tmpl: str, ext: str, pid: str) -> Optional[str]:
+        rendered = tmpl
+        for tag, val in plate_meta_by_pid.get(pid, {"Plate": str(pid)}).items():
+            rendered = rendered.replace(f"\\g<{tag}>", val)
+        if not rendered or "\\g<" in rendered:
+            return None
+        return rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
+
     expected: List[str] = []
-    for pid in unique_plates:
-        for ch in resolved_channels:
-            fname = f"{pid}_Illum{ch}.npy"
-            if ch in save_tmpl:
-                tmpl, ext = save_tmpl[ch]
-                rendered = tmpl.replace("\\g<Plate>", str(pid))
-                if rendered and "\\g<" not in rendered:
-                    fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
-            expected.append(fname)
+    if not accelerated and save_specs:
+        # Stock CP executes every enabled SaveImages step in the pipeline regardless of extra CSV columns
+        for pid in unique_plates:
+            for ch, method, sfn, ext in save_specs:
+                if method == "Single name" and sfn:
+                    fn = _render_save_filename(sfn, ext, pid)
+                    if fn is not None:
+                        expected.append(fn)
+    else:
+        for pid in unique_plates:
+            for ch in resolved_channels:
+                fname = f"{pid}_Illum{ch}.npy"
+                if ch in save_tmpl:
+                    tmpl, ext = save_tmpl[ch]
+                    fn = _render_save_filename(tmpl, ext, pid)
+                    if fn is not None:
+                        fname = fn
+                expected.append(fname)
     return unique_plates, resolved_channels, expected
 
 
@@ -1549,7 +1818,9 @@ def run_illumination(
     if len(ld_df) == 0:
         raise ValueError("LoadData has 0 rows")
     _validate_load_data_against_cppipe(cppipe, ld_df)
-    unique_plates, resolved_channels, expected_filenames = _parse_illum_cppipe_contract(cppipe, ld_df, channels)
+    unique_plates, resolved_channels, expected_filenames = _parse_illum_cppipe_contract(
+        cppipe, ld_df, channels, accelerated=accelerated
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
@@ -1578,9 +1849,11 @@ def run_illumination(
             for raw_pid in unique_plates:
                 if len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit():
                     stripped_prefix = f"{int(raw_pid)}_"
-                    for fp in sorted(stage_out.glob(f"{stripped_prefix}*.npy")):
-                        dst_fp = stage_out / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
-                        fp.rename(dst_fp)
+                    for fp in sorted(p for p in stage_out.rglob("*") if p.is_file()):
+                        if fp.name.startswith(stripped_prefix):
+                            dst_fp = fp.parent / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
+                            if not dst_fp.exists():
+                                fp.rename(dst_fp)
         elif kind == "local":
             cmd = [
                 str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
@@ -1646,9 +1919,18 @@ def run_illumination(
             )
 
         written_names: List[str] = []
-        for fp in sorted(stage_out.glob("*.npy")):
-            shutil.move(str(fp), str(output_dir / fp.name))
-            written_names.append(fp.name)
+        staged_files = sorted(p for p in stage_out.rglob("*") if p.is_file())
+        if not staged_files:
+            raise RuntimeError(
+                f"Illumination calculation completed without writing any output files. "
+                f"Existing files in {output_dir} were left untouched."
+            )
+        for fp in staged_files:
+            rel = fp.relative_to(stage_out)
+            dst_fp = output_dir / rel
+            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(fp), str(dst_fp))
+            written_names.append(rel.as_posix())
 
         wall_sec = round(time.perf_counter() - t0, 3)
         return {
@@ -1688,7 +1970,12 @@ def run_analysis(
     n_fovs = len(ld_df)
     if n_fovs == 0:
         raise ValueError("LoadData has 0 rows")
-    _validate_load_data_against_cppipe(cppipe, ld_df)
+    _validate_load_data_against_cppipe(
+        cppipe,
+        ld_df,
+        disable_outlines=disable_outlines,
+        disable_image_quality=disable_image_quality,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
 

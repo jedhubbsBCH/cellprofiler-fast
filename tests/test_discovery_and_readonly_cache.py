@@ -550,3 +550,128 @@ def test_win32_platform_simulation_locks_mounts_and_docker_gpus_detection(
     assert resolve_gpu_device("auto") == "cpu"
     with pytest.raises(RuntimeError, match="docker run --gpus all"):
         resolve_gpu_device("cuda:0")
+
+
+def test_preflight_overlayoutlines_blank_image_and_complete_cp428_module_catalog(tmp_path: Path) -> None:
+    """Verify OverlayOutlines blank-image gating, disable_outlines alignment, conditional subscribers,
+    and fail-closed behavior for all 94 CP 4.2.8 modules + legacy aliases (CalculateMath, RunImageJMacro,
+    MeasureCorrelation, MeasureNeurons).
+    """
+    ld_df = pd.DataFrame(
+        [{"Metadata_Plate": "P1", "FileName_OrigDNA": "a.tif", "PathName_OrigDNA": str(tmp_path)}]
+    )
+
+    # 1. OverlayOutlines with Display outlines on a blank image?:Yes ignores background image even when enabled
+    pipe_oo_blank = tmp_path / "adipocytes_blank_outline.cppipe"
+    pipe_oo_blank.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\nDateRevision:428\nGitHash:\nModuleCount:4\nHasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Base image location:None|\n\n"
+        "OverlayOutlines:[module_num:2|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Display outlines on a blank image?:Yes\n"
+        "    Select image on which to display outlines:NonExistentBackground\n"
+        "    Name the output image:NucleiOverlay\n\n"
+        "MeasureImageAreaOccupied:[module_num:3|svn_version:'Unknown'|variable_revision_number:5|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Measure the area occupied by:Objects\n"
+        "    Select binary images to measure:StaleUnusedBinary\n\n"
+        "SaveImages:[module_num:4|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the image to save:NucleiOverlay\n"
+        "    Saved file format:tiff\n",
+        encoding="utf-8",
+    )
+    _validate_load_data_against_cppipe(pipe_oo_blank, ld_df, disable_outlines=False)
+    _validate_load_data_against_cppipe(pipe_oo_blank, ld_df, disable_outlines=True)
+
+    # 2. OverlayOutlines with Display outlines on a blank image?:No requires background unless disable_outlines=True
+    pipe_oo_bg = tmp_path / "outline_with_bg.cppipe"
+    pipe_oo_bg.write_text(
+        pipe_oo_blank.read_text(encoding="utf-8").replace(
+            "Display outlines on a blank image?:Yes",
+            "Display outlines on a blank image?:No",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="NonExistentBackground"):
+        _validate_load_data_against_cppipe(pipe_oo_bg, ld_df, disable_outlines=False)
+    _validate_load_data_against_cppipe(pipe_oo_bg, ld_df, disable_outlines=True)
+
+    # 3. Real CP 4.2.8 modules (CalculateMath, RunImageJMacro) & legacy aliases (MeasureCorrelation, MeasureNeurons)
+    #    must NOT downgrade missing required channels to a custom-plugin warning
+    for extra_mod in (
+        "CalculateMath:[module_num:3|svn_version:'Unknown'|variable_revision_number:3|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n    Name the output measurement:Ratio\n",
+        "RunImageJMacro:[module_num:3|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n    Select an image to send to your macro:OrigDNA\n",
+        "MeasureCorrelation:[module_num:3|svn_version:'Unknown'|variable_revision_number:3|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n    Select an image to measure:OrigDNA\n",
+        "MeasureNeurons:[module_num:3|svn_version:'Unknown'|variable_revision_number:3|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n    Select the skeletonized image:OrigDNA\n    Export the skeleton graph relationships?:No\n    Intensity image:UnusedGraphIntensity\n",
+    ):
+        p_mod = tmp_path / "missing_with_known_mod.cppipe"
+        p_mod.write_text(
+            "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+            "Version:5\nDateRevision:428\nGitHash:\nModuleCount:3\nHasImagePlaneDetails:False\n\n"
+            "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+            "    Base image location:None|\n\n"
+            "MeasureImageIntensity:[module_num:2|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+            "    Select images to measure:OrigDNA, OrigMito\n\n"
+            + extra_mod,
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="OrigMito"):
+            _validate_load_data_against_cppipe(p_mod, ld_df)
+
+
+def test_illum_extra_unused_channel_and_32bit_tiff_output_stock_and_accel(tmp_path: Path) -> None:
+    """Verify stock & accelerated illumination ignore unused LoadData channels (e.g. OrigBrightfield),
+    preserve 32-bit TIFF outputs (not just *.npy), and keep zero-padded plate IDs intact.
+    """
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(123)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito", "Brightfield"]
+    row = {"Metadata_Plate": "000123", "Metadata_Well": "A01", "Metadata_Site": "1"}
+    for ch in channels:
+        arr = rng.integers(100, 3000, size=(80, 80), dtype=np.uint16)
+        fn = f"img_{ch}.tif"
+        PILImage.fromarray(arr).save(img_dir / fn)
+        row[f"FileName_Orig{ch}"] = fn
+        row[f"PathName_Orig{ch}"] = str(img_dir)
+
+    ld_csv = tmp_path / "load_data_with_extra_bf.csv"
+    pd.DataFrame([row]).to_csv(ld_csv, index=False)
+
+    # Convert bundled 5-channel illumination pipeline to 32-bit floating point TIFF output
+    tiff_pipe = tmp_path / "illum_5ch_tiff.cppipe"
+    tiff_pipe.write_text(
+        BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+        .replace("Saved file format:npy", "Saved file format:tiff")
+        .replace("Image bit depth:8-bit integer", "Image bit depth:32-bit floating point"),
+        encoding="utf-8",
+    )
+
+    # Contract check: extra OrigBrightfield is excluded, and all 5 expected outputs are .tiff
+    plates, chs_stock, exp_stock = _parse_illum_cppipe_contract(
+        tiff_pipe, _read_load_data_csv(ld_csv), "auto", accelerated=False
+    )
+    assert plates == ["000123"]
+    assert "Brightfield" not in chs_stock and len(chs_stock) == 5
+    assert len(exp_stock) == 5 and all(fn.startswith("000123_") and fn.endswith(".tiff") for fn in exp_stock)
+
+    # Live Stock CP 4.2.8 run with extra OrigBrightfield + 32-bit TIFF + zero-padded plate ID
+    out_stock = tmp_path / "out_stock_tiff"
+    res_stock = run_illumination(tiff_pipe, ld_csv, out_stock, channels="auto", workers=1, accelerated=False)
+    assert sorted(res_stock["outputs"]) == sorted(exp_stock)
+    for fn in exp_stock:
+        fp = out_stock / fn
+        assert fp.is_file() and fp.stat().st_size > 0
+        with PILImage.open(fp) as im:
+            arr = np.asarray(im)
+            assert arr.dtype == np.float32 and arr.shape == (80, 80)
+
+    # Live Accelerated run on same 32-bit TIFF pipeline + extra OrigBrightfield must match Stock bit-identically
+    out_accel = tmp_path / "out_accel_tiff"
+    res_accel = run_illumination(tiff_pipe, ld_csv, out_accel, channels="auto", workers=1, accelerated=True)
+    assert sorted(res_accel["outputs"]) == sorted(exp_stock)
+    for fn in exp_stock:
+        with PILImage.open(out_stock / fn) as im_s, PILImage.open(out_accel / fn) as im_a:
+            assert np.array_equal(np.asarray(im_s), np.asarray(im_a)), f"TIFF mismatch on {fn}"

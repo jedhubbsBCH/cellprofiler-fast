@@ -10,6 +10,7 @@ scikit-image 0.18.3, centrosome 1.2.3).
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -25,13 +26,35 @@ import skimage.util
 _LIB: Optional[ctypes.CDLL] = None
 _PATCHED = False
 _GPU_BACKEND: Optional[Any] = None
+_FALLBACK_WARNINGS: set = set()
+
+
+def record_fallback_warning(message: str) -> None:
+    """Record a deduplicated runtime notice when a module falls back to stock CellProfiler."""
+    _FALLBACK_WARNINGS.add(str(message))
+
+
+def get_fallback_warnings() -> list:
+    """Return sorted deduplicated fallback notices observed in this worker process."""
+    return sorted(_FALLBACK_WARNINGS)
+
+
+def clear_fallback_warnings() -> None:
+    _FALLBACK_WARNINGS.clear()
 
 
 def _default_so_path() -> Path:
     env_path = os.environ.get("CP_ACCEL_SO")
     if env_path:
         return Path(env_path)
-    return Path(__file__).resolve().parent / "_cp_kernels_cp428.so"
+    kdir = Path(__file__).resolve().parent
+    c_src = kdir / "_cp_kernels.c"
+    if c_src.is_file():
+        h = hashlib.sha256(c_src.read_bytes()).hexdigest()[:12]
+        prebuilt = kdir / "prebuilt" / "linux_x86_64" / f"_cp_kernels_cp428_{h}.so"
+        if prebuilt.is_file():
+            return prebuilt
+    return kdir / "_cp_kernels_cp428.so"
 
 
 def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
@@ -451,6 +474,8 @@ def _patch_enhance_speckles(lib: ctypes.CDLL) -> None:
 
     def fast_enhance_speckles(self, image, radius, accuracy):
         if image.volumetric or accuracy == "Slow" or radius <= 3:
+            if image.volumetric:
+                record_fallback_warning("EnhanceOrSuppressFeatures: fell back to stock CellProfiler on 3D volumetric image")
             return orig_enhance_speckles(self, image, radius, accuracy)
 
         data = self._EnhanceOrSuppressFeatures__mask(image.pixel_data, image.mask)
@@ -663,6 +688,7 @@ def _patch_measure_colocalization(lib: ctypes.CDLL) -> None:
 
         labels = objects.segmented
         if labels.ndim != 2:
+            record_fallback_warning(f"MeasureColocalization: fell back to stock CellProfiler on 3D objects '{object_name}'")
             return orig_pair_objects(self, workspace, first_image_name, second_image_name, object_name)
 
         try:
@@ -1061,6 +1087,7 @@ def _patch_measure_granularity(lib: ctypes.CDLL) -> None:
     def fast_run_on_image(self, workspace, image_name):
         im = workspace.image_set.get_image(image_name, must_be_grayscale=True)
         if im.dimensions != 2:
+            record_fallback_warning(f"MeasureGranularity: fell back to stock CellProfiler on 3D image '{image_name}'")
             return orig_run_on_image(self, workspace, image_name)
 
         measurements = workspace.measurements
@@ -1367,14 +1394,18 @@ def _patch_measure_texture(lib: ctypes.CDLL) -> None:
 
     def fast_run(self, workspace):
         if workspace.pipeline.volumetric():
+            record_fallback_warning("MeasureTexture: fell back to stock CellProfiler on 3D volumetric pipeline")
             return orig_run(self, workspace)
 
         gray_levels = int(self.gray_levels.value)
         if gray_levels < 1 or gray_levels > 256:
+            record_fallback_warning(f"MeasureTexture: fell back to stock CellProfiler for gray_levels={gray_levels}")
             return orig_run(self, workspace)
         for image_name in self.images_list.value:
             im_chk = workspace.image_set.get_image(image_name, must_be_grayscale=True)
             if im_chk.volumetric or im_chk.pixel_data.ndim != 2 or im_chk.has_mask:
+                reason = "masked image" if im_chk.has_mask else "3D volumetric image"
+                record_fallback_warning(f"MeasureTexture: fell back to stock CellProfiler on {reason} '{image_name}'")
                 return orig_run(self, workspace)
 
         workspace.display_data.col_labels = ["Image", "Object", "Measurement", "Scale", "Value"]
@@ -1615,6 +1646,8 @@ def _patch_measure_object_intensity(lib: ctypes.CDLL) -> None:
         for image_name in self.images_list.value:
             im = workspace.image_set.get_image(image_name, must_be_grayscale=True)
             if im.dimensions != 2 or im.has_mask or im.pixel_data.ndim != 2:
+                reason = "masked image" if im.has_mask else "3D volumetric image"
+                record_fallback_warning(f"MeasureObjectIntensity: fell back to stock CellProfiler on {reason} '{image_name}'")
                 return orig_run(self, workspace)
             images[image_name] = im
 
@@ -1771,6 +1804,8 @@ def _patch_measure_intensity_distribution(lib: ctypes.CDLL) -> None:
         image = workspace.image_set.get_image(image_name, must_be_grayscale=True)
         objects = workspace.object_set.get_objects(object_name)
         if image.volumetric or image.has_mask or image.pixel_data.ndim != 2 or objects.volumetric:
+            reason = "masked image" if image.has_mask else "3D volumetric input"
+            record_fallback_warning(f"MeasureObjectIntensityDistribution: fell back to stock CellProfiler on {reason} '{image_name}'")
             return orig_do_measurements(
                 self, workspace, image_name, object_name, center_object_name, center_choice, bin_count_settings, dd
             )
@@ -2814,6 +2849,8 @@ def _patch_measure_object_size_shape(lib: ctypes.CDLL) -> None:
 
     def fast_analyze_objects(self, objects, desired_properties):
         if len(objects.shape) != 2 or self.calculate_advanced.value:
+            reason = "advanced Zernike/3D properties" if self.calculate_advanced.value else "3D volumetric objects"
+            record_fallback_warning(f"MeasureObjectSizeShape: fell back to stock CellProfiler for {reason}")
             return orig_analyze(self, objects, desired_properties)
 
         labels = objects.segmented

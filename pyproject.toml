@@ -57,4 +57,5 @@ include = ["cellprofiler_cuda*"]
 
 [tool.setuptools.package-data]
 "cellprofiler_cuda.kernels" = ["*.c", "*.cu"]
+"cellprofiler_cuda.kernels.prebuilt.linux_x86_64" = ["*.so"]
 "cellprofiler_cuda.pipelines" = ["*.cppipe"]

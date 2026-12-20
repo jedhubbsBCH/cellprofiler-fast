@@ -7,23 +7,37 @@ import concurrent.futures as cf
 import os
 from pathlib import Path
 import shutil
+import stat
+import time
+import numpy as np
 import pandas as pd
 import pytest
 
+import cellprofiler_cuda
 from cellprofiler_cuda.benchmark_suite import (
     BUNDLED_ANALYSIS_5CH,
     BUNDLED_ILLUM_5CH,
     format_benchmark_markdown_table,
 )
 from cellprofiler_cuda.discovery import build_load_data_csvs, discover_plate_images
+from cellprofiler_cuda.kernels import gpu_rpc_server
+from cellprofiler_cuda.pycytominer import correlation_threshold
+import cellprofiler_cuda.runner as runner_mod
 from cellprofiler_cuda.runner import (
     CP_ACCEL_SO,
     KERNELS_DIR,
+    _collect_apptainer_binds,
+    _parse_illum_cppipe_contract,
     _read_load_data_csv,
     _resolve_c99_so_target,
     _validate_load_data_against_cppipe,
+    c99_source_hash,
+    ensure_apptainer_sif,
     ensure_cp_accel_so,
+    resolve_container_backend,
     resolve_cppipe_preset,
+    resolve_gpu_device,
+    run_illumination,
 )
 from cellprofiler_cuda.runtime_resources import make_stage_dir
 
@@ -55,7 +69,7 @@ def test_readonly_existing_so_force_recompile_falls_back_to_cache(
         return real_access(p, mode)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "access", _fake_access)
-    expected = tmp_path / "cache" / "cellprofiler-cuda" / "_cp_kernels_cp428.so"
+    expected = tmp_path / "cache" / "cellprofiler-cuda" / f"_cp_kernels_cp428_{c99_source_hash()}.so"
     assert _resolve_c99_so_target(force=True) == expected
     so_out = ensure_cp_accel_so(force=True)
     assert so_out == expected
@@ -196,3 +210,252 @@ def test_benchmark_table_formatter_includes_cpu_fallback_and_cuda() -> None:
     }
     tbl = format_benchmark_markdown_table(fake_receipt)
     assert "cpu_c99" in tbl and "gpu_cuda_0" in tbl and "PASS (0/4652)" in tbl and "3.50x" in tbl
+
+
+def test_cppipe_preflight_covers_colortogray_classifyobjects_radial_heatmap_and_list_consumers(
+    tmp_path: Path,
+) -> None:
+    """Audit #1 regression: preflight must recognize ColorToGray/ClassifyObjects/Radial heatmap outputs
+    and reject missing channels referenced via Select images to measure or ImageMath Select the image.
+    """
+    valid_pipe = tmp_path / "valid_custom.cppipe"
+    valid_pipe.write_text(
+        """CellProfiler Pipeline: http://www.cellprofiler.org
+Version:5
+DateRevision:428
+GitHash:
+ModuleCount:6
+HasImagePlaneDetails:False
+
+LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Name of the file:load_data.csv
+
+ColorToGray:[module_num:2|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Select the input image:OrigComposite
+    Conversion method:Split
+    Image name:SplitCh1
+
+ImageMath:[module_num:3|svn_version:'Unknown'|variable_revision_number:5|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Operation:Invert
+    Name the output image:InvCh1
+    Image or measurement?:Image
+    Select the image:SplitCh1
+    Image or measurement?:Image
+    Select the image:InactiveSecondOperandShouldBeIgnored
+
+ClassifyObjects:[module_num:4|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Retain an image of the classified objects?:Yes
+    Enter the image name:ClassifiedImg
+
+MeasureObjectIntensityDistribution:[module_num:5|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Select images to measure:SplitCh1, InvCh1
+    Save display as image?:Yes
+    Output image name:RadialHeatmap
+
+SaveImages:[module_num:6|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Select the image to save:RadialHeatmap
+    Select method for constructing file names:Single name
+    Select image name for file prefix:InactivePrefixShouldBeIgnored
+
+MeasureImageIntensity:[module_num:7|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Select images to measure:ClassifiedImg
+""",
+        encoding="utf-8",
+    )
+    df_ok = pd.DataFrame([{"FileName_OrigComposite": "a.tif", "PathName_OrigComposite": str(tmp_path)}])
+    _validate_load_data_against_cppipe(valid_pipe, df_ok)
+
+    # Missing channel referenced ONLY via `Select images to measure` MUST fail closed
+    bad_list_pipe = tmp_path / "bad_list.cppipe"
+    bad_list_pipe.write_text(
+        """CellProfiler Pipeline: http://www.cellprofiler.org
+Version:5
+DateRevision:428
+ModuleCount:2
+
+LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Name of the file:load_data.csv
+
+MeasureTexture:[module_num:2|svn_version:'Unknown'|variable_revision_number:7|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Select images to measure:OrigComposite, OrigMissingMito
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="OrigMissingMito"):
+        _validate_load_data_against_cppipe(bad_list_pipe, df_ok)
+
+    # Missing channel referenced ONLY via ImageMath `Select the image` MUST fail closed
+    bad_im_pipe = tmp_path / "bad_im.cppipe"
+    bad_im_pipe.write_text(
+        """CellProfiler Pipeline: http://www.cellprofiler.org
+Version:5
+DateRevision:428
+ModuleCount:2
+
+LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Name of the file:load_data.csv
+
+ImageMath:[module_num:2|svn_version:'Unknown'|variable_revision_number:5|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]
+    Operation:Add
+    Name the output image:SumImg
+    Image or measurement?:Image
+    Select the image:OrigComposite
+    Image or measurement?:Image
+    Select the image:OrigMissingCh2
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="OrigMissingCh2"):
+        _validate_load_data_against_cppipe(bad_im_pipe, df_ok)
+
+
+def test_failed_stock_saveimages_never_reuses_stale_illumination_maps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit #2 regression: if stock CellProfiler exits 0 without writing all expected .npy maps,
+    `run_illumination` must raise RuntimeError and leave pre-existing stale maps untouched.
+    """
+    ph_dir = tmp_path / "000123" / "Images"
+    ph_dir.mkdir(parents=True)
+    for ch in range(1, 6):
+        (ph_dir / f"r01c01f01p01-ch{ch}sk1fk1fl1.tiff").write_bytes(b"II*\x00")
+    ill_csv, _, _, _, _ = build_load_data_csvs(tmp_path / "000123", tmp_path / "csv", plate_id="000123")
+
+    out_illum = tmp_path / "illum"
+    out_illum.mkdir()
+    for role in ("DNA", "ER", "RNA", "AGP", "Mito"):
+        (out_illum / f"000123_Illum{role}.npy").write_bytes(b"STALE_OLD_MAP")
+
+    # Simulate stock CellProfiler exiting 0 while SaveImages failed to write Mito (wrote only 4/5 maps)
+    def _partial_stock_run(cppipe_p: Path, csv_p: Path, out_d: Path, *args: object, **kwargs: object) -> None:
+        for role in ("DNA", "ER", "RNA", "AGP"):
+            (out_d / f"123_Illum{role}.npy").write_bytes(b"PARTIAL_NEW")
+
+    monkeypatch.setattr(runner_mod, "run_stock_cellprofiler_container", _partial_stock_run)
+    monkeypatch.setattr(runner_mod, "ensure_container_runtime", lambda backend="auto": ("docker", "/usr/bin/docker", None))
+
+    with pytest.raises(RuntimeError, match="000123_IllumMito.npy"):
+        run_illumination("jump-5ch", ill_csv, out_illum, accelerated=False)
+
+    # Confirm pre-existing files were not partially corrupted
+    for role in ("DNA", "ER", "RNA", "AGP", "Mito"):
+        assert (out_illum / f"000123_Illum{role}.npy").read_bytes() == b"STALE_OLD_MAP"
+
+
+def test_cold_cache_multithreaded_compile_and_cross_version_hash_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit #3 & #4 regression: 4 concurrent threads hitting cold cache must not collide,
+    and a newer foreign-version `.so` in `~/.cache/cellprofiler-cuda` must never win over the hash-matched binary.
+    """
+    cache_root = tmp_path / "shared_cache"
+    monkeypatch.setenv("CP_CUDA_CACHE_DIR", str(cache_root))
+
+    # Plant newer dummy binaries from "another version" in the shared cache directory
+    cdir = cache_root / "cellprofiler-cuda"
+    cdir.mkdir(parents=True)
+    foreign_c99 = cdir / "_cp_kernels_cp428_deadbeef0000.so"
+    legacy_c99 = cdir / "_cp_kernels_cp428.so"
+    foreign_cuda = cdir / "_cp_cuda_kernels_deadbeef0000.so"
+    for fp in (foreign_c99, legacy_c99, foreign_cuda):
+        fp.write_bytes(b"WRONG_VERSION_BINARY")
+        future_t = time.time() + 7200.0
+        os.utime(fp, (future_t, future_t))
+
+    assert _resolve_c99_so_target(force=False).name == f"_cp_kernels_cp428_{c99_source_hash()}.so"
+    assert gpu_rpc_server.resolve_cuda_so_target(force=False).name == f"_cp_cuda_kernels_{gpu_rpc_server.cuda_source_hash()}.so"
+
+    # 4 threads concurrently compiling C99 into cold cache
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
+        c99_outs = list(pool.map(lambda _: ensure_cp_accel_so(force=True), range(4)))
+    assert len(set(c99_outs)) == 1 and c99_outs[0].is_file()
+    assert c99_outs[0] == cdir / f"_cp_kernels_cp428_{c99_source_hash()}.so"
+
+    # If nvcc is available on host, also verify 4 concurrent threads compiling CUDA into cold cache
+    try:
+        gpu_rpc_server.find_nvcc()
+        has_nvcc = True
+    except FileNotFoundError:
+        has_nvcc = False
+    if has_nvcc:
+        monkeypatch.setenv("CP_CUDA_ARCHS", "89")
+        with cf.ThreadPoolExecutor(max_workers=4) as pool:
+            cu_outs = list(pool.map(lambda _: gpu_rpc_server.ensure_cuda_so(force=True), range(4)))
+        assert len(set(cu_outs)) == 1 and cu_outs[0].is_file()
+        assert cu_outs[0] == cdir / f"_cp_cuda_kernels_{gpu_rpc_server.cuda_source_hash()}.so"
+
+
+def test_multiplate_illum_contract_validates_grouping_and_expected_maps(tmp_path: Path) -> None:
+    """Audit #5 regression: multi-plate LoadData checks grouping and expects per-plate zero-padded maps."""
+    df_multi = pd.DataFrame(
+        [
+            {"Metadata_Plate": "000123", "FileName_OrigDNA": "a.tif", "PathName_OrigDNA": str(tmp_path)},
+            {"Metadata_Plate": "000124", "FileName_OrigDNA": "b.tif", "PathName_OrigDNA": str(tmp_path)},
+        ]
+    )
+    plates, chs, expected = _parse_illum_cppipe_contract(BUNDLED_ILLUM_5CH, df_multi, "DNA")
+    assert plates == ["000123", "000124"]
+    assert chs == ["DNA"]
+    assert expected == ["000123_IllumDNA.npy", "000124_IllumDNA.npy"]
+
+    ungrouped = tmp_path / "ungrouped_illum.cppipe"
+    ungrouped.write_text(
+        BUNDLED_ILLUM_5CH.read_text(encoding="utf-8").replace(
+            "Group images by metadata?:Yes", "Group images by metadata?:No"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Multi-plate illumination LoadData"):
+        _parse_illum_cppipe_contract(ungrouped, df_multi, "DNA")
+
+
+def test_zero_nvcc_prebuilt_gpu_apptainer_backend_and_pycytominer_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify zero-nvcc GPU auto-selection via bundled prebuilt fatbinary, Apptainer backend, and pycytominer API."""
+    # 1. Zero-nvcc GPU resolution when prebuilt Linux x86_64 fatbinary is present
+    monkeypatch.setenv("CP_CUDA_CACHE_DIR", str(tmp_path / "empty_cache"))
+    monkeypatch.setattr(
+        gpu_rpc_server,
+        "find_nvcc",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("nvcc intentionally absent")),
+    )
+    if gpu_rpc_server.has_usable_prebuilt_cuda_so():
+        so_p = gpu_rpc_server.ensure_cuda_so(force=False)
+        assert so_p.is_file() and gpu_rpc_server.cuda_source_hash() in so_p.name
+        if shutil.which("nvidia-smi"):
+            assert resolve_gpu_device("auto").startswith("cuda:")
+
+    # 2. Apptainer / Singularity auto-detection & SIF pull when Docker daemon is unavailable
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_apptainer = fake_bin_dir / "apptainer"
+    fake_apptainer.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"$1\" = \"pull\" ]; then\n"
+        "  printf 'FAKE_SIF_IMAGE' > \"$2\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(fake_apptainer.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(runner_mod, "_DOCKER_DAEMON_CHECKED", False)
+    monkeypatch.setenv("PATH", f"{fake_bin_dir}:{os.environ.get('PATH', '')}")
+    kind, abin = resolve_container_backend("auto")
+    assert kind == "apptainer" and abin == str(fake_apptainer)
+    sif = ensure_apptainer_sif(abin)
+    assert sif.is_file() and sif.read_bytes() == b"FAKE_SIF_IMAGE"
+    binds = _collect_apptainer_binds([tmp_path], [tmp_path / "empty_cache"])
+    assert "-B" in binds
+
+    # 3. Clean `cellprofiler_cuda.pycytominer.correlation_threshold` & `cellprofiler_cuda.run` exports
+    assert callable(cellprofiler_cuda.run)
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(12, 4))
+    df_p = pd.DataFrame(
+        np.column_stack([x, x[:, :2]]),
+        columns=[f"Cells_F{i}" for i in range(6)],
+    )
+    excl = correlation_threshold(df_p, features=list(df_p.columns), threshold=0.95)
+    assert len(excl) == 2

@@ -12,6 +12,7 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "CP_DOCKER_IMAGE",
+    "RunResult",
     "build_load_data_csvs",
     "discover_plate_images",
     "ensure_cp_accel_so",
@@ -19,6 +20,9 @@ __all__ = [
     "fast_correlation_threshold_exclude",
     "managed_cuda_rpc_server",
     "prepare_runtime_cppipe",
+    "pycytominer",
+    "resolve_container_backend",
+    "run",
     "run_analysis",
     "run_illumination",
     "run_plate",
@@ -37,14 +41,20 @@ def __getattr__(name: str) -> Any:
     if name == "run_public_jump_benchmark":
         from .benchmark_suite import run_public_jump_benchmark
         return run_public_jump_benchmark
+    if name == "pycytominer":
+        from . import pycytominer as _pycytominer_mod
+        return _pycytominer_mod
     if name in ("fast_correlation_threshold", "fast_correlation_threshold_exclude"):
         from . import pycytominer_fast
         return getattr(pycytominer_fast, name)
     if name in (
         "CP_DOCKER_IMAGE",
+        "RunResult",
         "ensure_cp_accel_so",
         "managed_cuda_rpc_server",
         "prepare_runtime_cppipe",
+        "resolve_container_backend",
+        "run",
         "run_analysis",
         "run_illumination",
         "run_plate",

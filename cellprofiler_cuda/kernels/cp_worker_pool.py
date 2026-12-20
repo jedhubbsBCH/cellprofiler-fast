@@ -20,7 +20,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image as PILImage
@@ -125,14 +125,18 @@ def run_illumination_mapreduce(
     if not channels:
         raise ValueError(f"Could not infer Orig<Channel> columns from {load_data_csv}")
 
-    plate_id = rows[0].get("Metadata_Plate", "Plate")
+    plate_groups: Dict[str, List[int]] = {}
+    for r_idx, r in enumerate(rows):
+        pid = str(r.get("Metadata_Plate", "Plate")).strip() or "Plate"
+        plate_groups.setdefault(pid, []).append(r_idx)
+
     # Load actual CP pipeline to read exact Resize, CorrectIlluminationCalculate & SaveImages module objects
     pipeline = cppipe.Pipeline()
     pipeline.load(str(cppipe_path))
     modules = list(pipeline.modules())
 
     # Resolve per-channel Resize(down) -> CorrectIlluminationCalculate -> Resize(up) [-> SaveImages] chain
-    chains: Dict[str, Tuple[object, object, object, str]] = {}
+    chains: Dict[str, Tuple[object, object, object, Optional[object]]] = {}
     for ch in channels:
         orig_name = f"Orig{ch}"
         mod_down = mod_calc = mod_up = mod_save = None
@@ -151,14 +155,17 @@ def run_illumination_mapreduce(
             raise ValueError(f"Could not resolve Resize->Calc->Resize chain for channel {ch} in {cppipe_path}")
         if mod_calc.intensity_choice.value != "Regular" or mod_down.spline_order() != 1 or mod_up.spline_order() != 1:
             raise ValueError(f"Unsupported illumination pipeline config for map-reduce on {ch}")
-        out_fname = f"{plate_id}_Illum{ch}.npy"
+        chains[ch] = (mod_down, mod_calc, mod_up, mod_save)
+
+    def _render_illum_filename(ch: str, pid: str, mod_save: Optional[object]) -> str:
+        out_fname = f"{pid}_Illum{ch}.npy"
         if mod_save is not None and hasattr(mod_save, "single_file_name"):
             tmpl = str(mod_save.single_file_name.value)
-            rendered = tmpl.replace("\\g<Plate>", str(plate_id))
+            rendered = tmpl.replace("\\g<Plate>", str(pid))
             if rendered and "\\g<" not in rendered:
                 ext = str(getattr(mod_save, "file_format", None).value if hasattr(mod_save, "file_format") else "npy").lower()
                 out_fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
-        chains[ch] = (mod_down, mod_calc, mod_up, out_fname)
+        return out_fname
 
     # Probe image dimensions from first FOV
     first_ch = channels[0]
@@ -226,31 +233,35 @@ def run_illumination_mapreduce(
         if total_count != n_total:
             raise RuntimeError(f"Expected {n_total} illumination FOVs processed, got {total_count}")
 
-        # Exact sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
-        mask_count = np.int32(total_count)
+        # Exact per-plate sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
         for ch, (sh, sw), mm_path in ch_specs:
-            _, mod_calc, mod_up, out_fname = chains[ch]
+            _, mod_calc, mod_up, mod_save = chains[ch]
             tiles = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(n_total, sh, sw))
-            img_sum = np.zeros((sh, sw), dtype=np.float32)
-            for idx in range(n_total):
-                img_sum = img_sum + tiles[idx]
-            del tiles
-            avg_pixels = (img_sum / mask_count).astype(np.float32)
-            mask = np.ones((sh, sw), dtype=bool)
-            avg_img = CPImage(avg_pixels, mask=mask)
-            dilated_img = mod_calc.apply_dilation(avg_img)
-            smoothed_img = mod_calc.apply_smoothing(dilated_img)
-            scaled_img = mod_calc.apply_scaling(smoothed_img)
+            try:
+                for pid, row_idxs in plate_groups.items():
+                    mask_count = np.int32(len(row_idxs))
+                    img_sum = np.zeros((sh, sw), dtype=np.float32)
+                    for idx in row_idxs:
+                        img_sum = img_sum + tiles[idx]
+                    avg_pixels = (img_sum / mask_count).astype(np.float32)
+                    mask = np.ones((sh, sw), dtype=bool)
+                    avg_img = CPImage(avg_pixels, mask=mask)
+                    dilated_img = mod_calc.apply_dilation(avg_img)
+                    smoothed_img = mod_calc.apply_smoothing(dilated_img)
+                    scaled_img = mod_calc.apply_scaling(smoothed_img)
 
-            up_factor_y = float(mod_up.resizing_factor_y.value)
-            up_factor_x = float(mod_up.resizing_factor_x.value)
-            up_shape = (
-                int(np.round(float(scaled_img.pixel_data.shape[0]) * up_factor_y)),
-                int(np.round(float(scaled_img.pixel_data.shape[1]) * up_factor_x)),
-            )
-            upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
-            out_path = out_dir / out_fname
-            np.save(str(out_path), upsampled)
+                    up_factor_y = float(mod_up.resizing_factor_y.value)
+                    up_factor_x = float(mod_up.resizing_factor_x.value)
+                    up_shape = (
+                        int(np.round(float(scaled_img.pixel_data.shape[0]) * up_factor_y)),
+                        int(np.round(float(scaled_img.pixel_data.shape[1]) * up_factor_x)),
+                    )
+                    upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
+                    out_fname = _render_illum_filename(ch, pid, mod_save)
+                    out_path = out_dir / out_fname
+                    np.save(str(out_path), upsampled)
+            finally:
+                del tiles
     finally:
         shutil.rmtree(mmap_dir, ignore_errors=True)
 
@@ -333,7 +344,7 @@ def _preserve_leading_zero_loaddata_strings() -> None:
 def _analysis_worker_loop(
     worker_id: int,
     task_q: "mp.Queue[Optional[int]]",
-    result_q: "mp.Queue[Tuple[int, int, float, Optional[str]]]",
+    result_q: "mp.Queue[Tuple[int, int, float, Optional[str], List[str]]]",
     done_counter: object = None,
 ) -> None:
     """Persistent worker loop: pulls 1 FOV index at a time, runs CP pipeline, streams into shard_{worker_id:03d}."""
@@ -345,9 +356,12 @@ def _analysis_worker_loop(
     import cellprofiler_core.utilities.java as cpjava
     from cellprofiler_cuda.kernels.cp_patch import (
         apply_cp_accel_patches,
+        clear_fallback_warnings,
+        get_fallback_warnings,
         set_direct_shard_sink,
         set_gpu_backend,
     )
+    clear_fallback_warnings()
 
     if _WORKER_ACCEL:
         apply_cp_accel_patches(enable_fast_tiff=True)
@@ -468,10 +482,10 @@ def _analysis_worker_loop(
             if done_counter is not None:
                 with done_counter.get_lock():  # type: ignore[attr-defined]
                     done_counter.value += 1  # type: ignore[attr-defined]
-        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, None))
+        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, None, get_fallback_warnings()))
     except Exception as exc:
         import traceback
-        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, traceback.format_exc()))
+        result_q.put((worker_id, local_img_num, time.perf_counter() - t_start, traceback.format_exc(), get_fallback_warnings()))
     finally:
         if gpu_client is not None:
             gpu_client.close()
@@ -526,7 +540,7 @@ def run_analysis_pool(
     t0 = time.perf_counter()
     ctx = mp.get_context("fork")
     task_q: "mp.Queue[Optional[int]]" = ctx.Queue()
-    result_q: "mp.Queue[Tuple[int, int, float, Optional[str]]]" = ctx.Queue()
+    result_q: "mp.Queue[Tuple[int, int, float, Optional[str], List[str]]]" = ctx.Queue()
     done_counter = ctx.Value("i", 0)
 
     for idx in range(n_fovs):
@@ -566,10 +580,12 @@ def run_analysis_pool(
 
     worker_stats: List[Dict[str, object]] = []
     errors: List[str] = []
+    all_fallbacks: Set[str] = set()
     try:
         for _ in range(eff_workers):
-            wid, n_done, elapsed, err = result_q.get()
+            wid, n_done, elapsed, err, w_fb = result_q.get()
             worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
+            all_fallbacks.update(w_fb)
             if err is not None:
                 errors.append(f"Worker {wid}:\n{err}")
 
@@ -606,6 +622,7 @@ def run_analysis_pool(
         "worker_min_sec": round(min(float(s["seconds"]) for s in worker_stats), 3),
         "worker_max_sec": round(max(float(s["seconds"]) for s in worker_stats), 3),
         "shards": active_shards,
+        "fallback_warnings": sorted(all_fallbacks),
     }
     (stage_dir / "pool_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary

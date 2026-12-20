@@ -16,6 +16,8 @@ from .parity import verify_csv_directories_parity
 from .runner import (
     CP_DOCKER_IMAGE,
     ensure_cp_accel_so,
+    has_usable_prebuilt_c99_so,
+    resolve_container_backend,
     resolve_gpu_device,
     run_analysis,
     run_illumination,
@@ -62,11 +64,19 @@ def _cmd_info() -> int:
         nvcc_info = {"nvcc": nvcc_bin, "gencodes": detect_nvcc_gencodes(nvcc_bin)}
     except FileNotFoundError:
         nvcc_info = None
+    from .kernels.gpu_rpc_server import has_usable_prebuilt_cuda_so
+    try:
+        runtime_kind, runtime_bin = resolve_container_backend("auto")
+    except RuntimeError:
+        runtime_kind, runtime_bin = "none", None
 
     payload = {
         "version": __version__,
         "docker_image": CP_DOCKER_IMAGE,
+        "container_backend": {"kind": runtime_kind, "binary": runtime_bin},
         "default_backend": auto_gpu,
+        "prebuilt_c99_ready": has_usable_prebuilt_c99_so(),
+        "prebuilt_cuda_fatbinary_ready": has_usable_prebuilt_cuda_so(),
         "cpu_fallback_ready": True,
         "bundled_presets": ["jump-5ch"],
         "nvcc": nvcc_info,
@@ -98,6 +108,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_plt.add_argument("--channel-map", type=str, default=None, help="Optional mapping, e.g. 'DNA=1,ER=2,RNA=3,AGP=4,Mito=5'")
     p_plt.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
     p_plt.add_argument("--gpu", type=str, default="auto", help="'auto', 'cuda:0', 'cuda:1', or 'cpu' (pure C99)")
+    p_plt.add_argument("--backend", type=str, default="auto", help="Container runtime: 'auto', 'docker', 'apptainer', or 'local'")
     p_plt.add_argument("--streams", type=int, default=0, help="Concurrent CUDA streams (0 = auto-scale from free VRAM)")
     p_plt.add_argument("--no-parquet", action="store_true", help="Skip writing Zstandard .parquet single-cell tables")
     p_plt.add_argument("--keep-outlines", action="store_true", help="Keep OverlayOutlines / outline PNG SaveImages enabled")
@@ -112,6 +123,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_run.add_argument("--output-dir", type=Path, required=True, help="Output directory for merged CSV/Parquet tables")
     p_run.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
     p_run.add_argument("--gpu", type=str, default="auto", help="'auto', 'cuda:0', 'cuda:1', or 'cpu' (pure C99)")
+    p_run.add_argument("--backend", type=str, default="auto", help="Container runtime: 'auto', 'docker', 'apptainer', or 'local'")
     p_run.add_argument("--streams", type=int, default=0, help="Concurrent CUDA streams (0 = auto-scale from free VRAM)")
     p_run.add_argument("--parquet", action="store_true", help="Also write Zstandard-compressed .parquet tables")
     p_run.add_argument("--no-merge", action="store_true", help="Keep raw per-worker shard directories without merging")
@@ -126,6 +138,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_ill.add_argument("--output-dir", type=Path, required=True, help="Output directory for .npy illumination functions")
     p_ill.add_argument("--channels", type=str, default="auto", help="Comma-separated channel names or 'auto'")
     p_ill.add_argument("--workers", type=str, default="auto", help="Worker processes ('auto' or integer)")
+    p_ill.add_argument("--backend", type=str, default="auto", help="Container runtime: 'auto', 'docker', 'apptainer', or 'local'")
     p_ill.add_argument("--stock", action="store_true", help="Run unpatched stock CellProfiler 4.2.8")
 
     # 4. Auto-generate LoadData CSVs from a folder of TIFFs
@@ -164,6 +177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_cmp = sub.add_parser("compile", help="Pre-compile C99 container library and multi-arch CUDA fatbinary.")
     p_cmp.add_argument("--force", action="store_true", help="Force recompilation even if .so files are up-to-date")
     p_cmp.add_argument("--cpu-only", action="store_true", help="Compile only C99 container kernels (skip nvcc)")
+    p_cmp.add_argument("--backend", type=str, default="auto", help="Container runtime for C99 build: 'auto', 'docker', 'apptainer', or 'local'")
 
     # 8. Info
     sub.add_parser("info", help="Display detected CPU/RAM worker budget, NVIDIA GPUs, and nvcc targets.")
@@ -173,7 +187,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _cmd_info()
 
     if args.cmd == "compile":
-        c_so = ensure_cp_accel_so(force=args.force)
+        c_so = ensure_cp_accel_so(force=args.force, backend=args.backend)
         out = {"c99_so": str(c_so)}
         if not args.cpu_only:
             from .kernels.gpu_rpc_server import ensure_cuda_so
@@ -220,6 +234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             channel_map=args.channel_map,
             workers=args.workers,
             gpu=args.gpu,
+            backend=args.backend,
             streams=args.streams,
             accelerated=not args.stock,
             write_parquet=not args.no_parquet,
@@ -251,6 +266,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             channels=args.channels,
             workers=args.workers,
             accelerated=not args.stock,
+            backend=args.backend,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -262,6 +278,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             output_dir=args.output_dir,
             workers=args.workers,
             gpu=args.gpu,
+            backend=args.backend,
             streams=args.streams,
             accelerated=not args.stock,
             merge_csv=not args.no_merge,

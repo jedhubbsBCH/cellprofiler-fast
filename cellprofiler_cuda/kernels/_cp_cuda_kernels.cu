@@ -858,9 +858,8 @@ __global__ void k_geodesic_tile_relax_f32(
     int32_t W,
     int32_t *__restrict__ d_changed
 ) {
-    /* 16x16 block handling a 16x16 tile + 1-px halo (18x18 shared arrays) */
+    /* 16x16 block handling a 16x16 tile + 1-px halo (18x18 shared array) */
     __shared__ float s_rec[18][18];
-    __shared__ float s_msk[18][18];
     int32_t tx = threadIdx.x;
     int32_t ty = threadIdx.y;
     int32_t x0 = blockIdx.x * 16;
@@ -873,7 +872,6 @@ __global__ void k_geodesic_tile_relax_f32(
     float init_v = (gx < W && gy < H) ? rec[static_cast<size_t>(gy) * W + gx] : -INFINITY;
     float m_v = (gx < W && gy < H) ? mask_img[static_cast<size_t>(gy) * W + gx] : -INFINITY;
     s_rec[sy][sx] = init_v;
-    s_msk[sy][sx] = m_v;
 
     /* Load 1-px halo borders */
     if (ty == 0) {

@@ -8,8 +8,11 @@ container CPU workers share one CUDA context over zero-copy `/dev/shm` mmap with
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
+import fcntl
 import glob
+import hashlib
 import json
 import math
 import mmap
@@ -27,7 +30,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+import uuid
+from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import scipy.stats
@@ -35,7 +39,28 @@ import scipy.stats
 CP_ACCEL_DIR = Path(__file__).resolve().parent
 CUDA_SRC = CP_ACCEL_DIR / "_cp_cuda_kernels.cu"
 CUDA_SO = CP_ACCEL_DIR / "_cp_cuda_kernels.so"
+PREBUILT_LINUX_X86_64_DIR = CP_ACCEL_DIR / "prebuilt" / "linux_x86_64"
 DEFAULT_TARGET_ARCHS = ("75", "80", "86", "89", "90", "100", "120")
+_CUDA_COMPILE_LOCK = threading.Lock()
+
+
+def cuda_source_hash() -> str:
+    """Return 12-hex SHA-256 digest of `_cp_cuda_kernels.cu` for cross-version cache isolation."""
+    return hashlib.sha256(CUDA_SRC.read_bytes()).hexdigest()[:12]
+
+
+def prebuilt_cuda_so_path() -> Path:
+    """Return packaged `manylinux2014` 7-arch `--cudart static` fatbinary path for current `.cu` hash."""
+    return PREBUILT_LINUX_X86_64_DIR / f"_cp_cuda_kernels_{cuda_source_hash()}.so"
+
+
+def has_usable_prebuilt_cuda_so() -> bool:
+    """Return True if a hash-matched precompiled Linux x86_64 CUDA fatbinary is bundled."""
+    return (
+        sys.platform.startswith("linux")
+        and platform.machine().lower() in ("x86_64", "amd64")
+        and prebuilt_cuda_so_path().is_file()
+    )
 
 # Wire protocol constants (shared with gpu_rpc_client.py)
 OP_INIT = 0
@@ -120,70 +145,87 @@ def _user_cache_dir(*, create: bool = True) -> Path:
     return d
 
 
+@contextlib.contextmanager
+def _cuda_compile_lock(lock_path: Path) -> Iterator[None]:
+    with _CUDA_COMPILE_LOCK:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def resolve_cuda_so_target(force: bool = False) -> Path:
-    """Return target path for `_cp_cuda_kernels.so` (honoring newer cached rebuilds when read-only)."""
-    src_mtime = CUDA_SRC.stat().st_mtime
-    cache_so = _user_cache_dir(create=False) / "_cp_cuda_kernels.so"
-    pkg_writable = os.access(CP_ACCEL_DIR, os.W_OK) and (not CUDA_SO.exists() or os.access(CUDA_SO, os.W_OK))
+    """Return hash-verified target path for `_cp_cuda_kernels_<sha12>.so`."""
+    h = cuda_source_hash()
+    cache_so = _user_cache_dir(create=False) / f"_cp_cuda_kernels_{h}.so"
+    prebuilt_so = prebuilt_cuda_so_path()
     if not force:
-        pkg_valid = CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= src_mtime
-        cache_valid = cache_so.is_file() and cache_so.stat().st_mtime >= src_mtime
-        if pkg_valid and cache_valid:
-            return cache_so if cache_so.stat().st_mtime >= CUDA_SO.stat().st_mtime else CUDA_SO
-        if cache_valid:
+        if cache_so.is_file():
             return cache_so
-        if pkg_valid:
-            return CUDA_SO
-    if pkg_writable:
-        return CUDA_SO
-    return _user_cache_dir(create=True) / "_cp_cuda_kernels.so"
+        if has_usable_prebuilt_cuda_so():
+            return prebuilt_so
+    return _user_cache_dir(create=True) / f"_cp_cuda_kernels_{h}.so"
 
 
 def ensure_cuda_so(force: bool = False) -> Path:
-    """Compile multi-architecture _cp_cuda_kernels.so fatbinary on the host via nvcc."""
-    target_so = resolve_cuda_so_target(force=force)
-    if not force and target_so.is_file() and target_so.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
+    """Return prebuilt or cached multi-architecture `_cp_cuda_kernels_<sha12>.so`, compiling via `nvcc` if needed."""
+    h = cuda_source_hash()
+    if not force:
+        target_so = resolve_cuda_so_target(force=False)
+        if target_so.is_file():
+            return target_so
+
+    lock_file = _user_cache_dir(create=True) / f".compile_cuda_{h}.lock"
+    with _cuda_compile_lock(lock_file):
+        if not force:
+            target_so = resolve_cuda_so_target(force=False)
+            if target_so.is_file():
+                return target_so
+        target_so = _user_cache_dir(create=True) / f"_cp_cuda_kernels_{h}.so"
+
+        nvcc = find_nvcc()
+        gencode_flags = detect_nvcc_gencodes(nvcc)
+        cuda_root = Path(nvcc).resolve().parent.parent
+        arch_dir = f"{platform.machine()}-linux"
+        inc_flags: List[str] = []
+        for cand_inc in (
+            cuda_root / "targets" / arch_dir / "include" / "cccl",
+            cuda_root / "include" / "cccl",
+        ):
+            if cand_inc.is_dir():
+                inc_flags.append(f"-I{cand_inc}")
+                break
+
+        tmp_so = target_so.parent / f"._cp_cuda_kernels_{h}_{os.getpid()}_{uuid.uuid4().hex[:8]}.so"
+        cmd = [
+            nvcc,
+            "-std=c++17",
+            "-O3",
+            "--cudart",
+            "static",
+            *gencode_flags,
+            "--fmad=false",
+            *inc_flags,
+            "--compiler-options",
+            "-fPIC -O3 -ffp-contract=off -fno-math-errno",
+            "-shared",
+            "-o",
+            str(tmp_so),
+            str(CUDA_SRC),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            tmp_so.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"nvcc compilation failed (exit {proc.returncode}):\n"
+                f"CMD: {' '.join(cmd)}\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        os.replace(tmp_so, target_so)
         return target_so
-
-    nvcc = find_nvcc()
-    gencode_flags = detect_nvcc_gencodes(nvcc)
-    cuda_root = Path(nvcc).resolve().parent.parent
-    arch_dir = f"{platform.machine()}-linux"
-    inc_flags: List[str] = []
-    for cand_inc in (
-        cuda_root / "targets" / arch_dir / "include" / "cccl",
-        cuda_root / "include" / "cccl",
-    ):
-        if cand_inc.is_dir():
-            inc_flags.append(f"-I{cand_inc}")
-            break
-
-    tmp_so = target_so.parent / f"._cp_cuda_kernels_{os.getpid()}.so"
-    cmd = [
-        nvcc,
-        "-O3",
-        "--cudart",
-        "static",
-        *gencode_flags,
-        "--fmad=false",
-        *inc_flags,
-        "--compiler-options",
-        "-fPIC -O3 -ffp-contract=off -fno-math-errno",
-        "-shared",
-        "-o",
-        str(tmp_so),
-        str(CUDA_SRC),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        tmp_so.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"nvcc compilation failed (exit {proc.returncode}):\n"
-            f"CMD: {' '.join(cmd)}\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    os.replace(tmp_so, target_so)
-    return target_so
 
 
 def load_cuda_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:

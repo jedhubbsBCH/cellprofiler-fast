@@ -1,10 +1,14 @@
 """Standalone CellProfiler 4.2.8 CUDA + C99 runner, .cppipe normalizer, shard merger, and telemetry."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import codecs
 import concurrent.futures as cf
 import contextlib
 import csv
+from dataclasses import dataclass
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +19,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
+import uuid
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -41,6 +47,7 @@ CP_LOCAL_BIN = Path(os.environ.get("CP_LOCAL_BIN", "/opt/venv/bin/cellprofiler")
 
 PKG_DIR = Path(__file__).resolve().parent
 KERNELS_DIR = PKG_DIR / "kernels"
+PREBUILT_LINUX_X86_64_DIR = KERNELS_DIR / "prebuilt" / "linux_x86_64"
 PIPELINES_DIR = PKG_DIR / "pipelines"
 CP_ACCEL_SRC = KERNELS_DIR / "_cp_kernels.c"
 CP_ACCEL_SO = KERNELS_DIR / "_cp_kernels_cp428.so"
@@ -53,6 +60,167 @@ CONTAINER_WORKER_POOL = f"{CONTAINER_PKG_MOUNT}/kernels/cp_worker_pool.py"
 CONTAINER_SO_CACHE_DIR = "/opt/cp4_cuda_so_cache"
 
 _DOCKER_IMAGE_VERIFIED = False
+_DOCKER_DAEMON_CHECKED: Optional[bool] = None
+_C99_COMPILE_LOCK = threading.Lock()
+
+
+@dataclass
+class RunResult(Mapping[str, Any]):
+    """Structured result returned by `cellprofiler_cuda.run()` (supports both attribute and dict access)."""
+
+    wall_seconds: float
+    analysis_wall_seconds: float
+    output_dir: Path
+    output_csvs: Dict[str, Path]
+    output_parquets: Dict[str, Path]
+    fallback_warnings: List[str]
+    device: str
+    container_backend: str
+    n_fovs: int
+    n_workers: int
+    receipt: Dict[str, Any]
+
+    def __getitem__(self, key: str) -> Any:
+        return self.receipt[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.receipt)
+
+    def __len__(self) -> int:
+        return len(self.receipt)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dict(self.receipt)
+
+
+def _user_cache_dir(*, create: bool = True) -> Path:
+    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "cellprofiler-cuda"
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def c99_source_hash() -> str:
+    """Return 12-hex SHA-256 digest of `_cp_kernels.c` for cross-version cache isolation."""
+    return hashlib.sha256(CP_ACCEL_SRC.read_bytes()).hexdigest()[:12]
+
+
+def prebuilt_c99_so_path() -> Path:
+    """Return packaged portable `-march=haswell` container C99 `.so` path for current `.c` hash."""
+    return PREBUILT_LINUX_X86_64_DIR / f"_cp_kernels_cp428_{c99_source_hash()}.so"
+
+
+def has_usable_prebuilt_c99_so() -> bool:
+    """Return True if a hash-matched precompiled x86_64 container C99 `.so` is bundled."""
+    return platform.machine().lower() in ("x86_64", "amd64") and prebuilt_c99_so_path().is_file()
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, thread_lock: Optional[threading.Lock] = None) -> Iterator[None]:
+    cm = thread_lock if thread_lock is not None else contextlib.nullcontext()
+    with cm:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _docker_daemon_usable() -> bool:
+    global _DOCKER_DAEMON_CHECKED
+    if _DOCKER_DAEMON_CHECKED is not None:
+        return _DOCKER_DAEMON_CHECKED
+    if not shutil.which("docker"):
+        _DOCKER_DAEMON_CHECKED = False
+        return False
+    chk = subprocess.run(
+        ["docker", "info"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    _DOCKER_DAEMON_CHECKED = chk.returncode == 0
+    return _DOCKER_DAEMON_CHECKED
+
+
+def resolve_container_backend(backend: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """Resolve `'auto'`, `'docker'`, `'apptainer'`, `'singularity'`, or `'local'` to `(kind, binary_path)`."""
+    raw = (backend if backend is not None else os.environ.get("CP_CUDA_BACKEND", "auto")).strip().lower()
+    if raw == "local":
+        return "local", None
+    if raw == "docker":
+        dbin = shutil.which("docker")
+        if not dbin:
+            raise RuntimeError("Requested `--backend docker`, but `docker` CLI was not found on PATH.")
+        return "docker", dbin
+    if raw in ("apptainer", "singularity"):
+        abin = shutil.which(raw) or shutil.which("apptainer") or shutil.which("singularity")
+        if not abin:
+            raise RuntimeError(
+                f"Requested `--backend {raw}`, but neither `apptainer` nor `singularity` was found on PATH."
+            )
+        return "apptainer", abin
+    if raw != "auto":
+        raise ValueError(f"Unsupported container backend {backend!r}; expected 'auto', 'docker', 'apptainer', or 'local'.")
+
+    if use_local_cellprofiler():
+        return "local", None
+    if _docker_daemon_usable():
+        return "docker", shutil.which("docker")
+    abin = shutil.which("apptainer") or shutil.which("singularity")
+    if abin:
+        return "apptainer", abin
+    if shutil.which("docker"):
+        return "docker", shutil.which("docker")
+    raise RuntimeError(
+        "No container runtime found. Install Docker Engine / Docker Desktop, install Apptainer / Singularity "
+        "(HPC clusters), or run directly inside a CellProfiler 4.2.8 environment."
+    )
+
+
+def ensure_apptainer_sif(apptainer_bin: Optional[str] = None) -> Path:
+    """Return cached Apptainer/Singularity `.sif` image for `cellprofiler/cellprofiler:4.2.8`, pulling if needed."""
+    env_sif = os.environ.get("CP_CUDA_APPTAINER_SIF", "").strip()
+    if env_sif:
+        p = Path(env_sif).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"CP_CUDA_APPTAINER_SIF does not exist: {p}")
+        return p
+    abin = apptainer_bin or shutil.which("apptainer") or shutil.which("singularity")
+    if not abin:
+        raise RuntimeError("Neither `apptainer` nor `singularity` CLI found on PATH.")
+    cache_dir = _user_cache_dir(create=True)
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", CP_DOCKER_IMAGE)
+    sif_path = cache_dir / f"{safe_tag}.sif"
+    if sif_path.is_file() and sif_path.stat().st_size > 0:
+        return sif_path
+    with _file_lock(cache_dir / f".pull_{safe_tag}.lock"):
+        if sif_path.is_file() and sif_path.stat().st_size > 0:
+            return sif_path
+        uri = os.environ.get("CP_CUDA_APPTAINER_URI", f"docker://{CP_DOCKER_IMAGE}")
+        tmp_sif = cache_dir / f".{safe_tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}.sif"
+        print(f"[cp4-cuda] Pulling {uri} into Apptainer SIF {sif_path} (one-time setup)...", flush=True)
+        proc = subprocess.run([abin, "pull", str(tmp_sif), uri], check=False)
+        if proc.returncode != 0 or not tmp_sif.is_file():
+            tmp_sif.unlink(missing_ok=True)
+            raise RuntimeError(f"Apptainer failed to pull {uri} (exit {proc.returncode})")
+        os.replace(tmp_sif, sif_path)
+        return sif_path
+
+
+def ensure_container_runtime(backend: str = "auto") -> Tuple[str, Optional[str], Optional[Path]]:
+    """Ensure the selected execution runtime (`local`, `docker`, or `apptainer`) and image are ready."""
+    kind, bin_path = resolve_container_backend(backend)
+    if kind == "local":
+        return "local", None, None
+    if kind == "docker":
+        ensure_docker_image()
+        return "docker", bin_path, None
+    sif_path = ensure_apptainer_sif(bin_path)
+    return "apptainer", bin_path, sif_path
 
 
 def resolve_cppipe_preset(spec: Union[str, Path], kind: str = "analysis") -> Path:
@@ -95,25 +263,15 @@ def ensure_docker_image() -> None:
 
 
 def _resolve_c99_so_target(force: bool = False) -> Path:
-    """Return target path for `_cp_kernels_cp428.so` (honoring newer cached rebuilds when read-only)."""
-    src_mtime = CP_ACCEL_SRC.stat().st_mtime
-    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    cache_dir = base / "cellprofiler-cuda"
-    cache_so = cache_dir / "_cp_kernels_cp428.so"
-    pkg_writable = os.access(KERNELS_DIR, os.W_OK) and (not CP_ACCEL_SO.exists() or os.access(CP_ACCEL_SO, os.W_OK))
+    """Return hash-verified target path for `_cp_kernels_cp428_<sha12>.so`."""
+    h = c99_source_hash()
+    cache_so = _user_cache_dir(create=False) / f"_cp_kernels_cp428_{h}.so"
     if not force:
-        pkg_valid = CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= src_mtime
-        cache_valid = cache_so.is_file() and cache_so.stat().st_mtime >= src_mtime
-        if pkg_valid and cache_valid:
-            return cache_so if cache_so.stat().st_mtime >= CP_ACCEL_SO.stat().st_mtime else CP_ACCEL_SO
-        if cache_valid:
+        if cache_so.is_file():
             return cache_so
-        if pkg_valid:
-            return CP_ACCEL_SO
-    if pkg_writable:
-        return CP_ACCEL_SO
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_so
+        if has_usable_prebuilt_c99_so():
+            return prebuilt_c99_so_path()
+    return _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.so"
 
 _MODULE_HEADER_RE = re.compile(r"^([A-Za-z0-9_]+):\[module_num:(\d+)\|(.*)\]\s*$")
 
@@ -410,18 +568,142 @@ def prepare_runtime_cppipe(
     return dst_cppipe
 
 
-_PRODUCED_IMG_KEY_RE = re.compile(
-    r"^(?:Name .*\bimage\b|Channel name|Red image name|Green image name|Blue image name)",
-    re.IGNORECASE,
-)
+# Complete 94-module CellProfiler 4.2.8 ImageName / ImageSubscriber / ImageListSubscriber setting catalog
+_CP428_KNOWN_MODULES: Set[str] = {
+    "Align", "ApplyThreshold", "AssignParent", "Background", "Closing", "ClassifyObjects",
+    "Colocalization", "ColorToGray", "CombineObjects", "ConvertImageToObjects", "ConvertObjectsToImage",
+    "CorrectIlluminationApply", "CorrectIlluminationCalculate", "CreateBatchFiles", "Crop",
+    "DefineGrid", "DilateImage", "DilateObjects", "DisplayDataOnImage", "DisplayDensityPlot",
+    "DisplayHistogram", "DisplayPlatemap", "DisplayScatterPlot", "EditObjectsManually",
+    "EnhanceEdges", "EnhanceOrSuppressFeatures", "ErodeImage", "ErodeObjects", "ExpandOrShrinkObjects",
+    "ExportToDatabase", "ExportToSpreadsheet", "FileNameMetadata", "FillObjects", "FilterObjects",
+    "FlagImage", "FlipAndRotate", "GaussianFilter", "GrayToColor", "Groups", "HistogramMatching",
+    "IdentifyObjectsInGrid", "IdentifyPrimaryObjects", "IdentifySecondaryObjects",
+    "IdentifyTertiaryObjects", "ImageMath", "Images", "InvertForPrinting", "LabelImages",
+    "LoadData", "LoadImages", "LoadSingleImage", "MakeProjection", "MaskImage", "MaskObjects",
+    "MatchTemplate", "MeasureColocalization", "MeasureGranularity", "MeasureImageAreaOccupied",
+    "MeasureImageIntensity", "MeasureImageOverlap", "MeasureImageQuality", "MeasureImageSkeleton",
+    "MeasureObjectIntensity", "MeasureObjectIntensityDistribution", "MeasureObjectNeighbors",
+    "MeasureObjectOverlap", "MeasureObjectRadialDistribution", "MeasureObjectSizeShape",
+    "MeasureObjectSkeleton", "MeasureTexture", "MedialAxis", "MedianFilter", "Metadata",
+    "Morph", "MorphologicalSkeleton", "NamesAndTypes", "Opening", "OverlayObjects",
+    "OverlayOutlines", "ReduceNoise", "RelateObjects", "RemoveHoles", "RescaleIntensity",
+    "Resize", "ResizeObjects", "SaveCroppedObjects", "SaveImages", "ShrinkToObjectCenters",
+    "Smooth", "SplitOrMergeObjects", "StraightenWorms", "Threshold", "Tile", "TrackObjects",
+    "UnmixColors", "UntangleWorms", "Watershed",
+}
+
+_CP428_IMAGE_PROVIDERS: Set[str] = {
+    "Enter the image name",
+    "Name the averaged image",
+    "Name the blue image",
+    "Name the branchpoint image",
+    "Name the dilated image",
+    "Name the first output image",
+    "Name the green image",
+    "Name the inverted color image",
+    "Name the non-overlapped outlines image",
+    "Name the output image",
+    "Name the output image that has the measurements displayed",
+    "Name the output straightened image",
+    "Name the overlapped outline image",
+    "Name the red image",
+    "Name the second output image",
+    "Name to assign these images",
+    "Name to assign this image",
+    "Output",
+    "Output image name",
+    "Select the input binary image",
+    "What should CellProfiler call the loaded image?",
+    "Channel name",
+    "Red image name",
+    "Green image name",
+    "Blue image name",
+}
+
+_CP428_SINGLE_CONSUMERS: Set[str] = {
+    "Image",
+    "Image to crop",
+    "Input",
+    "Intensity image",
+    "Markers",
+    "Mask",
+    "Reference Image",
+    "Select an additional image to tile",
+    "Select an image to measure",
+    "Select an image to send to your macro",
+    "Select an input image",
+    "Select an input image to straighten",
+    "Select image for mask",
+    "Select image on which to display outlines",
+    "Select image to match in maximum intensity",
+    "Select the additional image",
+    "Select the additional image?",
+    "Select the blue image",
+    "Select the color image",
+    "Select the first image",
+    "Select the first input image",
+    "Select the grayscale image to guide merging",
+    "Select the green image",
+    "Select the guiding image",
+    "Select the illumination function",
+    "Select the image",
+    "Select the image on which to display the grid",
+    "Select the image on which to display the measurements",
+    "Select the image that determines brightness",
+    "Select the image to be colored blue",
+    "Select the image to be colored cyan",
+    "Select the image to be colored green",
+    "Select the image to be colored magenta",
+    "Select the image to be colored red",
+    "Select the image to be colored yellow",
+    "Select the image to be used as the ground truth basis for calculating the amount of overlap",
+    "Select the image to be used to test for overlap",
+    "Select the image to display when drawing",
+    "Select the image to save",
+    "Select the image to use as a mask",
+    "Select the image to use as the identifier",
+    "Select the image with a cropping mask",
+    "Select the image with the desired dimensions",
+    "Select the input color image",
+    "Select the input image",
+    "Select the masking image",
+    "Select the red image",
+    "Select the second image",
+    "Select the second input image",
+    "Select the skeletonized image",
+    "Select the third image",
+}
+
+_CP428_LIST_CONSUMERS: Set[str] = {
+    "Select binary images to measure",
+    "Select images to measure",
+    "Select the images to measure",
+}
+
+_IMAGEMATH_UNARY_OPS: Set[str] = {
+    "Invert",
+    "Log transform (base 2)",
+    "Log transform (legacy)",
+    "Not",
+}
+
+_IGNORED_IMAGE_TOKENS: Set[str] = {
+    "",
+    "None",
+    "Leave this black",
+    "Do not use",
+    "From image filename",
+}
 
 
 def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -> None:
-    """Fail closed before launching Docker if `ld_df` is missing image columns required by `cppipe_path`."""
+    """Fail closed before container launch if `ld_df` is missing image columns required by `cppipe_path`."""
     raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
     _, modules = _split_cppipe_modules(raw_text)
     has_load_data = False
-    produced: set[str] = set()
+    has_unknown_plugin_module = False
+    produced: Set[str] = set()
     required_external: List[str] = []
 
     for mod in modules:
@@ -430,22 +712,80 @@ def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -
         hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
         if hm is None:
             continue
-        if hm.group(1) == "LoadData":
+        mod_name = hm.group(1)
+        if mod_name == "LoadData":
             has_load_data = True
             continue
+        if mod_name not in _CP428_KNOWN_MODULES:
+            has_unknown_plugin_module = True
+
+        mod_produced: Set[str] = set()
+        mod_consumed: List[str] = []
+
+        # Module-specific state for conditional settings so inactive GUI fields are ignored
+        im_operation = ""
+        im_operand_kind = "Image"
+        im_select_idx = 0
+        miq_mode = "Select..."
+        save_name_method = ""
+
         for ln in mod[1:]:
             if ":" not in ln:
                 continue
             k, v = ln.split(":", 1)
             ks = k.strip()
             val = decode_cp3_value(v.strip()).strip()
-            if not val or val in ("None", "Leave this black"):
+
+            if mod_name == "ImageMath":
+                if ks == "Operation":
+                    im_operation = val
+                    continue
+                if ks == "Image or measurement?":
+                    im_operand_kind = val
+                    continue
+                if ks == "Select the image":
+                    im_select_idx += 1
+                    if im_operation in _IMAGEMATH_UNARY_OPS and im_select_idx > 1:
+                        continue
+                    if im_operand_kind != "Image":
+                        continue
+            elif mod_name == "MeasureImageQuality":
+                if ks == "Calculate metrics for which images?":
+                    miq_mode = val
+                    continue
+                if ks in _CP428_LIST_CONSUMERS and miq_mode == "All loaded images":
+                    continue
+            elif mod_name == "SaveImages":
+                if ks == "Select method for constructing file names":
+                    save_name_method = val
+                    continue
+                if ks in ("Select image name for file prefix", "Select image name to use as a prefix"):
+                    if save_name_method == "From image filename" and val not in _IGNORED_IMAGE_TOKENS:
+                        mod_consumed.append(val)
+                    continue
+
+            if val in _IGNORED_IMAGE_TOKENS:
                 continue
-            if ks in ("Select the input image", "Select the illumination function"):
-                if val not in produced and val not in required_external:
-                    required_external.append(val)
-            elif _PRODUCED_IMG_KEY_RE.match(ks):
-                produced.add(val)
+
+            if ks == "Image name":
+                if mod_name == "ColorToGray":
+                    mod_produced.add(val)
+                elif mod_name == "GrayToColor":
+                    mod_consumed.append(val)
+            elif ks in _CP428_IMAGE_PROVIDERS:
+                mod_produced.add(val)
+            elif ks in _CP428_LIST_CONSUMERS:
+                for item in val.split(","):
+                    tok = item.strip()
+                    if tok not in _IGNORED_IMAGE_TOKENS:
+                        mod_consumed.append(tok)
+            elif ks in _CP428_SINGLE_CONSUMERS:
+                mod_consumed.append(val)
+
+        for img_name in mod_consumed:
+            if img_name not in produced and img_name not in required_external:
+                required_external.append(img_name)
+        produced.update(mod_produced)
 
     if not has_load_data or not required_external:
         return
@@ -456,55 +796,82 @@ def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -
         if f"FileName_{img}" not in ld_cols and f"URL_{img}" not in ld_cols
     ]
     if missing:
-        raise ValueError(
+        msg = (
             f"LoadData CSV is missing image column(s) required by pipeline {Path(cppipe_path).name}: "
             f"{', '.join(missing)} (expected FileName_<Image> or URL_<Image>)."
         )
+        if has_unknown_plugin_module:
+            warnings.warn(f"[cp4-cuda] Custom plugin module detected; {msg}", RuntimeWarning, stacklevel=2)
+            return
+        raise ValueError(msg)
 
 
-def ensure_cp_accel_so(force: bool = False) -> Path:
-    """Compile `_cp_kernels_cp428.so` against the CellProfiler 4.2.8 container glibc/gcc toolchain."""
-    target_so = _resolve_c99_so_target(force=force)
-    if not force and target_so.is_file() and target_so.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
+def ensure_cp_accel_so(force: bool = False, *, backend: str = "auto") -> Path:
+    """Return prebuilt or cached `_cp_kernels_cp428_<sha12>.so`, compiling inside CP 4.2.8 if needed."""
+    h = c99_source_hash()
+    if not force:
+        target_so = _resolve_c99_so_target(force=False)
+        if target_so.is_file():
+            return target_so
+
+    lock_file = _user_cache_dir(create=True) / f".compile_c99_{h}.lock"
+    with _file_lock(lock_file, _C99_COMPILE_LOCK):
+        if not force:
+            target_so = _resolve_c99_so_target(force=False)
+            if target_so.is_file():
+                return target_so
+        target_so = _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.so"
+
+        kind, bin_path, sif_path = ensure_container_runtime(backend)
+        tmp_so = target_so.parent / f"._cp_kernels_cp428_{h}_{os.getpid()}_{uuid.uuid4().hex[:8]}.so"
+        march = os.environ.get("CP_ACCEL_MARCH", "haswell").strip()
+        extra_cflags = [tok for tok in os.environ.get("CP_ACCEL_EXTRA_CFLAGS", "").split() if tok]
+        arch_flags = [f"-march={march}", *extra_cflags]
+        if platform.machine().lower() in ("x86_64", "amd64") and "-mno-avx512f" not in arch_flags:
+            arch_flags.append("-mno-avx512f")
+
+        if kind == "local":
+            cmd = [
+                "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
+                "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        elif kind == "apptainer":
+            assert bin_path is not None and sif_path is not None
+            binds = ["-B", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"]
+            if target_so.parent.resolve() != KERNELS_DIR.resolve():
+                binds.extend(["-B", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"])
+            cmd = [
+                bin_path, "exec", "--cleanenv", *binds, str(sif_path),
+                "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
+                "-Wall", "-Wextra", "-shared", "-fPIC",
+                "-o", to_container_path(tmp_so), to_container_path(CP_ACCEL_SRC), "-lm",
+            ]
+            proc = subprocess.run(cmd, env=_apptainer_env(), capture_output=True, text=True, check=False)
+        else:
+            mounts = ["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"]
+            if target_so.parent.resolve() != KERNELS_DIR.resolve():
+                mounts.extend(["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"])
+            cmd = [
+                "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
+                "-e", "HOME=/tmp", *mounts, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
+                "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
+                "-Wall", "-Wextra", "-shared", "-fPIC",
+                "-o", to_container_path(tmp_so), to_container_path(CP_ACCEL_SRC), "-lm",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            tmp_so.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Failed to compile CellProfiler C99 kernels (exit {proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        os.replace(tmp_so, target_so)
         return target_so
-
-    ensure_docker_image()
-    tmp_so = target_so.parent / f"._cp_kernels_cp428_{os.getpid()}.so"
-    march = os.environ.get("CP_ACCEL_MARCH", "haswell" if use_local_cellprofiler() else "native").strip()
-    extra_cflags = [tok for tok in os.environ.get("CP_ACCEL_EXTRA_CFLAGS", "").split() if tok]
-    arch_flags = [f"-march={march}", *extra_cflags]
-    if platform.machine().lower() in ("x86_64", "amd64") and "-mno-avx512f" not in arch_flags:
-        arch_flags.append("-mno-avx512f")
-
-    if use_local_cellprofiler():
-        cmd = [
-            "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
-            "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
-        ]
-    else:
-        mounts = ["-v", f"{target_so.parent.resolve()}:{to_container_path(target_so.parent)}:rw"]
-        if target_so.parent.resolve() != KERNELS_DIR.resolve():
-            mounts.extend(["-v", f"{KERNELS_DIR.resolve()}:{to_container_path(KERNELS_DIR)}:ro"])
-        cmd = [
-            "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
-            "-e", "HOME=/tmp", *mounts, "--entrypoint", "gcc", CP_DOCKER_IMAGE,
-            "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
-            "-Wall", "-Wextra", "-shared", "-fPIC",
-            "-o", to_container_path(tmp_so), to_container_path(CP_ACCEL_SRC), "-lm",
-        ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        tmp_so.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Failed to compile CellProfiler C99 kernels (exit {proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    os.replace(tmp_so, target_so)
-    return target_so
 
 
 def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> str:
-    """Resolve `'auto'`, `'cuda'`, `'cuda:N'`, or `'cpu'` to an explicit target."""
+    """Resolve `'auto'`, `'cuda'`, `'cuda:N'`, or `'cpu'` to an explicit target (no `nvcc` needed when prebuilt)."""
     raw = (gpu if gpu is not None else os.environ.get("CELLPROFILER_GPU_DEVICE", "auto")).strip().lower()
     if raw in ("cpu", "none", "off", "false"):
         return "cpu"
@@ -519,13 +886,14 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
             if verbose:
                 print("[cp4-cuda] No NVIDIA GPU detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
-        try:
-            from .kernels.gpu_rpc_server import find_nvcc
-            find_nvcc()
-        except FileNotFoundError:
-            if verbose:
-                print("[cp4-cuda] CUDA `nvcc` compiler not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
-            return "cpu"
+        from .kernels.gpu_rpc_server import find_nvcc, has_usable_prebuilt_cuda_so, resolve_cuda_so_target
+        if not (has_usable_prebuilt_cuda_so() or resolve_cuda_so_target(force=False).is_file()):
+            try:
+                find_nvcc()
+            except FileNotFoundError:
+                if verbose:
+                    print("[cp4-cuda] No prebuilt CUDA fatbinary and `nvcc` not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                return "cpu"
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
             capture_output=True,
@@ -622,10 +990,33 @@ def _local_cp_env() -> Dict[str, str]:
     return env
 
 
-def _collect_docker_mounts(
+def _apptainer_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    defaults = {
+        "HOME": "/tmp",
+        "MPLCONFIGDIR": "/tmp/mpl",
+        "PYTHONPATH": CONTAINER_PKG_ROOT,
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "PYTHONHASHSEED": "0",
+        "PYTHONUNBUFFERED": "1",
+        "MALLOC_MMAP_THRESHOLD_": "67108864",
+        "MALLOC_TRIM_THRESHOLD_": "134217728",
+    }
+    if extra:
+        defaults.update(extra)
+    for k, v in defaults.items():
+        env[f"APPTAINERENV_{k}"] = v
+        env[f"SINGULARITYENV_{k}"] = v
+    return env
+
+
+def _prune_mount_sets(
     ro_paths: Iterable[Path],
     rw_paths: Iterable[Path],
-) -> List[str]:
+) -> Tuple[List[Path], List[Path]]:
     ro_resolved = sorted({p.resolve() for p in ro_paths})
     rw_resolved = sorted({p.resolve() for p in rw_paths})
 
@@ -641,12 +1032,32 @@ def _collect_docker_mounts(
 
     rw_kept = _prune(rw_resolved, [])
     ro_kept = _prune(ro_resolved, rw_kept)
+    return ro_kept, rw_kept
 
+
+def _collect_docker_mounts(
+    ro_paths: Iterable[Path],
+    rw_paths: Iterable[Path],
+) -> List[str]:
+    ro_kept, rw_kept = _prune_mount_sets(ro_paths, rw_paths)
     flags: List[str] = ["-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro"]
     for p in rw_kept:
         flags.extend(["-v", f"{p}:{to_container_path(p)}:rw"])
     for p in ro_kept:
         flags.extend(["-v", f"{p}:{to_container_path(p)}:ro"])
+    return flags
+
+
+def _collect_apptainer_binds(
+    ro_paths: Iterable[Path],
+    rw_paths: Iterable[Path],
+) -> List[str]:
+    ro_kept, rw_kept = _prune_mount_sets(ro_paths, rw_paths)
+    flags: List[str] = ["-B", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro"]
+    for p in rw_kept:
+        flags.extend(["-B", f"{p}:{to_container_path(p)}:rw"])
+    for p in ro_kept:
+        flags.extend(["-B", f"{p}:{to_container_path(p)}:ro"])
     return flags
 
 
@@ -680,6 +1091,19 @@ def _probe_image_dims_from_load_data(df: pd.DataFrame) -> Tuple[int, int]:
 def _read_load_data_csv(path: Path) -> pd.DataFrame:
     """Read a CellProfiler LoadData CSV preserving leading zeros in Metadata_Plate / Metadata_Well / FileName_*."""
     return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def _coerce_load_data_df(load_data: Union[Path, str, pd.DataFrame]) -> pd.DataFrame:
+    """Accept either a LoadData CSV path (`Path` / `str`) or an in-memory `pandas.DataFrame`."""
+    if isinstance(load_data, pd.DataFrame):
+        df = load_data.copy()
+        for col in df.columns:
+            df[col] = df[col].map(lambda v: "" if pd.isna(v) else str(v))
+        return df.reset_index(drop=True)
+    p = Path(load_data).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"LoadData CSV file not found: {p}")
+    return _read_load_data_csv(p)
 
 
 def _write_container_load_data_csv(df: pd.DataFrame, dst_csv: Path) -> None:
@@ -725,10 +1149,13 @@ def run_stock_cellprofiler_container(
     out_dir: Path,
     ro_mount_dirs: Sequence[Path],
     rw_mount_dirs: Sequence[Path],
+    *,
+    backend: str = "auto",
 ) -> None:
-    """Run 1 unpatched stock CellProfiler 4.2.8 worker container."""
+    """Run 1 unpatched stock CellProfiler 4.2.8 worker container (`local`, `docker`, or `apptainer`)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    if use_local_cellprofiler():
+    kind, bin_path, sif_path = ensure_container_runtime(backend)
+    if kind == "local":
         cmd = [
             str(CP_LOCAL_BIN), "-c", "-r",
             "-p", str(cppipe_path.resolve()),
@@ -736,6 +1163,20 @@ def run_stock_cellprofiler_container(
             "-o", str(out_dir.resolve()),
         ]
         proc = subprocess.run(cmd, env=_local_cp_env(), capture_output=True, text=True, check=False)
+    elif kind == "apptainer":
+        assert bin_path is not None and sif_path is not None
+        bind_flags = _collect_apptainer_binds(
+            ro_paths=list(ro_mount_dirs) + [cppipe_path.parent, load_data_csv.parent],
+            rw_paths=list(rw_mount_dirs) + [out_dir],
+        )
+        cmd = [
+            bin_path, "exec", "--cleanenv", *bind_flags, str(sif_path),
+            "/opt/venv/bin/cellprofiler", "-c", "-r",
+            "-p", to_container_path(cppipe_path),
+            "--data-file", to_container_path(load_data_csv),
+            "-o", to_container_path(out_dir),
+        ]
+        proc = subprocess.run(cmd, env=_apptainer_env(), capture_output=True, text=True, check=False)
     else:
         mount_flags = _collect_docker_mounts(
             ro_paths=list(ro_mount_dirs) + [cppipe_path.parent, load_data_csv.parent],
@@ -901,37 +1342,128 @@ def merge_shard_csvs(
         return list(tpool.map(_merge_single_table_worker, merge_tasks))
 
 
+def _parse_illum_cppipe_contract(
+    cppipe_path: Path,
+    ld_df: pd.DataFrame,
+    channels: Union[str, Sequence[str]],
+) -> Tuple[List[str], List[str], List[str]]:
+    """Resolve `(unique_plates, resolved_channels, expected_npy_filenames)` and validate multi-plate grouping."""
+    if "Metadata_Plate" in ld_df.columns:
+        unique_plates = [str(p).strip() or "Plate" for p in dict.fromkeys(ld_df["Metadata_Plate"].tolist())]
+    else:
+        unique_plates = ["Plate"]
+
+    if isinstance(channels, str):
+        ch_tokens = [c.strip() for c in channels.split(",") if c.strip()]
+    else:
+        ch_tokens = [str(c).strip() for c in channels if str(c).strip()]
+    if not ch_tokens or (len(ch_tokens) == 1 and ch_tokens[0].lower() == "auto"):
+        resolved_channels = [
+            col[len("FileName_Orig") :]
+            for col in ld_df.columns
+            if col.startswith("FileName_Orig") and f"PathName_Orig{col[len('FileName_Orig'):]}" in ld_df.columns
+        ]
+    else:
+        resolved_channels = ch_tokens
+    if not resolved_channels:
+        raise ValueError("Could not infer illumination Orig<Channel> columns from LoadData.")
+
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    groups_by_plate = False
+    down_out: Dict[str, str] = {}
+    calc_out: Dict[str, str] = {}
+    up_out: Dict[str, str] = {}
+    save_tmpl: Dict[str, Tuple[str, str]] = {}
+
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None:
+            continue
+        mname = hm.group(1)
+        kv: Dict[str, str] = {}
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                kv[k.strip()] = decode_cp3_value(v.strip()).strip()
+        if mname == "LoadData":
+            wants_grp = kv.get("Group images by metadata?", "No").lower() == "yes"
+            tags = {t.strip() for t in kv.get("Select metadata tags for grouping", "").split(",") if t.strip()}
+            if wants_grp and "Plate" in tags:
+                groups_by_plate = True
+        elif mname == "Resize":
+            inp = kv.get("Select the input image", "")
+            out = kv.get("Name the output image", "")
+            if inp.startswith("Orig") and out:
+                down_out[inp[len("Orig") :]] = out
+            else:
+                for ch, calc_img in calc_out.items():
+                    if inp == calc_img and out:
+                        up_out[ch] = out
+        elif mname == "CorrectIlluminationCalculate":
+            inp = kv.get("Select the input image", "")
+            out = kv.get("Name the output image", "")
+            for ch, d_img in down_out.items():
+                if inp == d_img and out:
+                    calc_out[ch] = out
+        elif mname == "SaveImages":
+            inp = kv.get("Select the image to save", "")
+            sfn = kv.get("Enter single file name", "")
+            ext = kv.get("Saved file format", "npy").lower()
+            for ch, u_img in up_out.items():
+                if inp == u_img and sfn:
+                    save_tmpl[ch] = (sfn, ext)
+
+    if len(unique_plates) > 1 and not groups_by_plate:
+        raise ValueError(
+            f"Multi-plate illumination LoadData ({unique_plates}) requires `Group images by metadata?: Yes` "
+            f"with `Plate` in `Select metadata tags for grouping` in {Path(cppipe_path).name}, "
+            "or separate per-plate LoadData CSVs."
+        )
+
+    expected: List[str] = []
+    for pid in unique_plates:
+        for ch in resolved_channels:
+            fname = f"{pid}_Illum{ch}.npy"
+            if ch in save_tmpl:
+                tmpl, ext = save_tmpl[ch]
+                rendered = tmpl.replace("\\g<Plate>", str(pid))
+                if rendered and "\\g<" not in rendered:
+                    fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
+            expected.append(fname)
+    return unique_plates, resolved_channels, expected
+
+
 def run_illumination(
     cppipe: Union[Path, str],
-    load_data_csv: Path,
-    output_dir: Path,
+    load_data_csv: Union[Path, str, pd.DataFrame],
+    output_dir: Union[Path, str],
     *,
     channels: Union[str, Sequence[str]] = "auto",
     workers: Union[int, str] = "auto",
     accelerated: bool = True,
+    backend: str = "auto",
 ) -> Dict[str, Any]:
     """Execute accelerated multi-core map-reduce (or stock) CellProfiler 4.2.8 illumination pipeline."""
     t0 = time.perf_counter()
     cppipe = resolve_cppipe_preset(cppipe, kind="illum")
-    load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
-    ld_df = _read_load_data_csv(load_data_csv)
+    ld_df = _coerce_load_data_df(load_data_csv)
     if len(ld_df) == 0:
-        raise ValueError(f"LoadData CSV has 0 rows: {load_data_csv}")
+        raise ValueError("LoadData has 0 rows")
     _validate_load_data_against_cppipe(cppipe, ld_df)
+    unique_plates, resolved_channels, expected_filenames = _parse_illum_cppipe_contract(cppipe, ld_df, channels)
     output_dir.mkdir(parents=True, exist_ok=True)
-    ensure_docker_image()
+    kind, bin_path, sif_path = ensure_container_runtime(backend)
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
     req_workers = 0 if str(workers).lower() == "auto" else int(workers)
     budget = compute_worker_budget()
     eff_workers, _, _ = select_workers_for_plate(
         req_workers, image_width=w_px, image_height=h_px, n_items=len(ld_df), budget=budget
     )
-
-    if isinstance(channels, str):
-        ch_arg = channels
-    else:
-        ch_arg = ",".join(channels)
+    ch_arg = ",".join(resolved_channels)
 
     stage_dir, staging_mode = make_stage_dir("illum", "run", fallback_parent=output_dir.parent, budget=budget)
     try:
@@ -941,34 +1473,49 @@ def run_illumination(
             cppipe, stage_dir / "illum_runtime.cppipe", disable_outlines=False, disable_image_quality=False
         )
         ro_dirs = _extract_ro_dirs_from_load_data(ld_df)
+        stage_out = stage_dir / "illum_out"
+        stage_out.mkdir(parents=True, exist_ok=True)
 
         if not accelerated:
-            stock_out = stage_dir / "stock_illum_out"
-            stock_out.mkdir(parents=True, exist_ok=True)
-            run_stock_cellprofiler_container(runtime_pipe, container_csv, stock_out, ro_dirs, [stage_dir, stock_out])
-            raw_pid = str(ld_df["Metadata_Plate"].iloc[0]).strip() if ("Metadata_Plate" in ld_df.columns and len(ld_df) > 0) else ""
-            zero_padded = len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit()
-            stripped_prefix = f"{int(raw_pid)}_" if zero_padded else ""
-            for fp in sorted(stock_out.glob("*.npy")):
-                dst_name = (
-                    f"{raw_pid}_" + fp.name[len(stripped_prefix) :]
-                    if (zero_padded and fp.name.startswith(stripped_prefix))
-                    else fp.name
-                )
-                shutil.move(str(fp), str(output_dir / dst_name))
-        elif use_local_cellprofiler():
+            run_stock_cellprofiler_container(
+                runtime_pipe, container_csv, stage_out, ro_dirs, [stage_dir, stage_out], backend=kind
+            )
+            for raw_pid in unique_plates:
+                if len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit():
+                    stripped_prefix = f"{int(raw_pid)}_"
+                    for fp in sorted(stage_out.glob(f"{stripped_prefix}*.npy")):
+                        dst_fp = stage_out / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
+                        fp.rename(dst_fp)
+        elif kind == "local":
             cmd = [
                 str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
                 "illumination",
                 "--cppipe", str(runtime_pipe),
                 "--load-data-csv", str(container_csv),
-                "--out-dir", str(output_dir),
+                "--out-dir", str(stage_out),
                 "--channels", ch_arg,
                 "--workers", str(eff_workers),
             ]
             _run_streaming(cmd, "Accelerated CellProfiler illumination (local)", env=_local_cp_env())
+        elif kind == "apptainer":
+            assert bin_path is not None and sif_path is not None
+            rw_dirs = [stage_dir, stage_out]
+            if staging_mode == "shm" and Path("/dev/shm").is_dir():
+                rw_dirs.append(Path("/dev/shm"))
+            bind_flags = _collect_apptainer_binds(ro_paths=ro_dirs, rw_paths=rw_dirs)
+            cmd = [
+                bin_path, "exec", "--cleanenv", *bind_flags, str(sif_path),
+                "/opt/venv/bin/python3", "-u", CONTAINER_WORKER_POOL,
+                "illumination",
+                "--cppipe", to_container_path(runtime_pipe),
+                "--load-data-csv", to_container_path(container_csv),
+                "--out-dir", to_container_path(stage_out),
+                "--channels", ch_arg,
+                "--workers", str(eff_workers),
+            ]
+            _run_streaming(cmd, "Accelerated CellProfiler illumination (apptainer)", env=_apptainer_env())
         else:
-            rw_dirs = [stage_dir, output_dir]
+            rw_dirs = [stage_dir, stage_out]
             if staging_mode == "shm" and Path("/dev/shm").is_dir():
                 rw_dirs.append(Path("/dev/shm"))
             mount_flags = _collect_docker_mounts(ro_paths=ro_dirs, rw_paths=rw_dirs)
@@ -987,20 +1534,35 @@ def run_illumination(
                 "illumination",
                 "--cppipe", to_container_path(runtime_pipe),
                 "--load-data-csv", to_container_path(container_csv),
-                "--out-dir", to_container_path(output_dir),
+                "--out-dir", to_container_path(stage_out),
                 "--channels", ch_arg,
                 "--workers", str(eff_workers),
             ]
             _run_streaming(cmd, "Accelerated CellProfiler illumination")
 
+        missing_maps = [
+            fn for fn in expected_filenames if not (stage_out / fn).is_file() or (stage_out / fn).stat().st_size == 0
+        ]
+        if missing_maps:
+            raise RuntimeError(
+                f"Illumination calculation failed to write {len(missing_maps)}/{len(expected_filenames)} "
+                f"expected map(s): {missing_maps}. Existing files in {output_dir} were left untouched."
+            )
+
+        written_names: List[str] = []
+        for fp in sorted(stage_out.glob("*.npy")):
+            shutil.move(str(fp), str(output_dir / fp.name))
+            written_names.append(fp.name)
+
         wall_sec = round(time.perf_counter() - t0, 3)
-        npy_files = sorted(p.name for p in output_dir.glob("*.npy"))
         return {
             "n_fovs": int(len(ld_df)),
+            "plates": unique_plates,
             "workers": int(eff_workers),
             "accelerated": bool(accelerated),
+            "container_backend": kind,
             "wall_seconds": wall_sec,
-            "outputs": npy_files,
+            "outputs": sorted(written_names),
         }
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1008,11 +1570,12 @@ def run_illumination(
 
 def run_analysis(
     cppipe: Union[Path, str],
-    load_data_csv: Path,
-    output_dir: Path,
+    load_data_csv: Union[Path, str, pd.DataFrame],
+    output_dir: Union[Path, str],
     *,
     workers: Union[int, str] = "auto",
     gpu: str = "auto",
+    backend: str = "auto",
     streams: int = 0,
     accelerated: bool = True,
     merge_csv: bool = True,
@@ -1023,16 +1586,15 @@ def run_analysis(
     """Execute CellProfiler 4.2.8 `.cppipe` analysis with multi-arch CUDA + C99 + pure-RAM HDF5 acceleration."""
     t_total0 = time.perf_counter()
     cppipe = resolve_cppipe_preset(cppipe, kind="analysis")
-    load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
 
-    ld_df = _read_load_data_csv(load_data_csv)
+    ld_df = _coerce_load_data_df(load_data_csv)
     n_fovs = len(ld_df)
     if n_fovs == 0:
-        raise ValueError(f"LoadData CSV has 0 rows: {load_data_csv}")
+        raise ValueError("LoadData has 0 rows")
     _validate_load_data_against_cppipe(cppipe, ld_df)
     output_dir.mkdir(parents=True, exist_ok=True)
-    ensure_docker_image()
+    kind, bin_path, sif_path = ensure_container_runtime(backend)
 
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
     req_workers = 0 if str(workers).lower() == "auto" else int(workers)
@@ -1049,7 +1611,7 @@ def run_analysis(
         )
     else:
         print(
-            f"[cp4-cuda] Running {n_fovs} FOVs · {eff_workers} workers · backend={'stock-cp428' if not accelerated else eff_gpu} ({budget.staging_mode} staging)",
+            f"[cp4-cuda] Running {n_fovs} FOVs · {eff_workers} workers · backend={'stock-cp428' if not accelerated else eff_gpu} · runtime={kind} ({budget.staging_mode} staging)",
             flush=True,
         )
 
@@ -1065,15 +1627,24 @@ def run_analysis(
         )
         ro_dirs = _extract_ro_dirs_from_load_data(ld_df)
         gpu_rpc_stats: Optional[Dict[str, Any]] = None
+        fallback_warnings: List[str] = []
 
         t_cp0 = time.perf_counter()
         if accelerated:
-            c99_so_path = ensure_cp_accel_so()
+            c99_so_path = ensure_cp_accel_so(backend=kind)
             full_csv = stage_dir / "load_data_full.csv"
             _write_container_load_data_csv(ld_df, full_csv)
 
+            def _container_so_env_and_mounts() -> Tuple[str, Optional[Path]]:
+                so_res = c99_so_path.resolve()
+                pkg_res = PKG_DIR.resolve()
+                if pkg_res in so_res.parents:
+                    rel = so_res.relative_to(pkg_res).as_posix()
+                    return f"{CONTAINER_PKG_MOUNT}/{rel}", None
+                return f"{CONTAINER_SO_CACHE_DIR}/{so_res.name}", so_res.parent
+
             def _launch_pool(active_gpu_socket: str) -> None:
-                if use_local_cellprofiler():
+                if kind == "local":
                     env_loc = _local_cp_env()
                     env_loc["CP_ACCEL_SO"] = str(c99_so_path.resolve())
                     cmd = [
@@ -1094,16 +1665,39 @@ def run_analysis(
                     rw_dirs.append(Path("/dev/shm"))
                 if active_gpu_socket:
                     rw_dirs.append(Path(active_gpu_socket).resolve().parent)
+                container_so_str, extra_so_dir = _container_so_env_and_mounts()
+
+                if kind == "apptainer":
+                    assert bin_path is not None and sif_path is not None
+                    bind_flags = _collect_apptainer_binds(ro_paths=ro_dirs, rw_paths=rw_dirs)
+                    if extra_so_dir is not None:
+                        bind_flags.extend(["-B", f"{extra_so_dir}:{CONTAINER_SO_CACHE_DIR}:ro"])
+                    cmd = [
+                        bin_path, "exec", "--cleanenv", *bind_flags, str(sif_path),
+                        "/opt/venv/bin/python3", "-u", CONTAINER_WORKER_POOL,
+                        "analysis",
+                        "--cppipe", to_container_path(runtime_pipe),
+                        "--load-data-csv", to_container_path(full_csv),
+                        "--stage-dir", to_container_path(stage_dir),
+                        "--workers", str(eff_workers),
+                    ]
+                    if active_gpu_socket:
+                        cmd.extend(["--gpu-socket", to_container_path(active_gpu_socket)])
+                    _run_streaming(
+                        cmd,
+                        "Persistent accelerated CellProfiler pool (apptainer)",
+                        env=_apptainer_env({"CP_ACCEL_SO": container_so_str}),
+                    )
+                    return
+
                 mount_flags = _collect_docker_mounts(ro_paths=ro_dirs, rw_paths=rw_dirs)
-                extra_env: List[str] = []
-                if c99_so_path.resolve().parent != KERNELS_DIR.resolve():
-                    mount_flags.extend(["-v", f"{c99_so_path.resolve().parent}:{CONTAINER_SO_CACHE_DIR}:ro"])
-                    extra_env.extend(["-e", f"CP_ACCEL_SO={CONTAINER_SO_CACHE_DIR}/{c99_so_path.name}"])
+                if extra_so_dir is not None:
+                    mount_flags.extend(["-v", f"{extra_so_dir}:{CONTAINER_SO_CACHE_DIR}:ro"])
                 cmd = [
                     "docker", "run", "--rm", f"--cpus={eff_workers}", *docker_user_flags(),
                     "-e", "HOME=/tmp", "-e", "MPLCONFIGDIR=/tmp/mpl",
                     "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
-                    *extra_env,
+                    "-e", f"CP_ACCEL_SO={container_so_str}",
                     "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
                     "-e", "MKL_NUM_THREADS=1", "-e", "NUMEXPR_NUM_THREADS=1",
                     "-e", "PYTHONHASHSEED=0", "-e", "PYTHONUNBUFFERED=1",
@@ -1123,7 +1717,7 @@ def run_analysis(
                 _run_streaming(cmd, "Persistent accelerated CellProfiler pool")
 
             if eff_gpu != "cpu":
-                sock_path = stage_dir / f"cuda_rpc_{os.getpid()}.sock"
+                sock_path = stage_dir / f"cuda_rpc_{os.getpid()}_{uuid.uuid4().hex[:8]}.sock"
                 stats_path = stage_dir / "cuda_rpc_stats.json"
                 with managed_cuda_rpc_server(
                     socket_path=sock_path,
@@ -1139,6 +1733,7 @@ def run_analysis(
 
             summary = json.loads((stage_dir / "pool_summary.json").read_text(encoding="utf-8"))
             shard_dirs = [stage_dir / s for s in summary["shards"]]
+            fallback_warnings = list(summary.get("fallback_warnings", []))
             in_container_wall_sec = float(summary["wall_seconds"])
             cp_wall_sec = round(time.perf_counter() - t_cp0, 3)
         else:
@@ -1159,7 +1754,13 @@ def run_analysis(
             with cf.ThreadPoolExecutor(max_workers=len(shard_tasks)) as pool:
                 futs = [
                     pool.submit(
-                        run_stock_cellprofiler_container, runtime_pipe, csv_p, shard_out, ro_dirs, [stage_dir]
+                        run_stock_cellprofiler_container,
+                        runtime_pipe,
+                        csv_p,
+                        shard_out,
+                        ro_dirs,
+                        [stage_dir],
+                        backend=kind,
                     )
                     for csv_p, shard_out in shard_tasks
                 ]
@@ -1191,6 +1792,7 @@ def run_analysis(
 
         receipt: Dict[str, Any] = {
             "docker_image": CP_DOCKER_IMAGE,
+            "container_backend": kind,
             "accelerated": bool(accelerated),
             "backend": "stock-cp428" if not accelerated else eff_gpu,
             "n_fovs": int(n_fovs),
@@ -1203,6 +1805,7 @@ def run_analysis(
             "total_wall_seconds": total_wall_sec,
             "fov_per_second": round(n_fovs / max(cp_wall_sec, 1e-6), 3),
             "tables": merged_tables,
+            "fallback_warnings": fallback_warnings,
             "gpu_rpc": gpu_rpc_stats,
             "telemetry": telemetry,
         }
@@ -1211,6 +1814,69 @@ def run_analysis(
     finally:
         recorder.stop_and_summarize()
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def run(
+    cppipe: Union[Path, str] = "jump-5ch",
+    load_data: Union[Path, str, pd.DataFrame] = "",
+    output_dir: Union[Path, str] = "",
+    *,
+    device: str = "auto",
+    gpu: Optional[str] = None,
+    backend: str = "auto",
+    workers: Union[int, str] = "auto",
+    streams: int = 0,
+    accelerated: bool = True,
+    merge_csv: bool = True,
+    write_parquet: bool = False,
+    disable_outlines: bool = True,
+    disable_image_quality: bool = False,
+) -> RunResult:
+    """High-level notebook & script API: run a `.cppipe` pipeline on a LoadData CSV or `pandas.DataFrame`."""
+    if isinstance(load_data, str) and not load_data.strip():
+        raise ValueError("`load_data` (CSV path or pandas.DataFrame) is required.")
+    if not str(output_dir).strip():
+        raise ValueError("`output_dir` is required.")
+    out_p = Path(output_dir).resolve()
+    chosen_dev = gpu if gpu is not None else device
+    receipt = run_analysis(
+        cppipe=cppipe,
+        load_data_csv=load_data,
+        output_dir=out_p,
+        workers=workers,
+        gpu=chosen_dev,
+        backend=backend,
+        streams=streams,
+        accelerated=accelerated,
+        merge_csv=merge_csv,
+        write_parquet=write_parquet,
+        disable_outlines=disable_outlines,
+        disable_image_quality=disable_image_quality,
+    )
+    output_csvs: Dict[str, Path] = {}
+    output_parquets: Dict[str, Path] = {}
+    for tbl in receipt.get("tables", []):
+        tname = str(tbl.get("table", ""))
+        stem = Path(tname).stem
+        csv_fp = out_p / tname
+        if csv_fp.is_file():
+            output_csvs[stem] = csv_fp
+        pq_fp = out_p / f"{stem}.parquet"
+        if pq_fp.is_file():
+            output_parquets[stem] = pq_fp
+    return RunResult(
+        wall_seconds=float(receipt["total_wall_seconds"]),
+        analysis_wall_seconds=float(receipt["analysis_wall_seconds"]),
+        output_dir=out_p,
+        output_csvs=output_csvs,
+        output_parquets=output_parquets,
+        fallback_warnings=list(receipt.get("fallback_warnings", [])),
+        device=str(receipt["backend"]),
+        container_backend=str(receipt.get("container_backend", "docker")),
+        n_fovs=int(receipt["n_fovs"]),
+        n_workers=int(receipt["n_workers"]),
+        receipt=receipt,
+    )
 
 
 def run_plate(
@@ -1223,6 +1889,7 @@ def run_plate(
     channel_map: Optional[str] = None,
     workers: Union[int, str] = "auto",
     gpu: str = "auto",
+    backend: str = "auto",
     streams: int = 0,
     accelerated: bool = True,
     write_parquet: bool = True,
@@ -1262,6 +1929,7 @@ def run_plate(
         channels=roles,
         workers=workers,
         accelerated=accelerated,
+        backend=backend,
     )
     analysis_res = run_analysis(
         cppipe=analysis_cppipe,
@@ -1269,6 +1937,7 @@ def run_plate(
         output_dir=output_dir,
         workers=workers,
         gpu=gpu,
+        backend=backend,
         streams=streams,
         accelerated=accelerated,
         merge_csv=True,

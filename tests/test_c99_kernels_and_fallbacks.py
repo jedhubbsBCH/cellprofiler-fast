@@ -8,9 +8,9 @@ import subprocess
 from cellprofiler_cuda.runner import (
     CONTAINER_PKG_MOUNT,
     CONTAINER_PKG_ROOT,
-    CP_ACCEL_SO,
     CP_DOCKER_IMAGE,
     PKG_DIR,
+    c99_source_hash,
     ensure_cp_accel_so,
 )
 from cellprofiler_cuda.runtime_resources import docker_user_flags
@@ -19,7 +19,7 @@ from cellprofiler_cuda.runtime_resources import docker_user_flags
 def test_c99_kernels_traps_and_non_jump_fallbacks_in_container() -> None:
     """Verify C99 kernels, Traps #1-#5, 0-ULP Li threshold, and 3D/masked fallbacks inside CP 4.2.8."""
     so_path = ensure_cp_accel_so()
-    assert so_path.is_file() and so_path == CP_ACCEL_SO
+    assert so_path.is_file() and c99_source_hash() in so_path.name
 
     script = r"""
 import ctypes, sys

@@ -73,25 +73,40 @@ Reproducible with zero AWS credentials directly from the Cell Painting Gallery³
 ## Installation & Quickstart
 
 ### Prerequisites
-1. **Docker Engine** with the official CellProfiler 4.2.8 image:
-   ```bash
-   docker pull cellprofiler/cellprofiler:4.2.8
-   ```
-2. **Python >= 3.9** on the host (`numpy`, `pandas`, `pyarrow`, `scipy`).
-3. *(Optional, for CUDA mode)* **NVIDIA Driver + CUDA Toolkit (`nvcc`)** on Linux. Without an NVIDIA GPU (or on macOS/Windows), `cp4-cuda` automatically runs in `--gpu cpu` C99 + in-RAM HDF5 mode.
+1. **Container runtime (or local CP 4.2.8):** **Docker Engine / Docker Desktop** (workstations & cloud VMs) **or Apptainer / Singularity** (Slurm & academic HPC clusters — auto-detected via `--backend auto`). The official `cellprofiler/cellprofiler:4.2.8` image (or `.sif`) is pulled automatically on first run.
+2. **Python >= 3.9** on the host (`numpy`, `pandas`, `pyarrow`, `scipy`, `Pillow` — works cleanly in Python 3.9–3.13 without `wxPython` or `javabridge`).
+3. *(Optional, for CUDA mode)* **NVIDIA Driver (`libcuda.so.1`)** on Linux. A portable `manylinux2014` (`GLIBC <= 2.14`, statically linked `--cudart static` + `-static-libstdc++`) 7-architecture CUDA fatbinary is bundled directly inside the package, so **no local CUDA Toolkit or `nvcc` installation is required** on Linux x86_64. Without an NVIDIA GPU (or on macOS/Windows), `cp4-cuda` automatically runs in `--gpu cpu` C99 + in-RAM HDF5 mode.
 
 ### Install
 ```bash
-git clone https://github.com/jedhubbs/cellprofiler-cuda.git
-cd cellprofiler-cuda
-pip install .
+pip install git+https://github.com/jedhubbs/cellprofiler-cuda.git
 
-# Inspect detected GPUs, CPU fallback readiness, VRAM stream budget, and worker budget
+# Inspect detected GPUs, prebuilt fatbinary status, container runtime, and worker budget
 cp4-cuda info
 ```
-*(First-run auto-setup: `cp4-cuda` automatically pulls `cellprofiler/cellprofiler:4.2.8` if missing and compiles `_cp_kernels_cp428.so` + `_cp_cuda_kernels.so`, caching in `~/.cache/cellprofiler-cuda/` when `site-packages` is read-only. You can also pre-compile explicitly via `cp4-cuda compile`.)*
 
-### Easiest Mode: 1-Command Raw Microscope TIFF Folder (`No LoadData.csv Needed`)
+### Python / Jupyter / Snakemake API
+```python
+import cellprofiler_cuda
+
+# 1. Run an unmodified .cppipe pipeline (accepts a LoadData CSV path OR a pandas DataFrame directly)
+result = cellprofiler_cuda.run(
+    cppipe="jump-5ch",           # bundled preset or path to any .cppipe
+    load_data=load_data_df,      # pandas DataFrame or "load_data_with_illum.csv"
+    output_dir="out/",
+    device="auto",               # "cuda:0", "cpu", or "auto" (zero nvcc needed)
+    backend="auto",              # auto-detects "docker", "apptainer" (HPC), or "local"
+    workers="auto",
+    write_parquet=True,
+)
+print(result.wall_seconds, result.output_csvs, result.fallback_warnings)
+
+# 2. Pure-Python / NumPy post-processing runs natively in-process (71× faster, no container needed)
+from cellprofiler_cuda.pycytominer import correlation_threshold
+excluded_cols = correlation_threshold(wells_df, features="infer", threshold=0.9)
+```
+
+### Easiest CLI Mode: 1-Command Raw Microscope TIFF Folder (`No LoadData.csv Needed`)
 Point `cp4-cuda plate` directly at an Opera Phenix/Operetta, ImageXpress, or Yokogawa TIFF folder. Using the bundled JUMP-CP 5-channel preset (`jump-5ch`), it auto-discovers wells/sites/channels, computes bit-exact `.npy` illumination functions, wires `load_data_with_illum.csv`, and extracts merged single-cell CSV + Zstandard Parquet tables:
 ```bash
 # Auto-uses NVIDIA CUDA if available, or seamlessly falls back to accelerated C99 + in-RAM HDF5 (--gpu cpu)
@@ -105,13 +120,13 @@ cp4-cuda plate \
 # Optional: auto-generate LoadData CSVs from a raw TIFF folder
 cp4-cuda make-load-data --input-dir /path/to/plate/Images --output-dir /path/to/csvs
 
-# 1. Multi-core bit-exact illumination calculation (.npy outputs; accepts custom .cppipe or 'jump-5ch')
+# 1. Multi-core bit-exact illumination calculation (supports single- or multi-plate CSVs)
 cp4-cuda illum \
   --cppipe jump-5ch \
   --load-data /path/to/load_data_illum.csv \
   --output-dir /path/to/illum_out
 
-# 2. Accelerated single-cell analysis (--gpu auto | cuda:0 | cpu)
+# 2. Accelerated single-cell analysis (--gpu auto | cuda:0 | cpu; --backend auto | docker | apptainer | local)
 cp4-cuda run \
   --cppipe jump-5ch \
   --load-data /path/to/load_data_with_illum.csv \
@@ -134,10 +149,10 @@ cp4-cuda benchmark --n-fovs 16
 
 ### Bonus: `71×` Faster Bit-Exact `pycytominer` `correlation_threshold`⁴
 ```python
-from cellprofiler_cuda import fast_correlation_threshold
+from cellprofiler_cuda.pycytominer import correlation_threshold
 
 # Drop-in vectorized replacement for pycytominer.operations.correlation_threshold (Pearson)
-excluded_cols = fast_correlation_threshold(level4_wells_df, features="infer", threshold=0.9)
+excluded_cols = correlation_threshold(level4_wells_df, features="infer", threshold=0.9)
 ```
 
 ---

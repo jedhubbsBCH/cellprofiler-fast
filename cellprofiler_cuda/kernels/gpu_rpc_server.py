@@ -112,20 +112,31 @@ def detect_nvcc_gencodes(nvcc_bin: str) -> List[str]:
     return flags
 
 
-def _user_cache_dir() -> Path:
+def _user_cache_dir(*, create: bool = True) -> Path:
     base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     d = base / "cellprofiler-cuda"
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def resolve_cuda_so_target(force: bool = False) -> Path:
-    """Return writable target path for `_cp_cuda_kernels.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
-    if not force and CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= CUDA_SRC.stat().st_mtime:
+    """Return target path for `_cp_cuda_kernels.so` (honoring newer cached rebuilds when read-only)."""
+    src_mtime = CUDA_SRC.stat().st_mtime
+    cache_so = _user_cache_dir(create=False) / "_cp_cuda_kernels.so"
+    pkg_writable = os.access(CP_ACCEL_DIR, os.W_OK) and (not CUDA_SO.exists() or os.access(CUDA_SO, os.W_OK))
+    if not force:
+        pkg_valid = CUDA_SO.is_file() and CUDA_SO.stat().st_mtime >= src_mtime
+        cache_valid = cache_so.is_file() and cache_so.stat().st_mtime >= src_mtime
+        if pkg_valid and cache_valid:
+            return cache_so if cache_so.stat().st_mtime >= CUDA_SO.stat().st_mtime else CUDA_SO
+        if cache_valid:
+            return cache_so
+        if pkg_valid:
+            return CUDA_SO
+    if pkg_writable:
         return CUDA_SO
-    if os.access(CP_ACCEL_DIR, os.W_OK) and (not CUDA_SO.exists() or os.access(CUDA_SO, os.W_OK)):
-        return CUDA_SO
-    return _user_cache_dir() / "_cp_cuda_kernels.so"
+    return _user_cache_dir(create=True) / "_cp_cuda_kernels.so"
 
 
 def ensure_cuda_so(force: bool = False) -> Path:

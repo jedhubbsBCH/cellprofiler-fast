@@ -86,13 +86,19 @@ def fast_correlation_threshold(
     if features == "infer":
         try:
             from pycytominer.cyto_utils.features import infer_cp_features
-            feat_cols = list(infer_cp_features(work_df))
-        except Exception:
+        except ModuleNotFoundError:
             feat_cols = [
                 c
                 for c in work_df.columns
-                if not c.startswith("Metadata_") and pd.api.types.is_numeric_dtype(work_df[c])
+                if c.startswith(("Cells_", "Nuclei_", "Cytoplasm_"))
+                and pd.api.types.is_numeric_dtype(work_df[c])
             ]
+            if not feat_cols:
+                raise ValueError(
+                    "No features or metadata found. Pycytominer expects CellProfiler column names by default."
+                )
+        else:
+            feat_cols = list(infer_cp_features(work_df))
     else:
         feat_cols = list(features)
 

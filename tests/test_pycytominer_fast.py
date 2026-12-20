@@ -38,3 +38,25 @@ def test_fast_correlation_threshold_bit_exact_vs_pycytominer() -> None:
     ref_nan = set(correlation_threshold(df_nan, features=cols, threshold=0.9))
     fast_nan = fast_correlation_threshold_exclude(df_nan, cols, threshold=0.9)
     assert fast_nan == ref_nan
+
+
+def test_fast_correlation_threshold_infer_rejects_image_table_matching_pycytominer() -> None:
+    """Regression test: `features='infer'` on Image.csv/Image.parquet must raise ValueError matching Pycytominer."""
+    pycytominer = pytest.importorskip("pycytominer")
+    from pycytominer.operations import correlation_threshold
+
+    img_df = pd.DataFrame(
+        {
+            "ImageNumber": [1, 2],
+            "Metadata_Plate": ["000123", "000123"],
+            "Metadata_Well": ["A01", "B02"],
+            "Count_Cells": [120, 140],
+            "Count_Nuclei": [120, 140],
+            "ExecutionTime_03MeasureImageQuality": [0.42, 0.39],
+            "ImageQuality_FocusScore_OrigDNA": [0.18, 0.21],
+        }
+    )
+    with pytest.raises(ValueError, match="No features or metadata found"):
+        correlation_threshold(img_df, features="infer")
+    with pytest.raises(ValueError, match="No features or metadata found"):
+        fast_correlation_threshold(img_df, features="infer")

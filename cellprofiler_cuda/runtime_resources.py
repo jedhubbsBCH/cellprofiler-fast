@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -481,7 +482,7 @@ def make_stage_dir(
     """
     b = budget if budget is not None else compute_worker_budget()
     safe_plate = re.sub(r"[^A-Za-z0-9_.-]+", "_", plate_id)
-    folder_name = f"cp_cuda_{safe_plate}_{stage}_{os.getpid()}"
+    folder_name = f"cp_cuda_{safe_plate}_{stage}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
 
     if b.staging_mode == "shm" and Path("/dev/shm").is_dir():
         stage_dir = Path("/dev/shm") / folder_name

@@ -95,15 +95,25 @@ def ensure_docker_image() -> None:
 
 
 def _resolve_c99_so_target(force: bool = False) -> Path:
-    """Return writable target path for `_cp_kernels_cp428.so` (falls back to `~/.cache/cellprofiler-cuda`)."""
-    if not force and CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= CP_ACCEL_SRC.stat().st_mtime:
-        return CP_ACCEL_SO
-    if os.access(KERNELS_DIR, os.W_OK) and (not CP_ACCEL_SO.exists() or os.access(CP_ACCEL_SO, os.W_OK)):
-        return CP_ACCEL_SO
+    """Return target path for `_cp_kernels_cp428.so` (honoring newer cached rebuilds when read-only)."""
+    src_mtime = CP_ACCEL_SRC.stat().st_mtime
     base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    d = base / "cellprofiler-cuda"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "_cp_kernels_cp428.so"
+    cache_dir = base / "cellprofiler-cuda"
+    cache_so = cache_dir / "_cp_kernels_cp428.so"
+    pkg_writable = os.access(KERNELS_DIR, os.W_OK) and (not CP_ACCEL_SO.exists() or os.access(CP_ACCEL_SO, os.W_OK))
+    if not force:
+        pkg_valid = CP_ACCEL_SO.is_file() and CP_ACCEL_SO.stat().st_mtime >= src_mtime
+        cache_valid = cache_so.is_file() and cache_so.stat().st_mtime >= src_mtime
+        if pkg_valid and cache_valid:
+            return cache_so if cache_so.stat().st_mtime >= CP_ACCEL_SO.stat().st_mtime else CP_ACCEL_SO
+        if cache_valid:
+            return cache_so
+        if pkg_valid:
+            return CP_ACCEL_SO
+    if pkg_writable:
+        return CP_ACCEL_SO
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_so
 
 _MODULE_HEADER_RE = re.compile(r"^([A-Za-z0-9_]+):\[module_num:(\d+)\|(.*)\]\s*$")
 
@@ -398,6 +408,58 @@ def prepare_runtime_cppipe(
     dst_cppipe.parent.mkdir(parents=True, exist_ok=True)
     dst_cppipe.write_bytes(out_text.encode("utf-8"))
     return dst_cppipe
+
+
+_PRODUCED_IMG_KEY_RE = re.compile(
+    r"^(?:Name .*\bimage\b|Channel name|Red image name|Green image name|Blue image name)",
+    re.IGNORECASE,
+)
+
+
+def _validate_load_data_against_cppipe(cppipe_path: Path, ld_df: pd.DataFrame) -> None:
+    """Fail closed before launching Docker if `ld_df` is missing image columns required by `cppipe_path`."""
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    has_load_data = False
+    produced: set[str] = set()
+    required_external: List[str] = []
+
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None:
+            continue
+        if hm.group(1) == "LoadData":
+            has_load_data = True
+            continue
+        for ln in mod[1:]:
+            if ":" not in ln:
+                continue
+            k, v = ln.split(":", 1)
+            ks = k.strip()
+            val = decode_cp3_value(v.strip()).strip()
+            if not val or val in ("None", "Leave this black"):
+                continue
+            if ks in ("Select the input image", "Select the illumination function"):
+                if val not in produced and val not in required_external:
+                    required_external.append(val)
+            elif _PRODUCED_IMG_KEY_RE.match(ks):
+                produced.add(val)
+
+    if not has_load_data or not required_external:
+        return
+    ld_cols = set(ld_df.columns)
+    missing = [
+        img
+        for img in required_external
+        if f"FileName_{img}" not in ld_cols and f"URL_{img}" not in ld_cols
+    ]
+    if missing:
+        raise ValueError(
+            f"LoadData CSV is missing image column(s) required by pipeline {Path(cppipe_path).name}: "
+            f"{', '.join(missing)} (expected FileName_<Image> or URL_<Image>)."
+        )
 
 
 def ensure_cp_accel_so(force: bool = False) -> Path:
@@ -699,10 +761,17 @@ def run_stock_cellprofiler_container(
         )
 
 
+def _norm_meta_lookup_val(col: str, val: Any) -> str:
+    s = str(val)
+    if col == "Metadata_Plate" and s.isdigit():
+        return str(int(s))
+    return s
+
+
 def _merge_single_table_worker(
-    args: Tuple[str, List[Tuple[str, Dict[int, int]]], str, bool]
+    args: Tuple[str, List[Tuple[str, Dict[int, int]]], str, bool, Dict[int, str]]
 ) -> Dict[str, Any]:
-    table_name, shard_entries, out_dir_s, write_parquet = args
+    table_name, shard_entries, out_dir_s, write_parquet, global_plate_by_img = args
     out_dir = Path(out_dir_s)
     csv_conv = pacsv.ConvertOptions(
         column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
@@ -725,6 +794,15 @@ def _merge_single_table_worker(
 
     non_empty = [d for d in dfs if not d.empty]
     merged = pd.concat(non_empty, ignore_index=True) if non_empty else dfs[0].iloc[0:0].copy()
+    if (
+        not merged.empty
+        and global_plate_by_img
+        and "Metadata_Plate" in merged.columns
+        and "ImageNumber" in merged.columns
+    ):
+        merged["Metadata_Plate"] = merged["ImageNumber"].map(
+            lambda v: global_plate_by_img.get(int(v), "")
+        )
     sort_cols = [c for c in ("ImageNumber", "ObjectNumber") if c in merged.columns]
     if sort_cols and not merged.empty:
         merged = merged.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
@@ -773,7 +851,7 @@ def merge_shard_csvs(
         global_lookup: Dict[Tuple[str, ...], int] = {}
         if key_cols:
             for idx, (_, row) in enumerate(load_data_df[key_cols].iterrows(), start=1):
-                global_lookup[tuple(str(row[c]) for c in key_cols)] = idx
+                global_lookup[tuple(_norm_meta_lookup_val(c, row[c]) for c in key_cols)] = idx
 
         csv_conv = pacsv.ConvertOptions(
             column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
@@ -787,7 +865,7 @@ def merge_shard_csvs(
             l2g: Dict[int, int] = {}
             if key_cols and len(global_lookup) == len(load_data_df):
                 for _, row in sdf[key_cols + ["ImageNumber"]].iterrows():
-                    k = tuple(str(row[c]) for c in key_cols)
+                    k = tuple(_norm_meta_lookup_val(c, row[c]) for c in key_cols)
                     l2g[int(row["ImageNumber"])] = global_lookup[k]
             else:
                 for _, row in sdf[["ImageNumber"]].iterrows():
@@ -795,12 +873,19 @@ def merge_shard_csvs(
                     l2g[int(row["ImageNumber"])] = running_offset
             shard_maps[str(sd)] = l2g
 
+    global_plate_by_img: Dict[int, str] = {}
+    if "Metadata_Plate" in load_data_df.columns:
+        global_plate_by_img = {
+            idx: str(val) for idx, val in enumerate(load_data_df["Metadata_Plate"].tolist(), start=1)
+        }
+
     merge_tasks = [
         (
             tbl_name,
             [(str(Path(sd) / tbl_name), shard_maps.get(str(sd), {})) for sd in shard_dirs],
             str(output_dir),
             bool(write_parquet),
+            global_plate_by_img,
         )
         for tbl_name in all_tables
     ]
@@ -827,13 +912,15 @@ def run_illumination(
 ) -> Dict[str, Any]:
     """Execute accelerated multi-core map-reduce (or stock) CellProfiler 4.2.8 illumination pipeline."""
     t0 = time.perf_counter()
-    ensure_docker_image()
     cppipe = resolve_cppipe_preset(cppipe, kind="illum")
     load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     ld_df = _read_load_data_csv(load_data_csv)
+    if len(ld_df) == 0:
+        raise ValueError(f"LoadData CSV has 0 rows: {load_data_csv}")
+    _validate_load_data_against_cppipe(cppipe, ld_df)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ensure_docker_image()
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
     req_workers = 0 if str(workers).lower() == "auto" else int(workers)
     budget = compute_worker_budget()
@@ -856,15 +943,19 @@ def run_illumination(
         ro_dirs = _extract_ro_dirs_from_load_data(ld_df)
 
         if not accelerated:
-            run_stock_cellprofiler_container(runtime_pipe, container_csv, output_dir, ro_dirs, [stage_dir, output_dir])
-            if "Metadata_Plate" in ld_df.columns and len(ld_df) > 0:
-                raw_pid = str(ld_df["Metadata_Plate"].iloc[0]).strip()
-                if len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit():
-                    stripped_prefix = f"{int(raw_pid)}_"
-                    for fp in list(output_dir.glob(f"{stripped_prefix}*.npy")):
-                        dst_fp = output_dir / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
-                        if not dst_fp.exists():
-                            fp.rename(dst_fp)
+            stock_out = stage_dir / "stock_illum_out"
+            stock_out.mkdir(parents=True, exist_ok=True)
+            run_stock_cellprofiler_container(runtime_pipe, container_csv, stock_out, ro_dirs, [stage_dir, stock_out])
+            raw_pid = str(ld_df["Metadata_Plate"].iloc[0]).strip() if ("Metadata_Plate" in ld_df.columns and len(ld_df) > 0) else ""
+            zero_padded = len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit()
+            stripped_prefix = f"{int(raw_pid)}_" if zero_padded else ""
+            for fp in sorted(stock_out.glob("*.npy")):
+                dst_name = (
+                    f"{raw_pid}_" + fp.name[len(stripped_prefix) :]
+                    if (zero_padded and fp.name.startswith(stripped_prefix))
+                    else fp.name
+                )
+                shutil.move(str(fp), str(output_dir / dst_name))
         elif use_local_cellprofiler():
             cmd = [
                 str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
@@ -931,16 +1022,17 @@ def run_analysis(
 ) -> Dict[str, Any]:
     """Execute CellProfiler 4.2.8 `.cppipe` analysis with multi-arch CUDA + C99 + pure-RAM HDF5 acceleration."""
     t_total0 = time.perf_counter()
-    ensure_docker_image()
     cppipe = resolve_cppipe_preset(cppipe, kind="analysis")
     load_data_csv = Path(load_data_csv).resolve()
     output_dir = Path(output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     ld_df = _read_load_data_csv(load_data_csv)
     n_fovs = len(ld_df)
     if n_fovs == 0:
         raise ValueError(f"LoadData CSV has 0 rows: {load_data_csv}")
+    _validate_load_data_against_cppipe(cppipe, ld_df)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ensure_docker_image()
 
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
     req_workers = 0 if str(workers).lower() == "auto" else int(workers)

@@ -153,6 +153,15 @@ def discover_plate_images(
             "Pass `--channel-map DNA=...,ER=...,RNA=...,AGP=...,Mito=...` or supply `--load-data <csv>`."
         )
 
+    expected_roles = list(dict.fromkeys(tok_map.values()))
+    missing_plate_roles = [r for r in expected_roles if r not in seen_roles]
+    if missing_plate_roles:
+        raise ValueError(
+            f"Plate directory {images_dir} is missing expected channel(s): {', '.join(missing_plate_roles)} "
+            f"(discovered {seen_roles}; expected {expected_roles}). "
+            "Restore the missing channel TIFFs or pass an explicit `--channel-map` matching your assay."
+        )
+
     # Keep complete FOVs that contain all discovered roles; select central/highest Z-plane if multi-plane
     canonical_order = [r for r in ("DNA", "ER", "RNA", "AGP", "Mito", "Brightfield") if r in seen_roles]
     for r in seen_roles:

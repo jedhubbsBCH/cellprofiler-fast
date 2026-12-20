@@ -21,9 +21,11 @@ from cellprofiler_cuda.benchmark_suite import (
     BUNDLED_ANALYSIS_5CH,
     BUNDLED_ILLUM_5CH,
     format_benchmark_markdown_table,
+    stage_public_jump_fovs,
 )
 from cellprofiler_cuda.discovery import build_load_data_csvs, discover_plate_images
 from cellprofiler_cuda.kernels import gpu_rpc_server
+from cellprofiler_cuda.parity import verify_csv_directories_parity
 from cellprofiler_cuda.pycytominer import correlation_threshold
 import cellprofiler_cuda.runner as runner_mod
 from cellprofiler_cuda.runner import (
@@ -39,10 +41,12 @@ from cellprofiler_cuda.runner import (
     c99_source_hash,
     ensure_apptainer_sif,
     ensure_cp_accel_so,
+    prepare_runtime_cppipe,
     resolve_container_backend,
     resolve_cppipe_preset,
     resolve_gpu_device,
     run_illumination,
+    run_plate,
 )
 import cellprofiler_cuda.runtime_resources as rr_mod
 from cellprofiler_cuda.runtime_resources import (
@@ -675,3 +679,161 @@ def test_illum_extra_unused_channel_and_32bit_tiff_output_stock_and_accel(tmp_pa
     for fn in exp_stock:
         with PILImage.open(out_stock / fn) as im_s, PILImage.open(out_accel / fn) as im_a:
             assert np.array_equal(np.asarray(im_s), np.asarray(im_a)), f"TIFF mismatch on {fn}"
+
+
+def test_disable_outlines_preserves_unrelated_png_exports(tmp_path: Path) -> None:
+    """Verify `disable_outlines=True` disables OverlayOutlines and its SaveImages modules,
+    while keeping unrelated PNG SaveImages exports enabled and preflight-checked.
+    """
+    pipe_src = tmp_path / "with_png_exports.cppipe"
+    pipe_src.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\nDateRevision:428\nGitHash:\nModuleCount:5\nHasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Base image location:None|\n\n"
+        "OverlayOutlines:[module_num:2|svn_version:'Unknown'|variable_revision_number:4|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Display outlines on a blank image?:Yes\n"
+        "    Select image on which to display outlines:None\n"
+        "    Name the output image:CellsOverlay\n\n"
+        "SaveImages:[module_num:3|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the image to save:CellsOverlay\n"
+        "    Saved file format:png\n"
+        "    Overwrite existing files without warning?:No\n\n"
+        "SaveImages:[module_num:4|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Saved file format:png\n"
+        "    Overwrite existing files without warning?:No\n\n"
+        "SaveImages:[module_num:5|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the image to save:ColorComposite\n"
+        "    Saved file format:png\n"
+        "    Overwrite existing files without warning?:No\n",
+        encoding="utf-8",
+    )
+    pipe_rt = prepare_runtime_cppipe(pipe_src, tmp_path / "rt.cppipe", disable_outlines=True)
+    rt_text = pipe_rt.read_text(encoding="utf-8")
+    assert "OverlayOutlines:[module_num:2|" in rt_text and "module_num:2|" in rt_text
+    # Module 2 (OverlayOutlines) and Module 3 (SaveImages of CellsOverlay) must be disabled
+    for line in rt_text.splitlines():
+        if "module_num:2|" in line or "module_num:3|" in line:
+            assert "|enabled:False|" in line, line
+        if "module_num:4|" in line or "module_num:5|" in line:
+            assert "|enabled:True|" in line, line
+
+    # Preflight with disable_outlines=True must still require ColorComposite for unrelated PNG SaveImages
+    ld_missing = pd.DataFrame(
+        [{"Metadata_Plate": "P1", "FileName_OrigDNA": "a.tif", "PathName_OrigDNA": str(tmp_path)}]
+    )
+    with pytest.raises(ValueError, match="ColorComposite"):
+        _validate_load_data_against_cppipe(pipe_src, ld_missing, disable_outlines=True)
+
+
+def test_plate_reconciles_tiff_illum_ignores_stale_npy_and_rejects_unsupported_formats(tmp_path: Path) -> None:
+    """Verify `run_plate`:
+    1. Rejects unsupported illumination formats (PNG, H5, 8-bit/16-bit integer TIFF) before analysis.
+    2. Reconciles `load_data_with_illum.csv` strictly to THIS run's generated 32-bit TIFF maps,
+       ignoring poisoned stale `.npy` files in `illum/` and preserving exact cell counts + parity.
+    """
+    cache_dir = Path(os.environ.get("CP_CUDA_JUMP_CACHE", str(tmp_path / "jump_cache")))
+    illum_ld_csv, _, n_fovs = stage_public_jump_fovs(cache_dir, n_fovs=1, dl_workers=8)
+    assert n_fovs == 1
+    ld_row = _read_load_data_csv(illum_ld_csv).iloc[0]
+
+    # Stage 1 real public JUMP-CP FOV into a clean plate folder with standard Phenix channel indices
+    plate_in = tmp_path / "plate_input"
+    plate_in.mkdir()
+    role_order = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    for idx, role in enumerate(role_order, start=1):
+        src_fp = Path(ld_row[f"PathName_Orig{role}"]) / ld_row[f"FileName_Orig{role}"]
+        dst_fp = plate_in / f"r01c01f01p01-ch{idx}sk1fk1fl1.tiff"
+        shutil.copy2(src_fp, dst_fp)
+    ch_map = "DNA=1,ER=2,RNA=3,AGP=4,Mito=5"
+
+    # 1. Unsupported illumination formats must fail closed before analysis
+    base_illum_txt = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+    bad_specs = [
+        ("png", base_illum_txt.replace("Saved file format:npy", "Saved file format:png"), "Unsupported illumination format"),
+        ("h5", base_illum_txt.replace("Saved file format:npy", "Saved file format:h5"), "Unsupported illumination format"),
+        ("tiff8", base_illum_txt.replace("Saved file format:npy", "Saved file format:tiff"), "Unsupported TIFF bit depth"),
+        (
+            "tiff16",
+            base_illum_txt.replace("Saved file format:npy", "Saved file format:tiff").replace(
+                "Image bit depth:8-bit integer", "Image bit depth:16-bit integer"
+            ),
+            "Unsupported TIFF bit depth",
+        ),
+    ]
+    for tag, txt, pat in bad_specs:
+        bad_pipe = tmp_path / f"bad_illum_{tag}.cppipe"
+        bad_pipe.write_text(txt, encoding="utf-8")
+        with pytest.raises(ValueError, match=pat):
+            run_plate(
+                input_dir=plate_in,
+                output_dir=tmp_path / f"out_bad_{tag}",
+                illum_cppipe=bad_pipe,
+                analysis_cppipe="jump-5ch",
+                plate_id="000123",
+                channel_map=ch_map,
+                workers=1,
+                gpu="cpu",
+                write_parquet=False,
+                disable_image_quality=True,
+            )
+
+    # 2. Valid 32-bit float TIFF illumination in a directory pre-polluted with poisoned stale `.npy` files
+    tiff32_pipe = tmp_path / "illum_32bit_tiff.cppipe"
+    tiff32_pipe.write_text(
+        base_illum_txt.replace("Saved file format:npy", "Saved file format:tiff").replace(
+            "Image bit depth:8-bit integer", "Image bit depth:32-bit floating point"
+        ),
+        encoding="utf-8",
+    )
+
+    out_npy = tmp_path / "plate_out_npy"
+    run_plate(
+        input_dir=plate_in,
+        output_dir=out_npy,
+        illum_cppipe="jump-5ch",
+        analysis_cppipe="jump-5ch",
+        plate_id="000123",
+        channel_map=ch_map,
+        workers=1,
+        gpu="cpu",
+        write_parquet=False,
+        disable_image_quality=True,
+    )
+
+    out_tiff = tmp_path / "plate_out_tiff_with_stale_npy"
+    stale_illum_dir = out_tiff / "illum"
+    stale_illum_dir.mkdir(parents=True, exist_ok=True)
+    # Poison stale .npy maps with extreme values (50.0) that would drastically alter cell segmentation if loaded
+    for role in role_order:
+        np.save(stale_illum_dir / f"000123_Illum{role}.npy", np.full((1080, 1080), 50.0, dtype=np.float32))
+
+    res_tiff = run_plate(
+        input_dir=plate_in,
+        output_dir=out_tiff,
+        illum_cppipe=tiff32_pipe,
+        analysis_cppipe="jump-5ch",
+        plate_id="000123",
+        channel_map=ch_map,
+        workers=1,
+        gpu="cpu",
+        write_parquet=False,
+        disable_image_quality=True,
+    )
+
+    # Verify load_data_with_illum.csv points exclusively to THIS run's .tiff maps (zero stale .npy references)
+    ld_an = _read_load_data_csv(out_tiff / "load_data" / "load_data_with_illum.csv")
+    illum_cols = [c for c in ld_an.columns if c.startswith("FileName_Illum")]
+    assert len(illum_cols) == 5
+    for col in illum_cols:
+        vals = set(ld_an[col].tolist())
+        assert all(v.startswith("000123_") and v.endswith(".tiff") for v in vals), (col, vals)
+    assert len(res_tiff["illumination"]["outputs"]) == 5
+
+    # Exact cell count & full single-cell parity between fresh NPY and 32-bit TIFF (stale .npy ignored!)
+    cells_npy = pd.read_csv(out_npy / "Cells.csv")
+    cells_tiff = pd.read_csv(out_tiff / "Cells.csv")
+    assert len(cells_tiff) == len(cells_npy) and len(cells_npy) > 0
+    rep = verify_csv_directories_parity(out_npy, out_tiff)
+    assert rep["passed"], f"TIFF vs NPY plate parity failed: {rep}"

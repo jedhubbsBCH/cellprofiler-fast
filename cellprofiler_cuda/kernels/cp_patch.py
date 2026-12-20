@@ -434,30 +434,59 @@ def _patch_file_image() -> None:
                     channelstack=img.ndim == 3 and img.shape[-1] > 3,
                 )
                 return
-            if (low.endswith(".tif") or low.endswith(".tiff")) and os.path.isfile(full_path):
+            if (low.endswith(".tif") or low.endswith(".tiff") or low.endswith(".png")) and os.path.isfile(full_path):
+                raw = None
                 try:
                     with PILImage.open(full_path) as im:
                         n_frames = getattr(im, "n_frames", 1)
                         if n_frames == 1:
                             raw = np.asarray(im)
-                            if raw.ndim == 2 and raw.dtype == np.uint16:
-                                self.scale = 65535
-                                if isinstance(self.rescale, float):
-                                    img = raw.astype(np.float32) / np.float32(self.rescale)
-                                elif self.rescale:
-                                    img = raw.astype(np.float32) / np.float32(65535.0)
-                                else:
-                                    img = raw
-                                self._FileImage__image = CPImage(
-                                    img,
-                                    path_name=self.get_pathname(),
-                                    file_name=self.get_filename(),
-                                    scale=self.scale,
-                                    channelstack=False,
-                                )
-                                return
                 except Exception:
-                    pass
+                    raw = None
+                if raw is None and (low.endswith(".tif") or low.endswith(".tiff")):
+                    try:
+                        import tifffile
+
+                        with tifffile.TiffFile(full_path) as tf:
+                            if len(tf.pages) == 1:
+                                raw = tf.pages[0].asarray()
+                    except Exception:
+                        raw = None
+                if raw is not None and raw.ndim == 2 and raw.dtype in (np.uint16, np.uint8, np.float32, np.float64):
+                    if raw.dtype == np.uint16:
+                        self.scale = 65535
+                    elif raw.dtype == np.uint8:
+                        self.scale = 255
+                    else:
+                        self.scale = 1
+                    if isinstance(self.rescale, float):
+                        img = raw.astype(np.float32) / np.float32(self.rescale)
+                    elif self.rescale:
+                        img = (
+                            raw.astype(np.float32, copy=False)
+                            if self.scale == 1
+                            else (raw.astype(np.float32) / np.float32(self.scale))
+                        )
+                    else:
+                        img = raw
+                    self._FileImage__image = CPImage(
+                        img,
+                        path_name=self.get_pathname(),
+                        file_name=self.get_filename(),
+                        scale=self.scale,
+                        channelstack=False,
+                    )
+                    return
+        # Lazily start JVM if an exotic format (e.g. multi-series OME-TIFF/ND2/CZI) falls back to BioFormats
+        try:
+            import javabridge
+
+            if javabridge.get_env() is None:
+                from cellprofiler_core.utilities.java import start_java
+
+                start_java()
+        except Exception:
+            pass
         return orig_set_image(self)
 
     FileImage._FileImage__set_image = fast_set_image

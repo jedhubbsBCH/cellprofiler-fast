@@ -31,9 +31,11 @@ def _read_cp_csv_fast(path: Path) -> pd.DataFrame:
 
 def _build_image_alignment(ref_img: pd.DataFrame, tst_img: pd.DataFrame) -> Dict[int, int]:
     """Map test `ImageNumber` -> reference `ImageNumber` using FileName_* or Metadata_* keys."""
-    fn_cols = sorted(
+    fn_all = sorted(
         c for c in ref_img.columns if c.startswith("FileName_") and c in tst_img.columns
     )
+    fn_non_illum = [c for c in fn_all if not c.startswith("FileName_Illum")]
+    fn_cols = fn_non_illum if fn_non_illum else fn_all
     meta_cols = [
         c
         for c in ("Metadata_Plate", "Metadata_Well", "Metadata_Site")

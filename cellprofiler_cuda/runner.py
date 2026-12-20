@@ -590,17 +590,15 @@ def prepare_runtime_cppipe(
                             disabled_outline_outputs.add(out_nm)
 
         elif mod_name == "SaveImages":
-            is_outline_png = False
+            is_outline_save = False
             for ln in out_mod[1:]:
                 if ":" in ln:
                     k, v = ln.split(":", 1)
                     ks = k.strip()
                     vs = decode_cp3_value(v.strip()).strip()
-                    if ks == "Saved file format" and vs.lower() == "png":
-                        is_outline_png = True
                     if ks == "Select the image to save" and ("Outline" in vs or vs in disabled_outline_outputs):
-                        is_outline_png = True
-            if disable_outlines and is_outline_png:
+                        is_outline_save = True
+            if disable_outlines and is_outline_save:
                 out_mod[0] = out_mod[0].replace("|enabled:True|", "|enabled:False|")
             else:
                 out_mod = _set_save_images_overwrite_yes(out_mod, cp3_enc)
@@ -813,12 +811,8 @@ def _validate_load_data_against_cppipe(
             continue
         if mod_name == "SaveImages" and disable_outlines:
             saved_img = mod_kv.get("Select the image to save", "")
-            is_outline_png = (
-                mod_kv.get("Saved file format", "").lower() == "png"
-                or "Outline" in saved_img
-                or saved_img in disabled_outline_outputs
-            )
-            if is_outline_png:
+            is_outline_save = "Outline" in saved_img or saved_img in disabled_outline_outputs
+            if is_outline_save:
                 continue
 
         mod_produced: Set[str] = set()
@@ -1643,18 +1637,15 @@ def merge_shard_csvs(
         return list(tpool.map(_merge_single_table_worker, merge_tasks))
 
 
-def _parse_illum_cppipe_contract(
+def _inspect_illum_cppipe_contract(
     cppipe_path: Path,
     ld_df: pd.DataFrame,
     channels: Union[str, Sequence[str]],
     *,
     accelerated: bool = True,
-) -> Tuple[List[str], List[str], List[str]]:
-    """Resolve `(unique_plates, resolved_channels, expected_filenames)` from pipeline `SaveImages` steps
-    and validate multi-plate grouping.
-
-    Extra unused `Orig*` columns in `ld_df` (e.g. `OrigBrightfield` when the pipeline only calculates
-    and saves fluorescence channels) are excluded automatically.
+) -> Dict[str, Any]:
+    """Parse illumination `.cppipe` contract: plates, channels, expected filenames, per-channel maps,
+    and `SaveImages` format/bit-depth metadata.
     """
     if "Metadata_Plate" in ld_df.columns:
         unique_plates = [str(p).strip() or "Plate" for p in dict.fromkeys(ld_df["Metadata_Plate"].tolist())]
@@ -1679,8 +1670,10 @@ def _parse_illum_cppipe_contract(
             img_to_channel[img_nm] = img_nm[len("Orig") :] if img_nm.startswith("Orig") else img_nm
 
     calc_channels: List[str] = []
-    save_specs: List[Tuple[Optional[str], str, str, str]] = []  # (linked_ch, method, sfn, ext)
-    save_tmpl: Dict[str, Tuple[str, str]] = {}
+    # (linked_ch, method, sfn, ext, bit_depth, sub_dir)
+    save_specs: List[Tuple[Optional[str], str, str, str, str, str]] = []
+    save_tmpl: Dict[str, Tuple[str, str, str]] = {}  # ch -> (sfn, ext, sub_dir)
+    save_formats: Dict[str, Tuple[str, str]] = {}  # ch_or_img -> (ext, bit_depth)
 
     for mod in modules:
         if "|enabled:False|" in mod[0]:
@@ -1721,10 +1714,16 @@ def _parse_illum_cppipe_contract(
             method = kv.get("Select method for constructing file names", "Single name")
             sfn = kv.get("Enter single file name", "")
             ext = kv.get("Saved file format", "npy").lower()
+            bit_depth = kv.get("Image bit depth", "")
+            out_loc = kv.get("Output file location", "")
+            sub_dir = ""
+            if out_loc.startswith("Default Output Folder sub-folder|"):
+                sub_dir = out_loc.split("|", 1)[1].strip("/\\")
             ch = img_to_channel.get(inp)
-            save_specs.append((ch, method, sfn, ext))
+            save_specs.append((ch, method, sfn, ext, bit_depth, sub_dir))
+            save_formats[ch or inp or f"save_{len(save_specs)}"] = (ext, bit_depth)
             if ch and method == "Single name" and sfn:
-                save_tmpl[ch] = (sfn, ext)
+                save_tmpl[ch] = (sfn, ext, sub_dir)
         else:
             inp = kv.get("Select the input image", "")
             out = kv.get("Name the output image", "")
@@ -1741,7 +1740,7 @@ def _parse_illum_cppipe_contract(
     if explicit_channels:
         resolved_channels = ch_tokens
     else:
-        saved_chs = [ch for ch, _, _, _ in save_specs if ch]
+        saved_chs = [ch for ch, _, _, _, _, _ in save_specs if ch]
         if saved_chs:
             resolved_channels = list(dict.fromkeys(saved_chs))
         elif calc_channels:
@@ -1770,34 +1769,108 @@ def _parse_illum_cppipe_contract(
     else:
         plate_meta_by_pid[unique_plates[0]] = {"Plate": str(unique_plates[0])}
 
-    def _render_save_filename(tmpl: str, ext: str, pid: str) -> Optional[str]:
+    def _render_save_filename(tmpl: str, ext: str, pid: str, sub_dir: str = "") -> Optional[str]:
         rendered = tmpl
+        rendered_sub = sub_dir
         for tag, val in plate_meta_by_pid.get(pid, {"Plate": str(pid)}).items():
             rendered = rendered.replace(f"\\g<{tag}>", val)
-        if not rendered or "\\g<" in rendered:
+            if rendered_sub:
+                rendered_sub = rendered_sub.replace(f"\\g<{tag}>", val)
+        if not rendered or "\\g<" in rendered or "\\g<" in rendered_sub:
             return None
-        return rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
+        fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
+        return f"{rendered_sub}/{fname}" if rendered_sub else fname
 
     expected: List[str] = []
+    expected_by_plate_channel: Dict[str, Dict[str, str]] = {pid: {} for pid in unique_plates}
     if not accelerated and save_specs:
         # Stock CP executes every enabled SaveImages step in the pipeline regardless of extra CSV columns
         for pid in unique_plates:
-            for ch, method, sfn, ext in save_specs:
+            for ch, method, sfn, ext, _bit_depth, sub_dir in save_specs:
                 if method == "Single name" and sfn:
-                    fn = _render_save_filename(sfn, ext, pid)
+                    fn = _render_save_filename(sfn, ext, pid, sub_dir=sub_dir)
                     if fn is not None:
                         expected.append(fn)
+                        if ch:
+                            expected_by_plate_channel[pid][ch] = fn
     else:
         for pid in unique_plates:
             for ch in resolved_channels:
                 fname = f"{pid}_Illum{ch}.npy"
                 if ch in save_tmpl:
-                    tmpl, ext = save_tmpl[ch]
-                    fn = _render_save_filename(tmpl, ext, pid)
+                    tmpl, ext, sub_dir = save_tmpl[ch]
+                    # Accelerated map-reduce writes flat files directly into stage_out
+                    fn = _render_save_filename(tmpl, ext, pid, sub_dir="")
                     if fn is not None:
                         fname = fn
                 expected.append(fname)
-    return unique_plates, resolved_channels, expected
+                expected_by_plate_channel[pid][ch] = fname
+    return {
+        "unique_plates": unique_plates,
+        "resolved_channels": resolved_channels,
+        "expected_filenames": expected,
+        "expected_by_plate_channel": expected_by_plate_channel,
+        "save_formats": save_formats,
+    }
+
+
+def _parse_illum_cppipe_contract(
+    cppipe_path: Path,
+    ld_df: pd.DataFrame,
+    channels: Union[str, Sequence[str]],
+    *,
+    accelerated: bool = True,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Resolve `(unique_plates, resolved_channels, expected_filenames)` from pipeline `SaveImages` steps
+    and validate multi-plate grouping.
+
+    Extra unused `Orig*` columns in `ld_df` (e.g. `OrigBrightfield` when the pipeline only calculates
+    and saves fluorescence channels) are excluded automatically.
+    """
+    c = _inspect_illum_cppipe_contract(cppipe_path, ld_df, channels, accelerated=accelerated)
+    return c["unique_plates"], c["resolved_channels"], c["expected_filenames"]
+
+
+def _validate_plate_illum_pipeline_formats(save_formats: Dict[str, Tuple[str, str]], cppipe_path: Path) -> None:
+    """Reject unsupported illumination formats / integer bit depths before launching `plate`."""
+    for ch, (ext, bit_depth) in save_formats.items():
+        fmt = ext.lower().strip()
+        if fmt not in ("npy", "tiff", "tif"):
+            raise ValueError(
+                f"Unsupported illumination format {fmt!r} (channel {ch}) in {Path(cppipe_path).name} for `plate`: "
+                "downstream illumination correction requires '.npy' or 32-bit floating point '.tiff'."
+            )
+        if fmt in ("tiff", "tif"):
+            bd = bit_depth.strip().lower()
+            if bd and bd not in ("32-bit floating point", "no conversion"):
+                raise ValueError(
+                    f"Unsupported TIFF bit depth {bit_depth!r} (channel {ch}) in {Path(cppipe_path).name} for `plate`: "
+                    "integer TIFFs clip illumination factors > 1.0. Use '32-bit floating point' TIFF or 'npy'."
+                )
+
+
+def _validate_illumination_file_for_analysis(fp: Path) -> None:
+    """Validate that a generated illumination map is a readable, finite 2D floating-point `.npy` or `.tiff`."""
+    if not fp.is_file() or fp.stat().st_size == 0:
+        raise ValueError(f"Generated illumination map is missing or empty: {fp}")
+    suf = fp.suffix.lower()
+    if suf == ".npy":
+        arr = np.load(fp)
+    elif suf in (".tif", ".tiff"):
+        with PILImage.open(fp) as im:
+            arr = np.asarray(im)
+    else:
+        raise ValueError(
+            f"Unsupported illumination file format {suf!r} at {fp}: "
+            "`plate` analysis requires 2D floating-point '.npy' or 32-bit floating point '.tiff'."
+        )
+    if arr.ndim != 2 or not np.issubdtype(arr.dtype, np.floating):
+        raise ValueError(
+            f"Unsupported illumination array dtype/shape ({arr.dtype}, shape={arr.shape}) in {fp}: "
+            "expected a 2D floating-point illumination map (float32/float64)."
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Illumination map contains NaN/Inf values: {fp}")
 
 
 def run_illumination(
@@ -1818,9 +1891,11 @@ def run_illumination(
     if len(ld_df) == 0:
         raise ValueError("LoadData has 0 rows")
     _validate_load_data_against_cppipe(cppipe, ld_df)
-    unique_plates, resolved_channels, expected_filenames = _parse_illum_cppipe_contract(
-        cppipe, ld_df, channels, accelerated=accelerated
-    )
+    contract = _inspect_illum_cppipe_contract(cppipe, ld_df, channels, accelerated=accelerated)
+    unique_plates: List[str] = contract["unique_plates"]
+    resolved_channels: List[str] = contract["resolved_channels"]
+    expected_filenames: List[str] = contract["expected_filenames"]
+    expected_by_plate_channel: Dict[str, Dict[str, str]] = contract["expected_by_plate_channel"]
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
@@ -1932,6 +2007,13 @@ def run_illumination(
             shutil.move(str(fp), str(dst_fp))
             written_names.append(rel.as_posix())
 
+        written_set = set(written_names)
+        outputs_by_plate_channel: Dict[str, Dict[str, str]] = {}
+        for pid, ch_map in expected_by_plate_channel.items():
+            outputs_by_plate_channel[pid] = {
+                ch: fn for ch, fn in ch_map.items() if fn in written_set
+            }
+
         wall_sec = round(time.perf_counter() - t0, 3)
         return {
             "n_fovs": int(len(ld_df)),
@@ -1941,6 +2023,7 @@ def run_illumination(
             "container_backend": kind,
             "wall_seconds": wall_sec,
             "outputs": sorted(written_names),
+            "outputs_by_plate_channel": outputs_by_plate_channel,
         }
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -2357,7 +2440,7 @@ def run_plate(
     disable_image_quality: bool = False,
     allow_incomplete_fovs: bool = False,
 ) -> Dict[str, Any]:
-    """One-command zero-CSV execution: scan raw TIFF folder -> illumination `.npy` -> single-cell analysis."""
+    """One-command zero-CSV execution: scan raw TIFF folder -> illumination -> single-cell analysis."""
     from .discovery import build_load_data_csvs
 
     t0 = time.perf_counter()
@@ -2366,33 +2449,98 @@ def run_plate(
     csv_dir = output_dir / "load_data"
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    illum_cppipe_resolved = resolve_cppipe_preset(illum_cppipe, kind="illum")
+    analysis_cppipe_resolved = resolve_cppipe_preset(analysis_cppipe, kind="analysis")
     is_jump_preset = str(analysis_cppipe).strip().lower() in ("jump-5ch", "jump", "cpg0002", "cpg0002-5ch")
-    illum_csv, analysis_csv, resolved_plate, roles, n_fovs = build_load_data_csvs(
+
+    # Step 1: Discover raw images & generate illumination LoadData CSV only (do not assume .npy before illum runs)
+    illum_csv, _, resolved_plate, roles, n_fovs = build_load_data_csvs(
         input_dir=Path(input_dir),
         out_csv_dir=csv_dir,
-        illum_dir=illum_dir,
+        illum_dir=None,
         plate_id=plate_id,
         channel_map_spec=channel_map,
         use_jump_wgphalloidin_alias=is_jump_preset,
         allow_incomplete_fovs=allow_incomplete_fovs,
     )
-    assert analysis_csv is not None
     print(
         f"[cp4-cuda] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
         flush=True,
     )
 
+    # Step 2: Fail fast if illum_cppipe uses an unsupported format or integer bit depth for analysis
+    illum_df = _read_load_data_csv(illum_csv)
+    pre_contract = _inspect_illum_cppipe_contract(
+        illum_cppipe_resolved, illum_df, "auto", accelerated=accelerated
+    )
+    _validate_plate_illum_pipeline_formats(pre_contract["save_formats"], illum_cppipe_resolved)
+
+    # Step 3: Execute illumination and reconcile analysis LoadData strictly against THIS run's generated files
     illum_res = run_illumination(
-        cppipe=illum_cppipe,
+        cppipe=illum_cppipe_resolved,
         load_data_csv=illum_csv,
         output_dir=illum_dir,
-        channels=roles,
+        channels="auto",
         workers=workers,
         accelerated=accelerated,
         backend=backend,
     )
+
+    generated_rel_set = set(illum_res.get("outputs", []))
+    by_plate = illum_res.get("outputs_by_plate_channel", {})
+    by_channel = dict(by_plate.get(resolved_plate, {}))
+    illum_files_by_role: Dict[str, Path] = {}
+    generated_abs_paths: Set[Path] = set()
+    for ch, rel_fn in by_channel.items():
+        if rel_fn not in generated_rel_set:
+            raise RuntimeError(
+                f"Illumination channel {ch} expected {rel_fn!r}, which was not written in this run ({sorted(generated_rel_set)})."
+            )
+        abs_fp = (illum_dir / rel_fn).resolve()
+        _validate_illumination_file_for_analysis(abs_fp)
+        illum_files_by_role[ch] = abs_fp
+        generated_abs_paths.add(abs_fp)
+
+    if not illum_files_by_role:
+        raise ValueError(
+            f"Illumination step for plate {resolved_plate} produced no channel-mapped outputs usable by analysis "
+            f"(outputs={illum_res.get('outputs', [])})."
+        )
+
+    # Step 4: Write load_data_with_illum.csv referencing ONLY validated illumination files generated in this run
+    _, analysis_csv, _, _, _ = build_load_data_csvs(
+        input_dir=Path(input_dir),
+        out_csv_dir=csv_dir,
+        illum_dir=illum_dir,
+        plate_id=resolved_plate,
+        channel_map_spec=channel_map,
+        use_jump_wgphalloidin_alias=is_jump_preset,
+        allow_incomplete_fovs=allow_incomplete_fovs,
+        illum_files_by_role=illum_files_by_role,
+    )
+    assert analysis_csv is not None
+    analysis_df = _read_load_data_csv(analysis_csv)
+    for col in analysis_df.columns:
+        if col.startswith("FileName_Illum"):
+            pcol = "PathName_" + col[len("FileName_") :]
+            if pcol not in analysis_df.columns:
+                raise ValueError(f"Generated analysis LoadData missing {pcol} for {col}")
+            for p_val, f_val in set(zip(analysis_df[pcol].tolist(), analysis_df[col].tolist())):
+                ref_fp = (Path(p_val) / f_val).resolve()
+                if ref_fp not in generated_abs_paths:
+                    raise RuntimeError(
+                        f"Refusing to run analysis with stale or unverified illumination file {ref_fp}; "
+                        f"expected one of {sorted(str(p) for p in generated_abs_paths)}"
+                    )
+    _validate_load_data_against_cppipe(
+        analysis_cppipe_resolved,
+        analysis_df,
+        disable_outlines=disable_outlines,
+        disable_image_quality=disable_image_quality,
+    )
+
     analysis_res = run_analysis(
-        cppipe=analysis_cppipe,
+        cppipe=analysis_cppipe_resolved,
         load_data_csv=analysis_csv,
         output_dir=output_dir,
         workers=workers,

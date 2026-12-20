@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
@@ -217,8 +217,16 @@ def build_load_data_csvs(
     channel_map_spec: Optional[str] = None,
     use_jump_wgphalloidin_alias: bool = True,
     allow_incomplete_fovs: bool = False,
+    illum_ext: str = "npy",
+    illum_files_by_role: Optional[Dict[str, Union[str, Path]]] = None,
 ) -> Tuple[Path, Optional[Path], str, List[str], int]:
-    """Generate `load_data_illum.csv` and (when `illum_dir` is provided) `load_data_with_illum.csv`."""
+    """Generate `load_data_illum.csv` and (when `illum_dir` or `illum_files_by_role` is provided)
+    `load_data_with_illum.csv`.
+
+    When `illum_files_by_role` is supplied (mapping channel role -> exact illumination file path),
+    `PathName_Illum*` / `FileName_Illum*` columns are populated strictly from those resolved files
+    rather than assuming `<plate>_Illum<role>.npy`.
+    """
     out_csv_dir = Path(out_csv_dir).resolve()
     out_csv_dir.mkdir(parents=True, exist_ok=True)
     resolved_plate, roles, records = discover_plate_images(
@@ -231,6 +239,17 @@ def build_load_data_csvs(
     illum_rows: List[Dict[str, object]] = []
     analysis_rows: List[Dict[str, object]] = []
     resolved_illum_dir = Path(illum_dir).resolve() if illum_dir is not None else None
+    wants_analysis_csv = resolved_illum_dir is not None or illum_files_by_role is not None
+    norm_ext = str(illum_ext).lstrip(".").strip() or "npy"
+
+    resolved_by_role: Optional[Dict[str, Path]] = None
+    if illum_files_by_role is not None:
+        resolved_by_role = {}
+        for role_k, fp_v in illum_files_by_role.items():
+            p_obj = Path(fp_v)
+            if not p_obj.is_absolute() and resolved_illum_dir is not None:
+                p_obj = resolved_illum_dir / p_obj
+            resolved_by_role[str(role_k)] = p_obj.resolve()
 
     for rec in records:
         base_meta = {
@@ -248,18 +267,23 @@ def build_load_data_csvs(
             cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(r, r) if use_jump_wgphalloidin_alias else r
             ar[f"PathName_Orig{cp_role}"] = str(fp.parent)
             ar[f"FileName_Orig{cp_role}"] = fp.name
-            if resolved_illum_dir is not None:
+            if resolved_by_role is not None:
+                if r in resolved_by_role:
+                    illum_fp = resolved_by_role[r]
+                    ar[f"PathName_Illum{cp_role}"] = str(illum_fp.parent)
+                    ar[f"FileName_Illum{cp_role}"] = illum_fp.name
+            elif resolved_illum_dir is not None:
                 ar[f"PathName_Illum{cp_role}"] = str(resolved_illum_dir)
-                ar[f"FileName_Illum{cp_role}"] = f"{resolved_plate}_Illum{r}.npy"
+                ar[f"FileName_Illum{cp_role}"] = f"{resolved_plate}_Illum{r}.{norm_ext}"
         illum_rows.append(ir)
-        if resolved_illum_dir is not None:
+        if wants_analysis_csv:
             analysis_rows.append(ar)
 
     illum_csv = out_csv_dir / "load_data_illum.csv"
     pd.DataFrame(illum_rows).to_csv(illum_csv, index=False)
 
     analysis_csv: Optional[Path] = None
-    if resolved_illum_dir is not None:
+    if wants_analysis_csv:
         analysis_csv = out_csv_dir / "load_data_with_illum.csv"
         pd.DataFrame(analysis_rows).to_csv(analysis_csv, index=False)
 

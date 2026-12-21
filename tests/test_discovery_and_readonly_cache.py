@@ -2170,31 +2170,83 @@ def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mut
             for fp in sorted(p for p in root.rglob("*") if p.is_file())
         }
 
-    # 1. Clean initial run publishes all outputs with rewritten paths pointing to `out_dir` (not staging)
-    out_dir = tmp_path / "plate_out"
-    runner_mod.run_plate(
-        input_dir=raw_dir,
-        output_dir=out_dir,
-        illum_cppipe="jump-5ch",
-        analysis_cppipe=analysis_pipe,
-        plate_id="000123",
-        workers=2,
-        gpu="cpu",
-        accelerated=True,
-        write_parquet=True,
-    )
-    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+    # 1. Clean initial run inside a read-only parent (Docker /output mount scenario) publishes all
+    #    outputs with final paths and Parquet schema identical to standalone `run_analysis`.
+    ro_parent = tmp_path / "ro_parent"
+    out_dir = ro_parent / "plate_out"
+    out_dir.mkdir(parents=True)
+    user_note = out_dir / "user_notes.txt"
+    user_note.write_text("keep-me\n", encoding="utf-8")
+    os.chmod(ro_parent, 0o555)
+    try:
+        runner_mod.run_plate(
+            input_dir=raw_dir,
+            output_dir=out_dir,
+            illum_cppipe="jump-5ch",
+            analysis_cppipe=analysis_pipe,
+            plate_id="000123",
+            workers=2,
+            gpu="cpu",
+            accelerated=True,
+            write_parquet=True,
+        )
+    finally:
+        os.chmod(ro_parent, 0o755)
+    assert not list(out_dir.glob(".cp4_plate_*"))
+    assert user_note.read_text(encoding="utf-8") == "keep-me\n"
     ld_pub = pd.read_csv(out_dir / "load_data" / "load_data_with_illum.csv", dtype=str)
     img_pub = pd.read_csv(out_dir / "Image.csv", dtype=str)
     for col in ("PathName_IllumDNA",):
         for v in ld_pub[col].tolist() + img_pub[col].tolist():
             assert ".cp4_plate_stage_" not in v
             assert Path(v).resolve() == (out_dir / "illum").resolve()
+
+    # Exact Parquet column schema parity between `run_plate` and standalone `run_analysis`
+    import pyarrow.parquet as pq
+
+    standalone_out = tmp_path / "standalone_run_out"
+    run_analysis(
+        analysis_pipe,
+        out_dir / "load_data" / "load_data_with_illum.csv",
+        standalone_out,
+        workers=2,
+        gpu="cpu",
+        accelerated=True,
+        write_parquet=True,
+    )
+    plate_schema = {f.name: str(f.type) for f in pq.read_schema(out_dir / "Image.parquet")}
+    run_schema = {f.name: str(f.type) for f in pq.read_schema(standalone_out / "Image.parquet")}
+    assert plate_schema == run_schema, {
+        k: (plate_schema.get(k), run_schema.get(k))
+        for k in set(plate_schema) | set(run_schema)
+        if plate_schema.get(k) != run_schema.get(k)
+    }
+
     before_snap = _snapshot(out_dir)
     assert "Image.csv" in before_snap and "Image.parquet" in before_snap
     assert "cp4_cuda_receipt.json" in before_snap and "cp4_cuda_plate_receipt.json" in before_snap
 
-    # 2. Failed rerun where A01 TIFFs are mutated during run_analysis -> raises AND preserves 100% of prior results
+    # 2. Failed publication when existing `load_data/` is read-only -> zero illumination maps or tables replaced
+    os.chmod(out_dir / "load_data", 0o555)
+    try:
+        with pytest.raises(PermissionError, match="read-only managed directory"):
+            runner_mod.run_plate(
+                input_dir=raw_dir,
+                output_dir=out_dir,
+                illum_cppipe="jump-5ch",
+                analysis_cppipe=analysis_pipe,
+                plate_id="000123",
+                workers=2,
+                gpu="cpu",
+                accelerated=True,
+                write_parquet=True,
+            )
+    finally:
+        os.chmod(out_dir / "load_data", 0o755)
+    assert _snapshot(out_dir) == before_snap
+    assert not list(out_dir.glob(".cp4_plate_*"))
+
+    # 3. Failed rerun where A01 TIFFs are mutated during run_analysis -> raises AND preserves 100% of prior results
     real_run_analysis = runner_mod.run_analysis
 
     def _mutate_during_analysis(*args, **kwargs):
@@ -2216,9 +2268,9 @@ def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mut
             write_parquet=True,
         )
     assert _snapshot(out_dir) == before_snap
-    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+    assert not list(out_dir.glob(".cp4_plate_*"))
 
-    # 3. Fresh output_dir with during-analysis mutation publishes zero files
+    # 4. Fresh output_dir with during-analysis mutation publishes zero files
     fresh_out = tmp_path / "fresh_failed_out"
     with pytest.raises(RuntimeError, match="Input manifest content changed \\(during analysis\\)"):
         runner_mod.run_plate(
@@ -2233,7 +2285,25 @@ def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mut
             write_parquet=True,
         )
     assert not fresh_out.exists()
-    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+
+    # 5. Successful rerun with `--no-parquet` (`write_parquet=False`) removes obsolete `Image.parquet`
+    #    while preserving unrelated `user_notes.txt`.
+    monkeypatch.setattr(runner_mod, "run_analysis", real_run_analysis)
+    runner_mod.run_plate(
+        input_dir=raw_dir,
+        output_dir=out_dir,
+        illum_cppipe="jump-5ch",
+        analysis_cppipe=analysis_pipe,
+        plate_id="000123",
+        workers=2,
+        gpu="cpu",
+        accelerated=True,
+        write_parquet=False,
+    )
+    assert (out_dir / "Image.csv").is_file()
+    assert not (out_dir / "Image.parquet").exists()
+    assert user_note.read_text(encoding="utf-8") == "keep-me\n"
+    assert not list(out_dir.glob(".cp4_plate_*"))
 
 
 

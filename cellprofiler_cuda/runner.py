@@ -1610,27 +1610,63 @@ def _find_group_scoped_save_images(
     return hits
 
 
-def _build_stage_path_rewrites(stage_dir: Optional[Path], output_dir: Path) -> Tuple[Optional[str], Optional[str], str, str]:
+def _build_stage_path_rewrites(
+    stage_dir: Optional[Path],
+    output_dir: Path,
+    *,
+    publish_output_dir: Optional[Path] = None,
+) -> Tuple[Optional[str], Optional[str], str, str]:
     """Return `(path_regex_pattern, url_regex_pattern, dst_path_str, dst_url_prefix)` to replace
-    ephemeral per-worker/per-shard staging directories recorded by `SaveImages` with `output_dir`.
+    ephemeral per-worker/per-shard staging directories (and optional `run_plate` staging root)
+    with the final published output directory in a single pass during `merge_shard_csvs`.
     """
-    if stage_dir is None:
+    target_dir = Path(publish_output_dir).resolve() if publish_output_dir is not None else Path(output_dir).resolve()
+    out_resolved = str(target_dir).rstrip("/\\")
+    out_url = "file:" + urllib.request.pathname2url(out_resolved).rstrip("/")
+
+    path_clauses: List[str] = []
+    url_clauses: List[str] = []
+
+    if stage_dir is not None:
+        path_prefixes = sorted({str(Path(stage_dir).resolve()).rstrip("/\\"), to_container_path(stage_dir).rstrip("/")})
+        path_alt = "|".join(re.escape(p) for p in path_prefixes if p)
+        if path_alt:
+            path_clauses.append(rf"(?:{path_alt})[\\/](?:_tmp_w\d+[\\/]out|shard_\d+)(?=[\\/]|$)")
+        url_prefixes = sorted(
+            {
+                urllib.request.pathname2url(str(Path(stage_dir).resolve())).rstrip("/"),
+                urllib.request.pathname2url(to_container_path(stage_dir)).rstrip("/"),
+            }
+        )
+        url_alt = "|".join(re.escape(u) for u in url_prefixes if u)
+        if url_alt:
+            url_clauses.append(rf"file:(?:{url_alt})/(?:_tmp_w\d+/out|shard_\d+)(?=/|$)")
+
+    if publish_output_dir is not None and Path(output_dir).resolve() != target_dir:
+        run_stage_prefixes = sorted(
+            {str(Path(output_dir).resolve()).rstrip("/\\"), to_container_path(output_dir).rstrip("/")},
+            key=len,
+            reverse=True,
+        )
+        rs_path_alt = "|".join(re.escape(p) for p in run_stage_prefixes if p)
+        if rs_path_alt:
+            path_clauses.append(rf"(?:{rs_path_alt})(?=[\\/]|$)")
+        rs_url_prefixes = sorted(
+            {
+                urllib.request.pathname2url(str(Path(output_dir).resolve())).rstrip("/"),
+                urllib.request.pathname2url(to_container_path(output_dir)).rstrip("/"),
+            },
+            key=len,
+            reverse=True,
+        )
+        rs_url_alt = "|".join(re.escape(u) for u in rs_url_prefixes if u)
+        if rs_url_alt:
+            url_clauses.append(rf"file:(?:{rs_url_alt})(?=/|$)")
+
+    if not path_clauses or not url_clauses:
         return None, None, "", ""
-    out_resolved = str(Path(output_dir).resolve())
-    out_url = "file:" + urllib.request.pathname2url(out_resolved)
-
-    path_prefixes = sorted({str(Path(stage_dir).resolve()).rstrip("/\\"), to_container_path(stage_dir).rstrip("/")})
-    path_alt = "|".join(re.escape(p) for p in path_prefixes if p)
-    path_pat = rf"^(?:{path_alt})[\\/](?:_tmp_w\d+[\\/]out|shard_\d+)(?=[\\/]|$)"
-
-    url_prefixes = sorted(
-        {
-            urllib.request.pathname2url(str(Path(stage_dir).resolve())).rstrip("/"),
-            urllib.request.pathname2url(to_container_path(stage_dir)).rstrip("/"),
-        }
-    )
-    url_alt = "|".join(re.escape(u) for u in url_prefixes if u)
-    url_pat = rf"^file:(?:{url_alt})/(?:_tmp_w\d+/out|shard_\d+)(?=/|$)"
+    path_pat = "^(?:" + "|".join(path_clauses) + ")"
+    url_pat = "^(?:" + "|".join(url_clauses) + ")"
     return path_pat, url_pat, out_resolved, out_url
 
 
@@ -1850,6 +1886,7 @@ def merge_shard_csvs(
     preserve_image_numbers: bool = False,
     stage_dir: Optional[Path] = None,
     group_tags: Optional[Sequence[str]] = None,
+    publish_output_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Merge per-worker shard CSV tables into `output_dir` with deterministic global `ImageNumber` `1..N`.
 
@@ -1940,7 +1977,7 @@ def merge_shard_csvs(
             idx: str(val) for idx, val in enumerate(load_data_df["Metadata_Plate"].tolist(), start=1)
         }
 
-    path_rewrite = _build_stage_path_rewrites(stage_dir, output_dir)
+    path_rewrite = _build_stage_path_rewrites(stage_dir, output_dir, publish_output_dir=publish_output_dir)
     group_by_img = _cp_group_measurements(load_data_df, group_tags) if group_tags is not None else {}
     merge_tasks = [
         (
@@ -2648,6 +2685,7 @@ def run_analysis(
     write_parquet: bool = False,
     disable_outlines: bool = True,
     disable_image_quality: bool = False,
+    _publish_output_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute CellProfiler 4.2.8 `.cppipe` analysis with multi-arch CUDA + C99 + pure-RAM HDF5 acceleration."""
     t_total0 = time.perf_counter()
@@ -2959,6 +2997,7 @@ def run_analysis(
                 preserve_image_numbers=bool(accelerated),
                 stage_dir=stage_dir,
                 group_tags=_loaddata_grouping_tags(runtime_pipe),
+                publish_output_dir=_publish_output_dir,
             )
             exported_files = _collect_shard_exported_files(shard_dirs, output_dir)
         else:
@@ -3153,15 +3192,16 @@ def _verify_manifest_inputs(expected_hashes: Dict[str, str], stage_label: str) -
         )
 
 
-def _rewrite_plate_stage_refs(
-    run_stage: Path,
-    output_dir: Path,
-    string_meta_cols: Sequence[str],
-    *,
-    write_parquet: bool,
-) -> None:
-    """Rewrite staged `run_stage` path/URL prefixes to `output_dir` inside `load_data_with_illum.csv`
-    and merged CSV/Parquet tables before publishing staged outputs into `output_dir`."""
+def _rewrite_plate_load_data_stage_refs(run_stage: Path, output_dir: Path) -> None:
+    """Rewrite staged `run_stage` path/URL prefixes to `output_dir` inside `load_data_with_illum.csv`.
+
+    Analysis CSV/Parquet tables already receive final `output_dir` paths directly during
+    `merge_shard_csvs(..., publish_output_dir=output_dir)` so Parquet column schemas stay bit-identical
+    to standalone `run_analysis` without any second CSV re-parse.
+    """
+    ld_with_illum = run_stage / "load_data" / "load_data_with_illum.csv"
+    if not ld_with_illum.is_file():
+        return
     stage_prefixes = sorted(
         {str(run_stage.resolve()).rstrip("/\\"), to_container_path(run_stage).rstrip("/")},
         key=len,
@@ -3194,78 +3234,179 @@ def _rewrite_plate_stage_refs(
                 return out_url + v[len(su) :]
         return v
 
-    # 1. Rewrite load_data_with_illum.csv (all columns text)
-    ld_with_illum = run_stage / "load_data" / "load_data_with_illum.csv"
-    if ld_with_illum.is_file():
-        ldf = _read_load_data_csv(ld_with_illum)
-        changed = False
-        for col in ldf.columns:
-            if col.startswith("PathName_"):
-                nc = ldf[col].map(_sub_path)
-                if not nc.equals(ldf[col]):
-                    ldf[col] = nc
-                    changed = True
-            elif col.startswith("URL_"):
-                nc = ldf[col].map(_sub_url)
-                if not nc.equals(ldf[col]):
-                    ldf[col] = nc
-                    changed = True
-        if changed:
-            ldf.to_csv(ld_with_illum, index=False)
+    ldf = _read_load_data_csv(ld_with_illum)
+    changed = False
+    for col in ldf.columns:
+        if col.startswith("PathName_"):
+            nc = ldf[col].map(_sub_path)
+            if not nc.equals(ldf[col]):
+                ldf[col] = nc
+                changed = True
+        elif col.startswith("URL_"):
+            nc = ldf[col].map(_sub_url)
+            if not nc.equals(ldf[col]):
+                ldf[col] = nc
+                changed = True
+    if changed:
+        ldf.to_csv(ld_with_illum, index=False)
 
-    # 2. Rewrite top-level merged CSVs (and regenerate corresponding Parquet if changed)
-    csv_conv = pacsv.ConvertOptions(column_types={c: pa.string() for c in string_meta_cols})
-    for csv_fp in sorted(run_stage.glob("*.csv")):
-        if not csv_fp.is_file() or csv_fp.stat().st_size == 0 or csv_fp.name.endswith("Experiment.csv"):
-            continue
-        df = pacsv.read_csv(str(csv_fp), convert_options=csv_conv).to_pandas()
-        if df.empty:
-            continue
-        changed = False
-        for col in df.columns:
-            if col.startswith("PathName_"):
-                nc = df[col].map(_sub_path)
-                if not nc.equals(df[col]):
-                    df[col] = nc
-                    changed = True
-            elif col.startswith("URL_"):
-                nc = df[col].map(_sub_url)
-                if not nc.equals(df[col]):
-                    df[col] = nc
-                    changed = True
-        if changed:
-            pa_tbl = pa.Table.from_pandas(df, preserve_index=False)
-            pacsv.write_csv(pa_tbl, str(csv_fp))
-            pq_fp = run_stage / f"{csv_fp.stem}.parquet"
-            if write_parquet and pq_fp.is_file():
-                pq.write_table(pa_tbl, str(pq_fp), compression="zstd")
+
+def _check_dir_tree_removable(root: Path) -> None:
+    """Verify `root` and every subdirectory within it can be unlinked/removed before publishing."""
+    if not os.access(root.parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"Directory parent is not writable: {root.parent}")
+    for dirpath, _dirnames, _filenames in os.walk(root):
+        dp = Path(dirpath)
+        if not os.access(dp, os.W_OK | os.X_OK):
+            raise PermissionError(
+                f"Cannot replace read-only managed directory {dp} during publish; prior outputs preserved."
+            )
 
 
 def _publish_plate_stage(run_stage: Path, output_dir: Path) -> None:
-    """Publish all verified outputs from `run_stage` into `output_dir`, replacing prior outputs only
-    after every validation gate has succeeded."""
+    """Transactionally publish all verified outputs from `run_stage` into `output_dir`.
+
+    - Pre-checks writability of every managed directory/target BEFORE modifying `output_dir`.
+    - Moves replaced and obsolete managed artifacts (e.g. stale `.parquet` files when rerunning with
+      `--no-parquet`) into a backup folder inside `output_dir` while leaving unrelated user files intact.
+    - Rolls back all moves automatically if any error occurs mid-publish, then deletes the backup
+      only after every staged output is safely in place.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Publish managed subdirectories (`illum/`, `load_data/`) cleanly as full replacements
-    for sub_name in ("illum", "load_data"):
-        src_sub = run_stage / sub_name
-        if src_sub.is_dir():
-            dst_sub = output_dir / sub_name
-            if dst_sub.exists():
-                shutil.rmtree(dst_sub)
-            shutil.move(str(src_sub), str(dst_sub))
-    # Publish all remaining staged files/exports (tables, Parquets, receipts, SaveImages exports)
-    for src_item in sorted(run_stage.iterdir()):
-        dst_item = output_dir / src_item.name
-        if src_item.is_dir():
-            for fp in sorted(p for p in src_item.rglob("*") if p.is_file()):
-                rel = fp.relative_to(run_stage)
-                dst_fp = output_dir / rel
-                dst_fp.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(fp), str(dst_fp))
+    if not os.access(output_dir, os.W_OK | os.X_OK):
+        raise PermissionError(f"Output directory is not writable: {output_dir}")
+
+    managed_subdirs = ("illum", "load_data")
+    staged_rel_files: List[Path] = []
+    for fp in sorted(p for p in run_stage.rglob("*") if p.is_file()):
+        rel = fp.relative_to(run_stage)
+        if rel.parts and rel.parts[0] in managed_subdirs:
+            continue
+        staged_rel_files.append(rel)
+
+    # Identify all previously managed files to clean up on rerun (never touching unrelated user files)
+    managed_rel_files: Set[Path] = set(staged_rel_files)
+    managed_rel_files.add(Path("cp4_cuda_receipt.json"))
+    managed_rel_files.add(Path("cp4_cuda_plate_receipt.json"))
+    for rel in staged_rel_files:
+        if len(rel.parts) == 1 and rel.suffix.lower() == ".csv":
+            managed_rel_files.add(Path(f"{rel.stem}.parquet"))
+
+    prior_plate_rcpt = output_dir / "cp4_cuda_plate_receipt.json"
+    if prior_plate_rcpt.is_file():
+        try:
+            prev = json.loads(prior_plate_rcpt.read_text(encoding="utf-8"))
+            prev_an = prev.get("analysis", {}) if isinstance(prev, dict) else {}
+            for tbl in prev_an.get("tables", []) if isinstance(prev_an, dict) else []:
+                tname = str(tbl.get("table", "")).strip()
+                if tname and "/" not in tname and "\\" not in tname:
+                    managed_rel_files.add(Path(tname))
+                    managed_rel_files.add(Path(f"{Path(tname).stem}.parquet"))
+            for exp_rel in prev_an.get("exported_files", []) if isinstance(prev_an, dict) else []:
+                ep = Path(str(exp_rel))
+                if not ep.is_absolute() and ".." not in ep.parts:
+                    managed_rel_files.add(ep)
+        except Exception:
+            pass
+
+    # Phase 0: Pre-flight writability check BEFORE touching any file in `output_dir`
+    for sub_name in managed_subdirs:
+        dst_sub = output_dir / sub_name
+        if dst_sub.is_dir():
+            _check_dir_tree_removable(dst_sub)
+        elif dst_sub.exists() and not os.access(dst_sub.parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"Cannot replace {dst_sub} during publish; prior outputs preserved.")
+
+    for rel in sorted(managed_rel_files):
+        dst_fp = output_dir / rel
+        if dst_fp.is_dir():
+            _check_dir_tree_removable(dst_fp)
+        elif dst_fp.exists():
+            if not os.access(dst_fp.parent, os.W_OK | os.X_OK):
+                raise PermissionError(
+                    f"Cannot replace managed output {dst_fp} (parent directory not writable); prior outputs preserved."
+                )
         else:
-            if dst_item.is_dir():
-                shutil.rmtree(dst_item)
-            shutil.move(str(src_item), str(dst_item))
+            # Check nearest existing ancestor directory is writable when creating nested export subdirs
+            anc = dst_fp.parent
+            while not anc.exists() and anc != output_dir and anc != anc.parent:
+                anc = anc.parent
+            if anc.exists() and not os.access(anc, os.W_OK | os.X_OK):
+                raise PermissionError(
+                    f"Cannot publish into read-only directory {anc}; prior outputs preserved."
+                )
+
+    backup_dir = output_dir / f".cp4_plate_backup_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    moved_to_backup: List[Tuple[Path, Path]] = []
+    published_items: List[Path] = []
+    backup_idx = 0
+
+    def _backup_existing(dst_path: Path) -> None:
+        nonlocal backup_idx
+        if not dst_path.exists() and not dst_path.is_symlink():
+            return
+        b_loc = backup_dir / f"b{backup_idx:05d}_{dst_path.name}"
+        backup_idx += 1
+        shutil.move(str(dst_path), str(b_loc))
+        moved_to_backup.append((dst_path, b_loc))
+
+    try:
+        # Phase 1: Move existing managed subdirs & managed files (including obsolete Parquets) into backup
+        for sub_name in managed_subdirs:
+            _backup_existing(output_dir / sub_name)
+        for rel in sorted(managed_rel_files):
+            _backup_existing(output_dir / rel)
+
+        # Phase 2: Move every verified staged subdir & file from `run_stage` into `output_dir`
+        for sub_name in managed_subdirs:
+            src_sub = run_stage / sub_name
+            if src_sub.is_dir():
+                dst_sub = output_dir / sub_name
+                shutil.move(str(src_sub), str(dst_sub))
+                published_items.append(dst_sub)
+        for rel in staged_rel_files:
+            src_fp = run_stage / rel
+            dst_fp = output_dir / rel
+            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_fp), str(dst_fp))
+            published_items.append(dst_fp)
+    except BaseException:
+        # Roll back Phase 2 then restore Phase 1 so `output_dir` stays byte-for-byte intact
+        for pub_p in reversed(published_items):
+            try:
+                if pub_p.is_dir() and not pub_p.is_symlink():
+                    shutil.rmtree(pub_p, ignore_errors=True)
+                elif pub_p.exists() or pub_p.is_symlink():
+                    pub_p.unlink(missing_ok=True)
+                anc = pub_p.parent
+                while anc != output_dir and anc.is_dir():
+                    try:
+                        anc.rmdir()
+                    except OSError:
+                        break
+                    anc = anc.parent
+            except Exception:
+                pass
+        for orig_dst, b_loc in reversed(moved_to_backup):
+            try:
+                orig_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(b_loc), str(orig_dst))
+            except Exception:
+                pass
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+
+    # Phase 3: Commit complete — remove backup and prune empty parent dirs left by deleted prior exports
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    for orig_dst, _ in moved_to_backup:
+        anc = orig_dst.parent
+        while anc != output_dir and anc.is_dir():
+            try:
+                anc.rmdir()
+            except OSError:
+                break
+            anc = anc.parent
 
 
 def run_plate(
@@ -3288,16 +3429,18 @@ def run_plate(
 ) -> Dict[str, Any]:
     """One-command zero-CSV execution: scan raw TIFF folder -> illumination -> single-cell analysis.
 
-    All intermediate and final artifacts are staged in a sibling temporary directory and verified
-    against frozen SHA-256 input hashes before publishing into `output_dir`, so a failed run never
+    All intermediate and final artifacts are staged inside a hidden folder in `output_dir` (requiring
+    no write permission on `output_dir.parent`), verified against frozen SHA-256 input hashes, and
+    published transactionally with rollback and obsolete-artifact cleanup so a failed run never
     overwrites or leaves contradictory results in `output_dir`.
     """
     from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE, build_load_data_csvs
 
     t0 = time.perf_counter()
     output_dir = Path(output_dir).resolve()
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    run_stage = output_dir.parent / f".cp4_plate_stage_{output_dir.name}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    existed_before = output_dir.exists()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run_stage = output_dir / f".cp4_plate_stage_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     run_stage.mkdir(parents=True, exist_ok=False)
     illum_dir = run_stage / "illum"
     csv_dir = run_stage / "load_data"
@@ -3424,7 +3567,8 @@ def run_plate(
             disable_image_quality=disable_image_quality,
         )
 
-        # Step 5: Execute analysis into staging directory, verify input hashes, then publish atomically
+        # Step 5: Execute analysis into staging directory (rewriting paths directly to `output_dir`
+        # during `merge_shard_csvs` so Parquet schemas match standalone `run_analysis` identically).
         analysis_res = run_analysis(
             cppipe=analysis_cppipe_resolved,
             load_data_csv=analysis_csv,
@@ -3438,16 +3582,12 @@ def run_plate(
             write_parquet=write_parquet,
             disable_outlines=disable_outlines,
             disable_image_quality=disable_image_quality,
+            _publish_output_dir=output_dir,
         )
         _verify_manifest_inputs(manifest_hashes, "during analysis")
 
-        # Rewrite staged `run_stage` path/URL prefixes to final `output_dir` before publishing
-        _rewrite_plate_stage_refs(
-            run_stage,
-            output_dir,
-            _cp_string_metadata_columns(illum_df),
-            write_parquet=write_parquet,
-        )
+        # Rewrite staged `run_stage` prefixes inside load_data_with_illum.csv before transactional publish
+        _rewrite_plate_load_data_stage_refs(run_stage, output_dir)
         combined = {
             "plate_id": resolved_plate,
             "channels": roles,
@@ -3461,3 +3601,8 @@ def run_plate(
         return combined
     finally:
         shutil.rmtree(run_stage, ignore_errors=True)
+        if not existed_before and output_dir.is_dir():
+            try:
+                output_dir.rmdir()
+            except OSError:
+                pass

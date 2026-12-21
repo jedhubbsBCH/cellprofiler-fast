@@ -2306,6 +2306,71 @@ def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mut
     assert not list(out_dir.glob(".cp4_plate_*"))
 
 
+def test_publish_stage_preserves_backup_and_reports_errors_when_rollback_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If output_dir loses write permission mid-publication so rollback cannot restore original files,
+    `_publish_plate_stage` must preserve the backup directory intact and report both the recovery
+    path and the failed restoration operations."""
+    import shutil as _shutil
+
+    out_dir = tmp_path / "plate_out"
+    out_dir.mkdir()
+    (out_dir / "illum").mkdir()
+    (out_dir / "load_data").mkdir()
+    orig_files = {
+        "illum/000123_IllumDNA.npy": b"orig-illum-dna",
+        "load_data/load_data_with_illum.csv": b"Metadata_Plate\n000123\n",
+        "Cells.csv": b"ImageNumber,ObjectNumber\n1,1\n",
+        "Cells.parquet": b"orig-parquet-bytes",
+        "cp4_cuda_receipt.json": b'{"n_fovs": 2}',
+        "cp4_cuda_plate_receipt.json": b'{"plate_id": "000123", "analysis": {"tables": [{"table": "Cells.csv"}], "exported_files": []}}',
+    }
+    for rel, data in orig_files.items():
+        (out_dir / rel).write_bytes(data)
+
+    run_stage = out_dir / ".cp4_plate_stage_test"
+    (run_stage / "illum").mkdir(parents=True)
+    (run_stage / "load_data").mkdir(parents=True)
+    (run_stage / "illum" / "000123_IllumDNA.npy").write_bytes(b"new-illum-dna")
+    (run_stage / "load_data" / "load_data_with_illum.csv").write_bytes(b"Metadata_Plate\n000123\n")
+    (run_stage / "Cells.csv").write_bytes(b"ImageNumber,ObjectNumber\n1,1\n1,2\n")
+    (run_stage / "cp4_cuda_receipt.json").write_bytes(b'{"n_fovs": 1}')
+    (run_stage / "cp4_cuda_plate_receipt.json").write_bytes(b'{"plate_id": "000123"}')
+
+    real_move = _shutil.move
+    revoked = {"done": False}
+
+    def _revoke_mid_publish(src: str, dst: str, *args, **kwargs):
+        # Allow Phase 1 backup moves, then revoke write permission on out_dir right before Phase 2 starts
+        if not revoked["done"] and str(src).startswith(str(run_stage)):
+            revoked["done"] = True
+            os.chmod(out_dir, 0o555)
+        return real_move(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(runner_mod.shutil, "move", _revoke_mid_publish)
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            runner_mod._publish_plate_stage(run_stage, out_dir)
+    finally:
+        os.chmod(out_dir, 0o755)
+
+    msg = str(exc_info.value)
+    assert "backup preserved for manual recovery" in msg
+    assert "Restoration errors:" in msg
+    assert ".cp4_plate_backup_" in msg
+
+    backups = list(out_dir.glob(".cp4_plate_backup_*"))
+    assert len(backups) == 1
+    bdir = backups[0]
+    assert str(bdir) in msg
+    # Verify every backed-up original file is still present and byte-for-byte recoverable inside backup_dir
+    recovered_blobs = {fp.read_bytes() for fp in bdir.rglob("*") if fp.is_file()}
+    for rel, data in orig_files.items():
+        assert data in recovered_blobs, f"Lost original backup for {rel}"
+
+
+
 
 
 

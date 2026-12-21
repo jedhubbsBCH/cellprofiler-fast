@@ -3371,14 +3371,15 @@ def _publish_plate_stage(run_stage: Path, output_dir: Path) -> None:
             dst_fp.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src_fp), str(dst_fp))
             published_items.append(dst_fp)
-    except BaseException:
-        # Roll back Phase 2 then restore Phase 1 so `output_dir` stays byte-for-byte intact
+    except BaseException as publish_exc:
+        # Roll back Phase 2 then restore Phase 1; NEVER delete `backup_dir` if any restoration fails.
+        rollback_errors: List[str] = []
         for pub_p in reversed(published_items):
             try:
                 if pub_p.is_dir() and not pub_p.is_symlink():
-                    shutil.rmtree(pub_p, ignore_errors=True)
+                    shutil.rmtree(pub_p)
                 elif pub_p.exists() or pub_p.is_symlink():
-                    pub_p.unlink(missing_ok=True)
+                    pub_p.unlink()
                 anc = pub_p.parent
                 while anc != output_dir and anc.is_dir():
                     try:
@@ -3386,16 +3387,24 @@ def _publish_plate_stage(run_stage: Path, output_dir: Path) -> None:
                     except OSError:
                         break
                     anc = anc.parent
-            except Exception:
-                pass
+            except Exception as rb_exc:
+                rollback_errors.append(f"remove staged {pub_p}: {rb_exc}")
         for orig_dst, b_loc in reversed(moved_to_backup):
             try:
                 orig_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(b_loc), str(orig_dst))
-            except Exception:
-                pass
-        shutil.rmtree(backup_dir, ignore_errors=True)
-        raise
+            except Exception as rb_exc:
+                rollback_errors.append(f"restore {b_loc} -> {orig_dst}: {rb_exc}")
+
+        backup_has_remaining = backup_dir.is_dir() and any(backup_dir.iterdir())
+        if not rollback_errors and not backup_has_remaining:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            raise
+        raise RuntimeError(
+            f"Publication into {output_dir} failed ({type(publish_exc).__name__}: {publish_exc}) and "
+            f"rollback could not restore {len(rollback_errors)} item(s); backup preserved for manual "
+            f"recovery at {backup_dir}. Restoration errors: {'; '.join(rollback_errors[:5])}"
+        ) from publish_exc
 
     # Phase 3: Commit complete — remove backup and prune empty parent dirs left by deleted prior exports
     shutil.rmtree(backup_dir, ignore_errors=True)

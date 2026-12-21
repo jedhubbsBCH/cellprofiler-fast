@@ -1405,6 +1405,8 @@ def test_group_scoped_saveimages_preflight_and_stock_single_shard(tmp_path: Path
     out_s2 = tmp_path / "out_stock_2w"
     res_s1 = run_analysis(pipe_last, ld_csv, out_s1, workers=1, gpu="cpu", accelerated=False)
     res_s2 = run_analysis(pipe_last, ld_csv, out_s2, workers=2, gpu="cpu", accelerated=False)
+    assert res_s1["n_workers"] == 1
+    assert res_s2["n_workers"] == 1
     assert res_s1["exported_files"] == ["000123_last.png"]
     assert res_s2["exported_files"] == ["000123_last.png"]
     assert (out_s1 / "000123_last.png").read_bytes() == (out_s2 / "000123_last.png").read_bytes()
@@ -1413,4 +1415,243 @@ def test_group_scoped_saveimages_preflight_and_stock_single_shard(tmp_path: Path
     pipe_per_fov = _make_pipe("Last cycle", "Plate,Well,Site", "\\g<Plate>_s\\g<Site>", "last_per_fov.cppipe")
     res_acc = run_analysis(pipe_per_fov, ld_csv, tmp_path / "out_acc_per_fov", workers=2, gpu="cpu", accelerated=True)
     assert res_acc["exported_files"] == ["000123_s1.png", "000123_s2.png"]
+
+
+def test_illum_per_well_grouping_npy_and_tiff_parity_and_fail_closed_guards(tmp_path: Path) -> None:
+    """`Plate,Well` illumination grouping must produce exact per-well maps (10 maps for 2 wells x 5 ch)
+    bit-identical to stock CP 4.2.8 for both `.npy` and 32-bit `.tiff`, and fail closed on unresolved
+    metadata tags or colliding templates (never silently writing TIFF bytes under `.npy`)."""
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(19)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    rows = []
+    for w_idx, well in enumerate(("A01", "P24"), start=1):
+        row = {"Metadata_Plate": "000123", "Metadata_Well": well, "Metadata_Site": "01"}
+        for c_idx, ch in enumerate(channels, start=1):
+            # Distinct intensity levels per well so plate-wide vs per-well maps are visibly different
+            base = 400 * c_idx * (1 if w_idx == 1 else 3)
+            arr = rng.integers(base, base + 1200, (80, 80), dtype=np.uint16)
+            fn = f"{well}_s01_{ch}.tif"
+            PILImage.fromarray(arr).save(img_dir / fn)
+            row[f"FileName_Orig{ch}"] = fn
+            row[f"PathName_Orig{ch}"] = str(img_dir)
+        rows.append(row)
+    ld_csv = tmp_path / "ld_well_illum.csv"
+    pd.DataFrame(rows).to_csv(ld_csv, index=False)
+
+    raw_txt = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+    assert "Select metadata tags for grouping:Plate\n" in raw_txt
+    well_npy_txt = raw_txt.replace(
+        "Select metadata tags for grouping:Plate\n",
+        "Select metadata tags for grouping:Plate,Well\n",
+    ).replace(
+        "Enter single file name:\\g<Plate>_Illum",
+        "Enter single file name:\\g<Plate>_\\g<Well>_Illum",
+    )
+    pipe_npy = tmp_path / "illum_per_well_npy.cppipe"
+    pipe_npy.write_text(well_npy_txt, encoding="utf-8")
+
+    well_tiff_txt = well_npy_txt.replace(
+        "Saved file format:npy\n",
+        "Saved file format:tiff\n",
+    ).replace(
+        "Image bit depth:8-bit integer\n",
+        "Image bit depth:32-bit floating point\n",
+    )
+    pipe_tiff = tmp_path / "illum_per_well_tiff.cppipe"
+    pipe_tiff.write_text(well_tiff_txt, encoding="utf-8")
+
+    expected_npy = sorted(f"000123_{w}_Illum{ch}.npy" for w in ("A01", "P24") for ch in channels)
+    expected_tiff = sorted(f"000123_{w}_Illum{ch}.tiff" for w in ("A01", "P24") for ch in channels)
+
+    def _run_illum(args):
+        pipe_p, out_p, acc = args
+        return out_p, run_illumination(pipe_p, ld_csv, out_p, channels="auto", workers=2, accelerated=acc)
+
+    with cf.ThreadPoolExecutor(4) as pool:
+        results = list(
+            pool.map(
+                _run_illum,
+                [
+                    (pipe_npy, tmp_path / "npy_stock", False),
+                    (pipe_npy, tmp_path / "npy_accel", True),
+                    (pipe_tiff, tmp_path / "tiff_stock", False),
+                    (pipe_tiff, tmp_path / "tiff_accel", True),
+                ],
+            )
+        )
+    (out_ns, res_ns), (out_na, res_na), (out_ts, res_ts), (out_ta, res_ta) = results
+
+    assert res_ns["outputs"] == expected_npy
+    assert res_na["outputs"] == expected_npy
+    assert res_na["group_tags"] == ["Plate", "Well"]
+    assert res_na["n_groups"] == 2
+    assert res_ns["workers"] == 1
+    for fn in expected_npy:
+        a_s = np.load(out_ns / fn)
+        a_a = np.load(out_na / fn)
+        assert np.array_equal(a_s, a_a), fn
+    # Confirm A01 and P24 maps are genuinely distinct (not collapsed to plate-wide)
+    assert not np.array_equal(
+        np.load(out_na / "000123_A01_IllumDNA.npy"),
+        np.load(out_na / "000123_P24_IllumDNA.npy"),
+    )
+
+    assert res_ts["outputs"] == expected_tiff
+    assert res_ta["outputs"] == expected_tiff
+    assert not list(out_ta.glob("*.npy"))
+    for fn in expected_tiff:
+        with PILImage.open(out_ts / fn) as im_s, PILImage.open(out_ta / fn) as im_a:
+            arr_s, arr_a = np.asarray(im_s), np.asarray(im_a)
+            assert arr_a.dtype == np.float32
+            assert np.array_equal(arr_s, arr_a), fn
+
+    # Fail closed on unresolved metadata tag (never silently fall back to .npy)
+    pipe_bad_tag = tmp_path / "illum_bad_tag.cppipe"
+    pipe_bad_tag.write_text(
+        well_tiff_txt.replace("\\g<Well>", "\\g<MissingTag>"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unresolved metadata tag"):
+        run_illumination(pipe_bad_tag, ld_csv, tmp_path / "bad_tag_out", channels="auto", workers=1, accelerated=True)
+
+    # Fail closed on Plate,Well grouping with a colliding Plate-only template
+    pipe_collide = tmp_path / "illum_well_collide.cppipe"
+    pipe_collide.write_text(
+        raw_txt.replace(
+            "Select metadata tags for grouping:Plate\n",
+            "Select metadata tags for grouping:Plate,Well\n",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Illumination SaveImages collision"):
+        run_illumination(pipe_collide, ld_csv, tmp_path / "collide_out", channels="auto", workers=1, accelerated=True)
+
+
+def test_nomerge_path_rewrites_and_zero_padded_site_parquet_preservation(tmp_path: Path) -> None:
+    """Zero-padded `Metadata_Site` ('01', '03') must stay UTF-8 text in merged CSV & Parquet; `--no-merge`
+    must rewrite recorded `PathName_*`/`URL_*` inside `shards/shard_*/Image.csv` off deleted staging dirs."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(23)
+    rows = []
+    for site in ("01", "03"):
+        fn = f"A01_s{site}_DNA.tif"
+        PILImage.fromarray(rng.integers(200, 3000, (48, 48), dtype=np.uint16)).save(img_dir / fn)
+        rows.append(
+            {
+                "Metadata_Plate": "000123",
+                "Metadata_Well": "A01",
+                "Metadata_Site": site,
+                "FileName_OrigDNA": fn,
+                "PathName_OrigDNA": str(img_dir),
+            }
+        )
+    ld_csv = tmp_path / "ld_zero_site.csv"
+    pd.DataFrame(rows).to_csv(ld_csv, index=False)
+
+    pipe = tmp_path / "save_and_record.cppipe"
+    pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\n"
+        "DateRevision:428\n"
+        "GitHash:\n"
+        "ModuleCount:3\n"
+        "HasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Elsewhere|/tmp\n"
+        "    Name of the file:ld_zero_site.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:Default Input Folder|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:Yes\n"
+        "    Select metadata tags for grouping:Plate,Well,Site\n"
+        "    Rescale intensities?:Yes\n\n"
+        "SaveImages:[module_num:2|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:OrigDNA\n"
+        "    Select method for constructing file names:Single name\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:\\g<Plate>_s\\g<Site>_out\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:png\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Image bit depth:8-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Every cycle\n"
+        "    Record the file and path information to the saved image?:Yes\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:No\n\n"
+        "ExportToSpreadsheet:[module_num:3|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    # 1. Merged CSV & Parquet must keep zero-padded Metadata_Site as text ('01', '03')
+    out_m = tmp_path / "merged"
+    run_analysis(pipe, ld_csv, out_m, workers=2, gpu="cpu", accelerated=True, merge_csv=True, write_parquet=True)
+    csv_raw = pd.read_csv(out_m / "Image.csv", dtype=str)
+    assert csv_raw["Metadata_Site"].tolist() == ["01", "03"]
+    assert csv_raw["Metadata_Plate"].tolist() == ["000123", "000123"]
+    pq_tbl = pq.read_table(out_m / "Image.parquet")
+    assert pa.types.is_string(pq_tbl.schema.field("Metadata_Site").type)
+    assert pq_tbl.column("Metadata_Site").to_pylist() == ["01", "03"]
+    assert pq_tbl.column("Metadata_Plate").to_pylist() == ["000123", "000123"]
+
+    # 2. --no-merge in both stock and accelerated must rewrite PathName_*/URL_* off deleted staging dirs
+    for tag, acc in (("nomerge_stock", False), ("nomerge_accel", True)):
+        out_nm = tmp_path / tag
+        res_nm = run_analysis(pipe, ld_csv, out_nm, workers=2, gpu="cpu", accelerated=acc, merge_csv=False)
+        shard_csvs = sorted((out_nm / "shards").glob("shard_*/Image.csv"))
+        assert len(shard_csvs) == 2
+        assert len(res_nm["exported_files"]) == 2
+        for sc in shard_csvs:
+            sdf = pd.read_csv(sc, dtype=str)
+            assert set(sdf["Metadata_Site"].tolist()) <= {"01", "03"}
+            path_cols = [c for c in sdf.columns if c.startswith("PathName_")]
+            url_cols = [c for c in sdf.columns if c.startswith("URL_")]
+            assert path_cols and url_cols
+            for pc in path_cols:
+                for pval, fname in zip(sdf[pc].tolist(), sdf[pc.replace("PathName_", "FileName_")].tolist()):
+                    assert "cp_cuda_analysis_run_" not in pval and "_tmp_w" not in pval
+                    assert str(sc.parent.resolve()) == str(Path(pval).resolve())
+                    assert (Path(pval) / fname).is_file()
+            for uc in url_cols:
+                for uval in sdf[uc].tolist():
+                    assert "cp_cuda_analysis_run_" not in uval and "_tmp_w" not in uval
+                    assert sc.parent.name in uval
+
 

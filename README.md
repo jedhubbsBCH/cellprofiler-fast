@@ -180,6 +180,16 @@ excluded_cols = correlation_threshold(level4_wells_df, features="infer", thresho
 
 ---
 
+### Supported Accelerated Contract & `--stock` Escape Hatch
+
+`cp4-cuda` accelerates `LoadData`-driven CellProfiler 4.2.8 pipelines and fails closed at preflight (with an actionable message pointing to `--stock`) for constructs outside its verified contract:
+
+- **Analysis (`cp4-cuda run` / `plate`):** per-FOV single-cell pipelines using `LoadData` + `ExportToSpreadsheet` (plus per-FOV `Every cycle` / `Sequential numbers` `SaveImages`). Group-scoped `SaveImages` (`First cycle`, `Last cycle`, `Movie/Stack`) on multi-FOV groups are rejected in accelerated preflight and automatically executed as a single shard under `--stock`.
+- **Illumination (`cp4-cuda illum`):** `Resize (linear) -> CorrectIlluminationCalculate (Regular) -> Resize (linear) -> SaveImages (Single name, Last cycle)` with arbitrary `LoadData` metadata grouping (`Plate`, `Plate,Well`, etc.), `.npy` or 32-bit float `.tiff` outputs, and fail-closed checks on unresolved metadata tags or filename collisions. Non-standard illumination pipelines should pass `--stock`.
+- **Zero-padded metadata:** Both accelerated and `--stock` modes keep leading-zero `LoadData` digit strings (e.g., `Metadata_Plate='000123'`, `Metadata_Site='01'`) as text across CSV, Parquet, and `SaveImages` paths.
+
+---
+
 ## Testing
 
 ```bash

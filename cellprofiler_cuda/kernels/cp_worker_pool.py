@@ -121,15 +121,63 @@ def run_illumination_mapreduce(
     if not rows:
         raise ValueError(f"Empty illumination LoadData CSV: {load_data_csv}")
 
-    plate_groups: Dict[str, List[int]] = {}
-    for r_idx, r in enumerate(rows):
-        pid = str(r.get("Metadata_Plate", "Plate")).strip() or "Plate"
-        plate_groups.setdefault(pid, []).append(r_idx)
-
-    # Load actual CP pipeline to read exact Resize, CorrectIlluminationCalculate & SaveImages module objects
+    # Load actual CP pipeline to read exact LoadData grouping, Resize, CorrectIlluminationCalculate & SaveImages objects
     pipeline = cppipe.Pipeline()
     pipeline.load(str(cppipe_path))
     modules = list(pipeline.modules())
+
+    # Exact CellProfiler 4.2.8 LoadData grouping (supports Plate, Plate+Well, arbitrary tags, or ungrouped)
+    group_tags: List[str] = []
+    for m in modules:
+        if not m.enabled:
+            continue
+        if m.module_name == "LoadData":
+            if bool(m.wants_images.value) and bool(m.wants_image_groupings.value):
+                group_tags = [str(t).strip() for t in m.metadata_fields.selections if str(t).strip()]
+            break
+
+    def _cp_meta_strings(vals: Sequence[str]) -> List[str]:
+        i32_min, i32_max = -(2**31), 2**31 - 1
+        col_t = "int"
+        for s in vals:
+            if len(s) > 1 and s[0] == "0" and s.isdigit():
+                lt = "str"
+            else:
+                try:
+                    iv = int(s)
+                    lt = "int" if i32_min <= iv <= i32_max else "str"
+                except ValueError:
+                    try:
+                        float(s)
+                        lt = "float"
+                    except ValueError:
+                        lt = "str"
+            if col_t == "int" or (col_t == "float" and lt != "int"):
+                col_t = lt
+            if col_t == "str":
+                break
+        if col_t == "int":
+            return [str(int(s)) for s in vals]
+        if col_t == "float":
+            return [str(float(s)) for s in vals]
+        return list(vals)
+
+    meta_cols = [c for c in rows[0].keys() if c.startswith("Metadata_")]
+    missing_group_cols = [f"Metadata_{t}" for t in group_tags if f"Metadata_{t}" not in rows[0]]
+    if missing_group_cols:
+        raise ValueError(
+            f"Illumination pipeline groups by {group_tags}, but LoadData CSV is missing {missing_group_cols}"
+        )
+    rendered_meta: Dict[str, List[str]] = {
+        mc: _cp_meta_strings([str(r.get(mc, "")) for r in rows]) for mc in meta_cols
+    }
+    group_buckets: Dict[Tuple[str, ...], List[int]] = {}
+    for r_idx in range(len(rows)):
+        g_key = tuple(rendered_meta[f"Metadata_{t}"][r_idx] for t in group_tags)
+        group_buckets.setdefault(g_key, []).append(r_idx)
+    illum_groups: List[Tuple[Tuple[str, ...], List[int]]] = [
+        (g_key, group_buckets[g_key]) for g_key in sorted(group_buckets.keys())
+    ]
 
     auto_channels = not channels or (len(channels) == 1 and channels[0].lower() == "auto")
     if auto_channels:
@@ -174,43 +222,58 @@ def run_illumination_mapreduce(
             raise ValueError(f"Could not resolve Resize->Calc->Resize chain for channel {ch} in {cppipe_path}")
         if mod_calc.intensity_choice.value != "Regular" or mod_down.spline_order() != 1 or mod_up.spline_order() != 1:
             raise ValueError(f"Unsupported illumination pipeline config for map-reduce on {ch}")
+        if mod_save is not None:
+            save_type = str(getattr(getattr(mod_save, "save_image_or_figure", None), "value", "Image"))
+            when_save = str(getattr(getattr(mod_save, "when_to_save", None), "value", "Last cycle"))
+            fn_method = str(getattr(getattr(mod_save, "file_name_method", None), "value", "Single name"))
+            if save_type == "Movie/Stack" or when_save != "Last cycle" or fn_method != "Single name":
+                raise ValueError(
+                    f"Unsupported illumination SaveImages mode for accelerated map-reduce on {ch} "
+                    f"(type={save_type!r}, when={when_save!r}, method={fn_method!r}); use --stock instead."
+                )
         chains[ch] = (mod_down, mod_calc, mod_up, mod_save)
 
-    # Pre-index per-plate single-valued Metadata_* tags for rendering templates & subfolders
-    plate_meta_by_pid: Dict[str, Dict[str, str]] = {}
-    meta_cols = [c for c in rows[0].keys() if c.startswith("Metadata_")]
-    for pid, idxs in plate_groups.items():
-        pm: Dict[str, str] = {"Plate": str(pid)}
+    def _group_meta_for_last_row(row_idx: int) -> Dict[str, str]:
+        gm: Dict[str, str] = {}
         for mc in meta_cols:
-            vals = [str(rows[i].get(mc, "")) for i in idxs if str(rows[i].get(mc, ""))]
-            uniq = list(dict.fromkeys(vals))
-            if len(uniq) == 1:
-                pm[mc[len("Metadata_") :]] = uniq[0]
-        plate_meta_by_pid[pid] = pm
+            gm[mc[len("Metadata_") :]] = rendered_meta[mc][row_idx]
+        if not gm.get("Plate"):
+            gm["Plate"] = "Plate"
+        return gm
 
-    def _render_illum_relpath(ch: str, pid: str, mod_save: Optional[object]) -> Path:
-        out_fname = f"{pid}_Illum{ch}.npy"
+    def _render_illum_relpath(ch: str, g_key: Tuple[str, ...], last_row_idx: int, mod_save: Optional[object]) -> Path:
+        gm = _group_meta_for_last_row(last_row_idx)
+        if mod_save is None:
+            pid = gm.get("Plate", "Plate") or "Plate"
+            suffix = "_".join(g_key) if len(g_key) > 1 else pid
+            return Path(f"{suffix}_Illum{ch}.npy")
+        ext = str(getattr(getattr(mod_save, "file_format", None), "value", "npy")).lower()
+        tmpl = str(getattr(getattr(mod_save, "single_file_name", None), "value", "")).strip()
+        rendered = tmpl
+        for tag, val in gm.items():
+            rendered = rendered.replace(f"\\g<{tag}>", val)
+        if not rendered or "\\g<" in rendered:
+            raise ValueError(
+                f"Unresolved metadata tag in illumination SaveImages filename {tmpl!r} for channel {ch}, "
+                f"group {g_key} (available tags: {sorted(gm.keys())})."
+            )
+        out_fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
         sub_dir = ""
-        pm = plate_meta_by_pid.get(pid, {"Plate": str(pid)})
-        if mod_save is not None and hasattr(mod_save, "single_file_name"):
-            tmpl = str(mod_save.single_file_name.value)
-            rendered = tmpl
-            for tag, val in pm.items():
-                rendered = rendered.replace(f"\\g<{tag}>", val)
-            if rendered and "\\g<" not in rendered:
-                ext = str(getattr(mod_save, "file_format", None).value if hasattr(mod_save, "file_format") else "npy").lower()
-                out_fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
-        if mod_save is not None and hasattr(mod_save, "pathname"):
+        if hasattr(mod_save, "pathname"):
             pn = mod_save.pathname
             if getattr(pn, "dir_choice", "") == "Default Output Folder sub-folder":
                 # Keep the backslash of a leading `\g<Tag>` (mirrors runner._clean_save_subdir)
                 raw_sub = str(getattr(pn, "custom_path", "")).strip("/").rstrip("\\")
                 while raw_sub.startswith("\\") and not raw_sub.startswith("\\g<"):
                     raw_sub = raw_sub[1:].lstrip("/")
-                for tag, val in pm.items():
+                for tag, val in gm.items():
                     raw_sub = raw_sub.replace(f"\\g<{tag}>", val)
-                if raw_sub and "\\g<" not in raw_sub:
-                    sub_dir = raw_sub
+                if "\\g<" in raw_sub:
+                    raise ValueError(
+                        f"Unresolved metadata tag in illumination SaveImages sub-folder {raw_sub!r} "
+                        f"for channel {ch}, group {g_key} (available tags: {sorted(gm.keys())})."
+                    )
+                sub_dir = raw_sub
         return (Path(sub_dir) / out_fname) if sub_dir else Path(out_fname)
 
     # Probe image dimensions from first FOV
@@ -279,13 +342,13 @@ def run_illumination_mapreduce(
         if total_count != n_total:
             raise RuntimeError(f"Expected {n_total} illumination FOVs processed, got {total_count}")
 
-        # Exact per-plate sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
-        written_rel_paths: Dict[str, Tuple[str, str]] = {}
+        # Exact per-group sequential float32 accumulation (matches CorrectIlluminationImageProvider.add_image bit-exact)
+        written_rel_paths: Dict[str, Tuple[Tuple[str, ...], str]] = {}
         for ch, (sh, sw), mm_path in ch_specs:
             _, mod_calc, mod_up, mod_save = chains[ch]
             tiles = np.memmap(mm_path, dtype=np.float32, mode="r", shape=(n_total, sh, sw))
             try:
-                for pid, row_idxs in plate_groups.items():
+                for g_key, row_idxs in illum_groups:
                     mask_count = np.int32(len(row_idxs))
                     img_sum = np.zeros((sh, sw), dtype=np.float32)
                     for idx in row_idxs:
@@ -304,15 +367,15 @@ def run_illumination_mapreduce(
                         int(np.round(float(scaled_img.pixel_data.shape[1]) * up_factor_x)),
                     )
                     upsampled = skimage.transform.resize(scaled_img.pixel_data, up_shape, order=1, mode="symmetric")
-                    rel_path = _render_illum_relpath(ch, pid, mod_save)
+                    rel_path = _render_illum_relpath(ch, g_key, row_idxs[-1], mod_save)
                     rel_key = rel_path.as_posix()
                     if rel_key in written_rel_paths:
-                        prev_pid, prev_ch = written_rel_paths[rel_key]
+                        prev_g, prev_ch = written_rel_paths[rel_key]
                         raise ValueError(
                             f"Illumination output filename collision on {rel_key!r} between "
-                            f"(plate={prev_pid}, channel={prev_ch}) and (plate={pid}, channel={ch})."
+                            f"(group={prev_g}, channel={prev_ch}) and (group={g_key}, channel={ch})."
                         )
-                    written_rel_paths[rel_key] = (pid, ch)
+                    written_rel_paths[rel_key] = (g_key, ch)
                     out_path = out_dir / rel_path
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     fmt = (

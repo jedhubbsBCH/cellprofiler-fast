@@ -1653,10 +1653,10 @@ def _loaddata_grouping_tags(cppipe_path: Path) -> List[str]:
     return []
 
 
-def _cp_metadata_strings(values: Sequence[Any]) -> List[str]:
-    """Render a LoadData metadata column the way CellProfiler 4.2.8 stores it and `str()`s it for grouping:
-    whole-column int32 -> int, else float -> float, else text; zero-padded digit strings stay text
-    (matching the zero-pad-preserving LoadData typing used by both stock and accelerated runs)."""
+def _cp_metadata_col_type_and_strings(values: Sequence[Any]) -> Tuple[str, List[str]]:
+    """Classify and render a LoadData metadata column the way CellProfiler 4.2.8 stores it and
+    `str()`s it for grouping: whole-column int32 -> int, else float -> float, else text;
+    zero-padded digit strings stay text (matching both stock and accelerated runs)."""
     i32 = (-(2**31), 2**31 - 1)
 
     def _ldtype(x: str) -> str:
@@ -1681,29 +1681,67 @@ def _cp_metadata_strings(values: Sequence[Any]) -> List[str]:
         if col_t == "str":
             break
     if col_t == "int":
-        return [str(int(s)) for s in svals]
+        return col_t, [str(int(s)) for s in svals]
     if col_t == "float":
-        return [str(float(s)) for s in svals]
-    return svals
+        return col_t, [str(float(s)) for s in svals]
+    return col_t, svals
+
+
+def _cp_metadata_strings(values: Sequence[Any]) -> List[str]:
+    """Render a LoadData metadata column the way CellProfiler 4.2.8 stores it and `str()`s it for grouping."""
+    _, rendered = _cp_metadata_col_type_and_strings(values)
+    return rendered
+
+
+def _cp_string_metadata_columns(load_data_df: pd.DataFrame) -> List[str]:
+    """Return all `Metadata_*` columns that should be read/written as UTF-8 strings (always including
+    `Metadata_Plate` and `Metadata_Well`, plus any metadata column whose CP 4.2.8 type is text such
+    as zero-padded `Metadata_Site` like `'01'`, `'03'`)."""
+    str_cols: List[str] = ["Metadata_Plate", "Metadata_Well"]
+    for col in load_data_df.columns:
+        if not col.startswith("Metadata_") or col in str_cols:
+            continue
+        col_t, _ = _cp_metadata_col_type_and_strings(load_data_df[col].tolist())
+        if col_t == "str":
+            str_cols.append(col)
+    return str_cols
+
+
+def _cp_group_rows(
+    load_data_df: pd.DataFrame,
+    group_tags: Sequence[str],
+    *,
+    strict: bool = True,
+) -> List[Tuple[Tuple[str, ...], List[int]]]:
+    """Group 0-based row indices of `load_data_df` using CellProfiler 4.2.8 `Measurements.get_groupings`
+    rules (string-tuple sorted group keys; empty `group_tags` -> single group of all rows)."""
+    n = len(load_data_df)
+    if n == 0:
+        return []
+    cols = [f"Metadata_{t}" for t in group_tags]
+    missing = [c for c in cols if c not in load_data_df.columns]
+    if missing:
+        if strict:
+            raise ValueError(
+                f"Pipeline groups by {list(group_tags)}, but LoadData CSV is missing column(s): {missing}"
+            )
+        return []
+    rendered = [_cp_metadata_strings(load_data_df[c].tolist()) for c in cols]
+    groups: Dict[Tuple[str, ...], List[int]] = {}
+    for i in range(n):
+        groups.setdefault(tuple(r[i] for r in rendered), []).append(i)
+    return [(key, groups[key]) for key in sorted(groups.keys())]
 
 
 def _cp_group_measurements(load_data_df: pd.DataFrame, group_tags: Sequence[str]) -> Dict[int, Tuple[int, int, int]]:
     """Reproduce CellProfiler 4.2.8 `Group_Number`/`Group_Index`/`Group_Length` for a single run over the
     full LoadData table (global `ImageNumber` = row index + 1). Groups are ordered by the sorted tuple of
     `str()` metadata values (`Measurements.get_groupings`); images within a group keep `ImageNumber` order."""
-    n = len(load_data_df)
-    cols = [f"Metadata_{t}" for t in group_tags]
-    if any(c not in load_data_df.columns for c in cols):
-        return {}
-    rendered = [_cp_metadata_strings(load_data_df[c].tolist()) for c in cols]
-    groups: Dict[Tuple[str, ...], List[int]] = {}
-    for i in range(n):
-        groups.setdefault(tuple(r[i] for r in rendered), []).append(i + 1)
+    grouped = _cp_group_rows(load_data_df, group_tags, strict=False)
     out: Dict[int, Tuple[int, int, int]] = {}
-    for g_num, key in enumerate(sorted(groups.keys()), start=1):
-        members = groups[key]
-        for g_idx, img in enumerate(members, start=1):
-            out[img] = (g_num, g_idx, len(members))
+    for g_num, (_key, row_idxs) in enumerate(grouped, start=1):
+        for g_idx, r_idx in enumerate(row_idxs, start=1):
+            out[r_idx + 1] = (g_num, g_idx, len(row_idxs))
     return out
 
 
@@ -1716,6 +1754,7 @@ def _merge_single_table_worker(
         Dict[int, str],
         Tuple[Optional[str], Optional[str], str, str],
         Dict[int, Tuple[int, int, int]],
+        List[str],
     ]
 ) -> Dict[str, Any]:
     (
@@ -1726,10 +1765,11 @@ def _merge_single_table_worker(
         global_plate_by_img,
         path_rewrite,
         group_by_img,
+        string_meta_cols,
     ) = args
     out_dir = Path(out_dir_s)
     csv_conv = pacsv.ConvertOptions(
-        column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
+        column_types={c: pa.string() for c in string_meta_cols}
     )
     dfs: List[pd.DataFrame] = []
     for shard_csv_s, local_to_global in shard_entries:
@@ -1827,6 +1867,7 @@ def merge_shard_csvs(
     fn_cols = sorted(c for c in load_data_df.columns if c.startswith("FileName_"))
     meta_cols = [c for c in ("Metadata_Plate", "Metadata_Well", "Metadata_Site") if c in load_data_df.columns]
 
+    string_meta_cols = _cp_string_metadata_columns(load_data_df)
     shard_maps: Dict[str, Dict[int, int]] = {}
     if explicit_shard_maps is not None:
         shard_maps = dict(explicit_shard_maps)
@@ -1839,7 +1880,7 @@ def merge_shard_csvs(
         shared_meta = [c for c in meta_cols if c in sample_cols]
 
         csv_conv = pacsv.ConvertOptions(
-            column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
+            column_types={c: pa.string() for c in string_meta_cols}
         )
         shard_dfs: List[Tuple[str, pd.DataFrame]] = []
         for sd in shard_dirs:
@@ -1905,6 +1946,7 @@ def merge_shard_csvs(
             global_plate_by_img,
             path_rewrite,
             group_by_img,
+            string_meta_cols,
         )
         for tbl_name in all_tables
     ]
@@ -1918,6 +1960,42 @@ def merge_shard_csvs(
             return list(pool.map(_merge_single_table_worker, merge_tasks))
     with cf.ThreadPoolExecutor(max_workers=max_w) as tpool:
         return list(tpool.map(_merge_single_table_worker, merge_tasks))
+
+
+def _rewrite_unmerged_shard_paths(
+    stage_dir: Path,
+    shard_dst: Path,
+    string_meta_cols: Sequence[str],
+) -> None:
+    """Rewrite recorded `PathName_*`/`URL_*` references inside unmerged `--no-merge` shard CSVs from
+    deleted staging directories to the moved shard folder `shard_dst`."""
+    path_pat, url_pat, dst_path_s, dst_url_s = _build_stage_path_rewrites(stage_dir, shard_dst)
+    if not path_pat or not url_pat:
+        return
+    path_re = re.compile(path_pat)
+    url_re = re.compile(url_pat)
+    csv_conv = pacsv.ConvertOptions(column_types={c: pa.string() for c in string_meta_cols})
+    for csv_fp in sorted(shard_dst.glob("*.csv")):
+        if not csv_fp.is_file() or csv_fp.stat().st_size == 0 or csv_fp.name.endswith("Experiment.csv"):
+            continue
+        df = pacsv.read_csv(str(csv_fp), convert_options=csv_conv).to_pandas()
+        if df.empty:
+            continue
+        changed = False
+        for col in df.columns:
+            if col.startswith("PathName_"):
+                new_col = df[col].map(lambda v: path_re.sub(lambda _m: dst_path_s, v) if isinstance(v, str) else v)
+                if not new_col.equals(df[col]):
+                    df[col] = new_col
+                    changed = True
+            elif col.startswith("URL_"):
+                new_col = df[col].map(lambda v: url_re.sub(lambda _m: dst_url_s, v) if isinstance(v, str) else v)
+                if not new_col.equals(df[col]):
+                    df[col] = new_col
+                    changed = True
+        if changed:
+            pa_tbl = pa.Table.from_pandas(df, preserve_index=False)
+            pacsv.write_csv(pa_tbl, str(csv_fp))
 
 
 def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) -> List[str]:
@@ -1968,8 +2046,8 @@ def _inspect_illum_cppipe_contract(
     *,
     accelerated: bool = True,
 ) -> Dict[str, Any]:
-    """Parse illumination `.cppipe` contract: plates, channels, expected filenames, per-channel maps,
-    and `SaveImages` format/bit-depth metadata.
+    """Parse illumination `.cppipe` contract: LoadData grouping, plates, channels, expected per-group
+    filenames, per-row channel maps, and `SaveImages` format/bit-depth metadata.
     """
     if "Metadata_Plate" in ld_df.columns:
         unique_plates = [str(p).strip() or "Plate" for p in dict.fromkeys(ld_df["Metadata_Plate"].tolist())]
@@ -1984,7 +2062,7 @@ def _inspect_illum_cppipe_contract(
 
     raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
     _, modules = _split_cppipe_modules(raw_text)
-    groups_by_plate = False
+    group_tags = _loaddata_grouping_tags(cppipe_path)
 
     # Track image-to-channel lineage across Resize, CorrectIlluminationCalculate, and intermediate transforms
     img_to_channel: Dict[str, str] = {}
@@ -1994,8 +2072,8 @@ def _inspect_illum_cppipe_contract(
             img_to_channel[img_nm] = img_nm[len("Orig") :] if img_nm.startswith("Orig") else img_nm
 
     calc_channels: List[str] = []
-    # (linked_ch, method, sfn, ext, bit_depth, sub_dir)
-    save_specs: List[Tuple[Optional[str], str, str, str, str, str]] = []
+    # (linked_ch, method, sfn, ext, bit_depth, sub_dir, when_save, save_type)
+    save_specs: List[Tuple[Optional[str], str, str, str, str, str, str, str]] = []
     save_tmpl: Dict[str, Tuple[str, str, str]] = {}  # ch -> (sfn, ext, sub_dir)
     save_formats: Dict[str, Tuple[str, str]] = {}  # ch_or_img -> (ext, bit_depth)
 
@@ -2011,12 +2089,7 @@ def _inspect_illum_cppipe_contract(
             if ":" in ln:
                 k, v = ln.split(":", 1)
                 kv[k.strip()] = decode_cp3_value(v.strip()).strip()
-        if mname == "LoadData":
-            wants_grp = kv.get("Group images by metadata?", "No").lower() == "yes"
-            tags = {t.strip() for t in kv.get("Select metadata tags for grouping", "").split(",") if t.strip()}
-            if wants_grp and "Plate" in tags:
-                groups_by_plate = True
-        elif mname == "Resize":
+        if mname == "Resize":
             inp = kv.get("Select the input image", "")
             out = kv.get("Name the output image", "")
             if out:
@@ -2035,6 +2108,8 @@ def _inspect_illum_cppipe_contract(
                     img_to_channel[out] = ch
         elif mname == "SaveImages":
             inp = kv.get("Select the image to save", "")
+            save_type = kv.get("Select the type of image to save", "Image")
+            when_save = kv.get("When to save", "Every cycle")
             method = kv.get("Select method for constructing file names", "Single name")
             sfn = kv.get("Enter single file name", "")
             ext = kv.get("Saved file format", "npy").lower()
@@ -2044,7 +2119,7 @@ def _inspect_illum_cppipe_contract(
             if out_loc.startswith("Default Output Folder sub-folder|"):
                 sub_dir = _clean_save_subdir(out_loc.split("|", 1)[1])
             ch = img_to_channel.get(inp)
-            save_specs.append((ch, method, sfn, ext, bit_depth, sub_dir))
+            save_specs.append((ch, method, sfn, ext, bit_depth, sub_dir, when_save, save_type))
             save_formats[ch or inp or f"save_{len(save_specs)}"] = (ext, bit_depth)
             if ch and method == "Single name" and sfn:
                 save_tmpl[ch] = (sfn, ext, sub_dir)
@@ -2054,17 +2129,28 @@ def _inspect_illum_cppipe_contract(
             if inp in img_to_channel and out:
                 img_to_channel[out] = img_to_channel[inp]
 
-    if len(unique_plates) > 1 and not groups_by_plate:
+    if len(unique_plates) > 1 and "Plate" not in group_tags:
         raise ValueError(
             f"Multi-plate illumination LoadData ({unique_plates}) requires `Group images by metadata?: Yes` "
             f"with `Plate` in `Select metadata tags for grouping` in {Path(cppipe_path).name}, "
             "or separate per-plate LoadData CSVs."
         )
 
+    if accelerated:
+        for ch, method, _sfn, _ext, _bd, _sub, when_save, save_type in save_specs:
+            if save_type == "Movie/Stack" or when_save != "Last cycle" or method != "Single name":
+                raise ValueError(
+                    f"Unsupported illumination SaveImages mode in {Path(cppipe_path).name} for accelerated "
+                    f"map-reduce (channel={ch or '?'}, type={save_type!r}, when={when_save!r}, method={method!r}). "
+                    "Pass `--stock` (`accelerated=False`) for non-standard SaveImages modes."
+                )
+
+    illum_groups = _cp_group_rows(ld_df, group_tags, strict=True)
+
     if explicit_channels:
         resolved_channels = ch_tokens
     else:
-        saved_chs = [ch for ch, _, _, _, _, _ in save_specs if ch]
+        saved_chs = [ch for ch, *_rest in save_specs if ch]
         if saved_chs:
             resolved_channels = list(dict.fromkeys(saved_chs))
         elif calc_channels:
@@ -2078,76 +2164,103 @@ def _inspect_illum_cppipe_contract(
     if not resolved_channels:
         raise ValueError("Could not infer illumination channels from pipeline or LoadData.")
 
-    # Pre-index per-plate unique metadata tags for rendering non-Plate tags like \g<Batch>
-    plate_meta_by_pid: Dict[str, Dict[str, str]] = {}
     meta_cols = [c for c in ld_df.columns if c.startswith("Metadata_")]
-    if "Metadata_Plate" in ld_df.columns:
-        for pid in unique_plates:
-            sub = ld_df[ld_df["Metadata_Plate"] == pid]
-            pm: Dict[str, str] = {"Plate": str(pid)}
-            for mc in meta_cols:
-                vals = [str(v) for v in dict.fromkeys(sub[mc].tolist()) if str(v)]
-                if len(vals) == 1:
-                    pm[mc[len("Metadata_") :]] = vals[0]
-            plate_meta_by_pid[pid] = pm
-    else:
-        plate_meta_by_pid[unique_plates[0]] = {"Plate": str(unique_plates[0])}
+    rendered_meta: Dict[str, List[str]] = {
+        mc: _cp_metadata_strings(ld_df[mc].tolist()) for mc in meta_cols
+    }
 
-    def _render_save_filename(tmpl: str, ext: str, pid: str, sub_dir: str = "") -> Optional[str]:
+    def _group_meta_for_row(row_idx: int) -> Dict[str, str]:
+        gm = {mc[len("Metadata_") :]: rendered_meta[mc][row_idx] for mc in meta_cols}
+        if not gm.get("Plate"):
+            gm["Plate"] = "Plate"
+        return gm
+
+    def _render_save_filename(
+        tmpl: str,
+        ext: str,
+        gm: Dict[str, str],
+        sub_dir: str,
+        g_key: Tuple[str, ...],
+        ch_label: str,
+        *,
+        strict: bool,
+    ) -> Optional[str]:
         rendered = tmpl
         rendered_sub = sub_dir
-        for tag, val in plate_meta_by_pid.get(pid, {"Plate": str(pid)}).items():
+        for tag, val in gm.items():
             rendered = rendered.replace(f"\\g<{tag}>", val)
             if rendered_sub:
                 rendered_sub = rendered_sub.replace(f"\\g<{tag}>", val)
         if not rendered or "\\g<" in rendered or "\\g<" in rendered_sub:
+            if strict:
+                raise ValueError(
+                    f"Unresolved metadata tag in illumination SaveImages path {tmpl!r} "
+                    f"(sub-folder={sub_dir!r}) for channel {ch_label}, group {g_key} "
+                    f"(available tags: {sorted(gm.keys())})."
+                )
             return None
         fname = rendered if rendered.endswith(f".{ext}") else f"{rendered}.{ext}"
         return f"{rendered_sub}/{fname}" if rendered_sub else fname
 
     expected: List[str] = []
+    expected_by_row_channel: List[Dict[str, str]] = [{} for _ in range(len(ld_df))]
     expected_by_plate_channel: Dict[str, Dict[str, str]] = {pid: {} for pid in unique_plates}
-    seen_expected_paths: Dict[str, Tuple[str, str]] = {}
+    seen_expected_paths: Dict[str, Tuple[Tuple[str, ...], str]] = {}
+
     if not accelerated and save_specs:
-        # Stock CP executes every enabled SaveImages step in the pipeline regardless of extra CSV columns
-        for pid in unique_plates:
-            for ch, method, sfn, ext, _bit_depth, sub_dir in save_specs:
+        # Stock CP executes every enabled SaveImages step once per group (on Last cycle)
+        for g_key, row_idxs in illum_groups:
+            gm = _group_meta_for_row(row_idxs[-1])
+            pid = gm["Plate"]
+            for ch, method, sfn, ext, _bit_depth, sub_dir, _when, _stype in save_specs:
                 if method == "Single name" and sfn:
-                    fn = _render_save_filename(sfn, ext, pid, sub_dir=sub_dir)
+                    fn = _render_save_filename(sfn, ext, gm, sub_dir, g_key, ch or "?", strict=False)
                     if fn is not None:
                         if fn in seen_expected_paths:
-                            p_pid, p_ch = seen_expected_paths[fn]
+                            p_g, p_ch = seen_expected_paths[fn]
                             raise ValueError(
                                 f"Illumination SaveImages collision on {fn!r} between "
-                                f"(plate={p_pid}, channel={p_ch}) and (plate={pid}, channel={ch or '?'})"
+                                f"(group={p_g}, channel={p_ch}) and (group={g_key}, channel={ch or '?'})"
                             )
-                        seen_expected_paths[fn] = (pid, ch or "?")
+                        seen_expected_paths[fn] = (g_key, ch or "?")
                         expected.append(fn)
                         if ch:
-                            expected_by_plate_channel[pid][ch] = fn
+                            for r_i in row_idxs:
+                                expected_by_row_channel[r_i][ch] = fn
+                            expected_by_plate_channel.setdefault(pid, {})[ch] = fn
     else:
-        for pid in unique_plates:
+        for g_key, row_idxs in illum_groups:
+            gm = _group_meta_for_row(row_idxs[-1])
+            pid = gm["Plate"]
             for ch in resolved_channels:
-                fname = f"{pid}_Illum{ch}.npy"
                 if ch in save_tmpl:
                     tmpl, ext, sub_dir = save_tmpl[ch]
-                    fn = _render_save_filename(tmpl, ext, pid, sub_dir=sub_dir)
-                    if fn is not None:
-                        fname = fn
+                    fn = _render_save_filename(tmpl, ext, gm, sub_dir, g_key, ch, strict=True)
+                    assert fn is not None
+                    fname = fn
+                else:
+                    suffix = "_".join(g_key) if len(g_key) > 1 else pid
+                    fname = f"{suffix}_Illum{ch}.npy"
                 if fname in seen_expected_paths:
-                    p_pid, p_ch = seen_expected_paths[fname]
+                    p_g, p_ch = seen_expected_paths[fname]
                     raise ValueError(
                         f"Illumination SaveImages collision on {fname!r} between "
-                        f"(plate={p_pid}, channel={p_ch}) and (plate={pid}, channel={ch})"
+                        f"(group={p_g}, channel={p_ch}) and (group={g_key}, channel={ch})"
                     )
-                seen_expected_paths[fname] = (pid, ch)
+                seen_expected_paths[fname] = (g_key, ch)
                 expected.append(fname)
-                expected_by_plate_channel[pid][ch] = fname
+                for r_i in row_idxs:
+                    expected_by_row_channel[r_i][ch] = fname
+                expected_by_plate_channel.setdefault(pid, {})[ch] = fname
+
     return {
+        "group_tags": group_tags,
+        "n_groups": len(illum_groups),
         "unique_plates": unique_plates,
         "resolved_channels": resolved_channels,
         "expected_filenames": expected,
         "expected_by_plate_channel": expected_by_plate_channel,
+        "expected_by_row_channel": expected_by_row_channel,
         "save_formats": save_formats,
     }
 
@@ -2234,6 +2347,7 @@ def run_illumination(
     resolved_channels: List[str] = contract["resolved_channels"]
     expected_filenames: List[str] = contract["expected_filenames"]
     expected_by_plate_channel: Dict[str, Dict[str, str]] = contract["expected_by_plate_channel"]
+    expected_by_row_channel: List[Dict[str, str]] = contract["expected_by_row_channel"]
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
     w_px, h_px = _probe_image_dims_from_load_data(ld_df)
@@ -2343,17 +2457,24 @@ def run_illumination(
             outputs_by_plate_channel[pid] = {
                 ch: fn for ch, fn in ch_map.items() if fn in written_set
             }
+        outputs_by_row_channel: List[Dict[str, str]] = [
+            {ch: fn for ch, fn in r_map.items() if fn in written_set}
+            for r_map in expected_by_row_channel
+        ]
 
         wall_sec = round(time.perf_counter() - t0, 3)
         return {
             "n_fovs": int(len(ld_df)),
             "plates": unique_plates,
-            "workers": int(eff_workers),
+            "group_tags": list(contract["group_tags"]),
+            "n_groups": int(contract["n_groups"]),
+            "workers": 1 if not accelerated else int(eff_workers),
             "accelerated": bool(accelerated),
             "container_backend": kind,
             "wall_seconds": wall_sec,
             "outputs": sorted(written_names),
             "outputs_by_plate_channel": outputs_by_plate_channel,
+            "outputs_by_row_channel": outputs_by_row_channel,
         }
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -2615,6 +2736,7 @@ def run_analysis(
             shard_dirs = [stage_dir / s for s in summary["shards"]]
             fallback_warnings = list(summary.get("fallback_warnings", []))
             in_container_wall_sec = float(summary["wall_seconds"])
+            executed_workers = int(eff_workers)
             cp_wall_sec = round(time.perf_counter() - t_cp0, 3)
         else:
             in_container_wall_sec = None
@@ -2666,6 +2788,7 @@ def run_analysis(
                 for fut in cf.as_completed(futs):
                     fut.result()
             shard_dirs = [t[1] for t in shard_tasks]
+            executed_workers = len(shard_tasks)
             cp_wall_sec = round(time.perf_counter() - t_cp0, 3)
 
         t_merge0 = time.perf_counter()
@@ -2689,8 +2812,16 @@ def run_analysis(
             if shards_dst.exists():
                 shutil.rmtree(shards_dst)
             shards_dst.mkdir(parents=True, exist_ok=True)
+            string_meta_cols = _cp_string_metadata_columns(ld_df)
             for sd in shard_dirs:
-                shutil.move(str(sd), str(shards_dst / sd.name))
+                dst_sd = shards_dst / sd.name
+                shutil.move(str(sd), str(dst_sd))
+                _rewrite_unmerged_shard_paths(stage_dir, dst_sd, string_meta_cols)
+                for fp in sorted(p for p in dst_sd.rglob("*") if p.is_file()):
+                    if fp.parent == dst_sd and fp.suffix.lower() == ".csv":
+                        continue
+                    exported_files.append(fp.relative_to(output_dir).as_posix())
+            exported_files.sort()
         merge_wall_sec = round(time.perf_counter() - t_merge0, 3)
         telemetry = recorder.stop_and_summarize()
         total_wall_sec = round(time.perf_counter() - t_total0, 3)
@@ -2701,7 +2832,7 @@ def run_analysis(
             "accelerated": bool(accelerated),
             "backend": "stock-cp428" if not accelerated else eff_gpu,
             "n_fovs": int(n_fovs),
-            "n_workers": int(eff_workers),
+            "n_workers": int(executed_workers),
             "image_size": [int(w_px), int(h_px)],
             "staging_mode": staging_mode,
             "analysis_wall_seconds": cp_wall_sec,
@@ -2855,21 +2986,33 @@ def run_plate(
     )
 
     generated_rel_set = set(illum_res.get("outputs", []))
+    by_row = illum_res.get("outputs_by_row_channel", [])
     by_plate = illum_res.get("outputs_by_plate_channel", {})
     by_channel = dict(by_plate.get(resolved_plate, {}))
     illum_files_by_role: Dict[str, Path] = {}
     generated_abs_paths: Set[Path] = set()
-    for ch, rel_fn in by_channel.items():
+    validated_cache: Dict[str, Path] = {}
+
+    def _validate_rel(ch: str, rel_fn: str) -> Path:
         if rel_fn not in generated_rel_set:
             raise RuntimeError(
                 f"Illumination channel {ch} expected {rel_fn!r}, which was not written in this run ({sorted(generated_rel_set)})."
             )
-        abs_fp = (illum_dir / rel_fn).resolve()
-        _validate_illumination_file_for_analysis(abs_fp)
-        illum_files_by_role[ch] = abs_fp
-        generated_abs_paths.add(abs_fp)
+        if rel_fn not in validated_cache:
+            abs_fp = (illum_dir / rel_fn).resolve()
+            _validate_illumination_file_for_analysis(abs_fp)
+            validated_cache[rel_fn] = abs_fp
+            generated_abs_paths.add(abs_fp)
+        return validated_cache[rel_fn]
 
-    if not illum_files_by_role:
+    for ch, rel_fn in by_channel.items():
+        illum_files_by_role[ch] = _validate_rel(ch, rel_fn)
+    if by_row:
+        for row_map in by_row:
+            for ch, rel_fn in row_map.items():
+                _validate_rel(ch, rel_fn)
+
+    if not generated_abs_paths:
         raise ValueError(
             f"Illumination step for plate {resolved_plate} produced no channel-mapped outputs usable by analysis "
             f"(outputs={illum_res.get('outputs', [])})."
@@ -2888,6 +3031,26 @@ def run_plate(
     )
     assert analysis_csv is not None
     analysis_df = _read_load_data_csv(analysis_csv)
+    if by_row and len(by_row) == len(analysis_df):
+        from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE
+
+        per_row_updated = False
+        for r_idx, row_map in enumerate(by_row):
+            for ch, rel_fn in row_map.items():
+                abs_fp = validated_cache[rel_fn]
+                cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(ch, ch) if is_jump_preset else ch
+                pcol = f"PathName_Illum{cp_role}"
+                fcol = f"FileName_Illum{cp_role}"
+                if pcol not in analysis_df.columns:
+                    analysis_df[pcol] = ""
+                if fcol not in analysis_df.columns:
+                    analysis_df[fcol] = ""
+                if analysis_df.at[r_idx, pcol] != str(abs_fp.parent) or analysis_df.at[r_idx, fcol] != abs_fp.name:
+                    analysis_df.at[r_idx, pcol] = str(abs_fp.parent)
+                    analysis_df.at[r_idx, fcol] = abs_fp.name
+                    per_row_updated = True
+        if per_row_updated:
+            analysis_df.to_csv(analysis_csv, index=False)
     for col in analysis_df.columns:
         if col.startswith("FileName_Illum"):
             pcol = "PathName_" + col[len("FileName_") :]

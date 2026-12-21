@@ -299,3 +299,113 @@ print("MIQ_EXACT_OK", len(a), "measurements,", n_cases, "haralick cases")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "MIQ_EXACT_OK" in proc.stdout
+
+
+def test_object_relations_and_watershed_exact_in_container() -> None:
+    """Object bookkeeping (parent/child histograms, centers of mass, location measurements) and the C replica of
+    scikit-image 0.18's watershed must match CellProfiler / scikit-image bit for bit, including tie-heavy inputs
+    (equal-valued markers, quantized images) and fallback cases (overlapping ijv, uint16 labels)."""
+    so_path = ensure_cp_accel_so()
+    assert so_path.is_file() and c99_source_hash() in so_path.name
+    script = r"""
+import numpy as np, warnings, types
+warnings.simplefilter("ignore")
+import scipy.ndimage as ndi
+import cellprofiler_core.preferences as cpprefs
+cpprefs.set_headless()
+import cellprofiler_core.object as cpo
+import cellprofiler_core.utilities.core.module.identify as idm
+from cellprofiler_core.measurement import Measurements
+import skimage.segmentation._watershed as wsmod
+O = dict(h_ijv=cpo.Objects.histogram_from_ijv, h_lab=cpo.Objects.histogram_from_labels,
+         com=cpo.Objects.center_of_mass, loc=idm.add_object_location_measurements)
+orig_cy = wsmod._watershed_cy
+from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_object_relations, _patch_skimage_watershed
+lib = load_cp_kernels()
+_patch_object_relations(lib)
+_patch_skimage_watershed(lib)
+fast_cy = wsmod._watershed_cy
+assert fast_cy is not orig_cy
+F = dict(h_ijv=cpo.Objects.histogram_from_ijv, h_lab=cpo.Objects.histogram_from_labels,
+         com=cpo.Objects.center_of_mass, loc=idm.add_object_location_measurements)
+import cellprofiler.modules.identifytertiaryobjects as ito
+assert ito.add_object_location_measurements is F["loc"]
+
+def same(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+def blobs(h, w, thr, dtype, seed):
+    r = np.random.default_rng(seed)
+    lab, _ = ndi.label(ndi.gaussian_filter(r.random((h, w)), 3) > thr)
+    return lab.astype(dtype)
+
+n = 0
+cases = []
+for s in range(15):
+    h, w = [(400, 380), (300, 257), (64, 64), (17, 300), (5, 5)][s % 5]
+    par = blobs(h, w, 0.53, np.int32 if s % 2 else np.int64, s)
+    chi = ndi.grey_dilation(par, size=(5, 5)) if s % 3 else blobs(h, w, 0.5, par.dtype, s + 100)
+    if s % 4 == 0 and par.max() > 3:
+        par = np.where(par == 2, 0, par)
+    cases.append((par, chi))
+cases.append((np.ones((50, 50), np.int32), blobs(50, 50, 0.5, np.int32, 7)))
+cases.append((blobs(100, 120, 0.52, np.uint16, 9), blobs(100, 120, 0.5, np.uint16, 10)))
+for par, chi in cases:
+    po, co = cpo.Objects(), cpo.Objects()
+    po.segmented = par
+    co.segmented = chi
+    for k, args in (("h_ijv", (po.ijv, co.ijv)), ("h_lab", (par, chi)), ("h_lab", (par, chi[:-2, 1:]))):
+        assert same(O[k](*args), F[k](*args)), (k, par.shape, par.dtype)
+        n += 1
+    for obj in (po, co):
+        if obj.segmented.max():
+            assert same(O["com"](obj), F["com"](obj)), ("com", par.shape)
+            n += 1
+    for oc in (None, int(par.max()), int(par.max()) + 3):
+        m1, m2 = Measurements(), Measurements()
+        O["loc"](m1, "X", par, oc)
+        F["loc"](m2, "X", par, oc)
+        f1, f2 = sorted(m1.get_feature_names("X")), sorted(m2.get_feature_names("X"))
+        assert f1 == f2 and all(same(m1.get_measurement("X", f, 1), m2.get_measurement("X", f, 1)) for f in f1)
+        n += 1
+ijv_p = np.array([[1, 1, 1], [1, 1, 2], [2, 2, 2], [3, 3, 1]])
+ijv_c = np.array([[1, 1, 1], [2, 2, 1], [3, 3, 2], [3, 3, 3]])
+assert same(O["h_ijv"](ijv_p, ijv_c), F["h_ijv"](ijv_p, ijv_c))
+
+rng = np.random.default_rng(3)
+nw = 0
+for s in range(40):
+    h, w = [(64, 64), (97, 131), (300, 300), (16, 400)][s % 4]
+    img = rng.integers(0, [2, 4, 16, 65536][s % 4], (h, w)) / 7.0
+    if s % 5 == 0:
+        img[:] = 0.5
+    markers = np.zeros((h, w), np.int32)
+    k = [3, 20, 200, 1000][s % 4]
+    markers[rng.integers(0, h, k), rng.integers(0, w, k)] = rng.integers(1, 40, k)
+    if s % 3 == 0:
+        markers[h // 3 : h // 3 + 5, w // 4 : w // 4 + 7] = 7
+    mask = rng.random((h, w)) > [0.0, 0.2, 0.5][s % 3]
+    for conn in (np.ones((3, 3), bool), 1):
+        wsmod._watershed_cy = orig_cy
+        r1 = wsmod.watershed(img, markers, connectivity=conn, mask=mask if s % 2 else None)
+        wsmod._watershed_cy = fast_cy
+        r2 = wsmod.watershed(img, markers, connectivity=conn, mask=mask if s % 2 else None)
+        assert r1.dtype == r2.dtype and np.array_equal(r1, r2), (s, conn)
+        nw += 1
+print("OBJ_WS_EXACT_OK", n, "object cases,", nw, "watershed cases")
+"""
+    cmd = [
+        "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
+        "-e", "HOME=/tmp",
+        "-e", "MPLCONFIGDIR=/tmp/mpl",
+        "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
+        "-e", "PYTHONHASHSEED=0",
+        "-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro",
+        "--entrypoint", "/opt/venv/bin/python3",
+        CP_DOCKER_IMAGE,
+        "-c", script,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OBJ_WS_EXACT_OK" in proc.stdout

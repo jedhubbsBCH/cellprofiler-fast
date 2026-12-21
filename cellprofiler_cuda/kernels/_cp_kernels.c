@@ -4724,3 +4724,139 @@ int median_f32_exact(const float *x, int64_t n, float *out) {
     *out = m;
     return 0;
 }
+
+/* --------------------------------------------------------------------------
+ * 13. Object bookkeeping: per-label pixel counts and integer coordinate sums of a 2-D label image.
+ *     scipy.ndimage.center_of_mass(ones, labels, index) sums integer-valued doubles, which is exact in
+ *     any order below 2^53, so (double)sum / (double)count reproduces it bit for bit.
+ *     Labels must lie in [0, nlab); returns -1 otherwise (caller falls back to SciPy).
+ * -------------------------------------------------------------------------- */
+#define LABEL_COM_BODY                                                         \
+    for (int64_t k = 0; k < nlab; ++k) { cnt[k] = 0; si[k] = 0; sj[k] = 0; } \
+    for (int32_t i = 0; i < H; ++i) {                                          \
+        const int64_t off = (int64_t)i * W;                                    \
+        for (int32_t j = 0; j < W; ++j) {                                      \
+            const int64_t l = (int64_t)labels[off + j];                        \
+            if (l < 0 || l >= nlab) return -1;                                 \
+            cnt[l] += 1; si[l] += i; sj[l] += j;                               \
+        }                                                                      \
+    }                                                                          \
+    return 0;
+int label_com_2d_i32(const int32_t *labels, int32_t H, int32_t W, int64_t nlab, int64_t *cnt, int64_t *si, int64_t *sj) {
+    LABEL_COM_BODY
+}
+int label_com_2d_i64(const int64_t *labels, int32_t H, int32_t W, int64_t nlab, int64_t *cnt, int64_t *si, int64_t *sj) {
+    LABEL_COM_BODY
+}
+#undef LABEL_COM_BODY
+
+/* --------------------------------------------------------------------------
+ * 14. scikit-image 0.18 watershed_raveled (compactness == 0, no watershed lines), replicated exactly.
+ *
+ *  Same binary heap as skimage's heap_general.pxi / heap_watershed.pxi: items ordered by
+ *  (value, age) with `smaller(a, b) = a.value != b.value ? a.value < b.value : a.age < b.age`; push sifts
+ *  up while strictly smaller than the parent; pop moves the last item to the root and sifts down, preferring
+ *  the left child, then the right child only if strictly smaller than the current smallest. Markers are
+ *  pushed in marker_locations order with age 0 (so ties among equal-valued markers are resolved by this exact
+ *  heap mechanics); every other push gets a fresh age. Pixels are labeled when pushed.
+ *  Items are moved instead of pointer-swapped, which yields the same positions after every operation.
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    double value;
+    int64_t age;
+    int64_t index;
+    int64_t source;
+} ws_item;
+
+static inline int ws_smaller(const ws_item *a, const ws_item *b) {
+    if (a->value != b->value) return a->value < b->value;
+    return a->age < b->age;
+}
+
+typedef struct {
+    ws_item *data;
+    int64_t items, space;
+} ws_heap;
+
+static int ws_push(ws_heap *h, const ws_item *e) {
+    if (h->items == h->space) {
+        int64_t ns = h->space * 2;
+        ws_item *nd = (ws_item *)realloc(h->data, (size_t)ns * sizeof(ws_item));
+        if (!nd) return -1;
+        h->data = nd;
+        h->space = ns;
+    }
+    int64_t child = h->items++;
+    ws_item *d = h->data;
+    while (child > 0) {
+        int64_t parent = (child + 1) / 2 - 1;
+        if (ws_smaller(e, &d[parent])) {
+            d[child] = d[parent];
+            child = parent;
+        } else {
+            break;
+        }
+    }
+    d[child] = *e;
+    return 0;
+}
+
+static void ws_pop(ws_heap *h, ws_item *dest) {
+    ws_item *d = h->data;
+    *dest = d[0];
+    h->items -= 1;
+    if (h->items == 0) return;
+    const ws_item last = d[h->items];
+    const int64_t n = h->items;
+    int64_t i = 0;
+    for (;;) {
+        int64_t l = 2 * i + 1, r = 2 * i + 2;
+        if (l >= n) break;
+        const ws_item *smallest = &last;
+        int64_t si = i;
+        if (ws_smaller(&d[l], smallest)) { smallest = &d[l]; si = l; }
+        if (r < n && ws_smaller(&d[r], smallest)) { smallest = &d[r]; si = r; }
+        if (si == i) break;
+        d[i] = d[si];
+        i = si;
+    }
+    d[i] = last;
+}
+
+int watershed_raveled_exact(
+    const double *image, const int64_t *marker_locations, int64_t n_markers,
+    const int64_t *structure, int64_t nneighbors, const uint8_t *mask, int32_t *output
+) {
+    ws_heap h;
+    h.space = 1000;
+    h.items = 0;
+    h.data = (ws_item *)malloc((size_t)h.space * sizeof(ws_item));
+    if (!h.data) return -1;
+    ws_item elem, ne;
+    for (int64_t k = 0; k < n_markers; ++k) {
+        int64_t index = marker_locations[k];
+        elem.value = image[index];
+        elem.age = 0;
+        elem.index = index;
+        elem.source = index;
+        if (ws_push(&h, &elem) != 0) { free(h.data); return -1; }
+    }
+    int64_t age = 1;
+    while (h.items > 0) {
+        ws_pop(&h, &elem);
+        for (int64_t k = 0; k < nneighbors; ++k) {
+            int64_t nidx = structure[k] + elem.index;
+            if (!mask[nidx]) continue;
+            if (output[nidx]) continue;
+            age += 1;
+            output[nidx] = output[elem.index];
+            ne.value = image[nidx];
+            ne.age = age;
+            ne.index = nidx;
+            ne.source = elem.source;
+            if (ws_push(&h, &ne) != 0) { free(h.data); return -1; }
+        }
+    }
+    free(h.data);
+    return 0;
+}

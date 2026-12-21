@@ -193,6 +193,11 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
     lib.miq_grid_stats_multi_f32.restype = ctypes.c_int
     lib.median_f32_exact.argtypes = [c_vp, ctypes.c_int64, c_vp]
     lib.median_f32_exact.restype = ctypes.c_int
+    lib.watershed_raveled_exact.argtypes = [c_vp, c_vp, ctypes.c_int64, c_vp, ctypes.c_int64, c_vp, c_vp]
+    lib.watershed_raveled_exact.restype = ctypes.c_int
+    for _nm in ("label_com_2d_i32", "label_com_2d_i64"):
+        getattr(lib, _nm).argtypes = [c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, c_vp, c_vp, c_vp]
+        getattr(lib, _nm).restype = ctypes.c_int
 
     # 8. Object pixel CSR
     lib.build_object_pixel_csr.argtypes = [
@@ -3710,6 +3715,170 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
     miq.MeasureImageQuality.run_intensity_measurement = fast_run_intensity_measurement
 
 
+def _patch_object_relations(lib: ctypes.CDLL) -> None:
+    """Exact replacements for CellProfiler's object bookkeeping, used by every Identify module.
+
+    * Objects.histogram_from_ijv / histogram_from_labels: per-pixel (parent, child) overlap counts. The
+      originals multiply / densify float64 sparse matrices of ones; the entries are integer counts, so a dense
+      parent map plus np.bincount gives identical float64 values.
+    * Objects.center_of_mass and identify.add_object_location_measurements: scipy.ndimage.center_of_mass on an
+      all-ones image sums integer coordinates (exact in any order below 2^53); one C pass gives the same
+      counts and sums, and float64 division gives the same centers. np.unique(labels) becomes label presence.
+    Anything unusual (overlapping parents, 3-D, negative or very sparse labels) uses CellProfiler's code.
+    """
+    import cellprofiler_core.object as cpo
+    import cellprofiler_core.utilities.core.module.identify as cp_identify
+    from cellprofiler_core.constants.measurement import M_LOCATION_CENTER_X, M_LOCATION_CENTER_Y, M_NUMBER_OBJECT_NUMBER
+
+    orig_hist_ijv = cpo.Objects.histogram_from_ijv
+    orig_hist_labels = cpo.Objects.histogram_from_labels
+    orig_com = cpo.Objects.center_of_mass
+    orig_add_loc = cp_identify.add_object_location_measurements
+
+    def fast_histogram_from_ijv(parent_ijv, child_ijv):
+        parent_count = 0 if (parent_ijv.shape[0] == 0) else np.max(parent_ijv[:, 2])
+        child_count = 0 if (child_ijv.shape[0] == 0) else np.max(child_ijv[:, 2])
+        if parent_count == 0 or child_count == 0:
+            return orig_hist_ijv(parent_ijv, child_ijv)
+        if not (np.issubdtype(parent_ijv.dtype, np.integer) and np.issubdtype(child_ijv.dtype, np.integer)):
+            return orig_hist_ijv(parent_ijv, child_ijv)
+        if parent_ijv.min() < 0 or child_ijv.min() < 0 or parent_ijv[:, 2].min() < 1 or child_ijv[:, 2].min() < 1:
+            return orig_hist_ijv(parent_ijv, child_ijv)
+        dim_i = int(max(np.max(parent_ijv[:, 0]), np.max(child_ijv[:, 0]))) + 1
+        dim_j = int(max(np.max(parent_ijv[:, 1]), np.max(child_ijv[:, 1]))) + 1
+        n_pix = dim_i * dim_j
+        P, C = int(parent_count) + 1, int(child_count) + 1
+        if n_pix > 64 * (parent_ijv.shape[0] + child_ijv.shape[0]) + 4096 or P * C > 50_000_000:
+            return orig_hist_ijv(parent_ijv, child_ijv)
+        lin_p = parent_ijv[:, 0].astype(np.int64) * dim_j + parent_ijv[:, 1]
+        pmap = np.zeros(n_pix, dtype=np.int64)
+        pmap[lin_p] = parent_ijv[:, 2]
+        if np.count_nonzero(pmap) != parent_ijv.shape[0]:
+            return orig_hist_ijv(parent_ijv, child_ijv)  # a pixel carries more than one parent entry
+        pc = pmap[child_ijv[:, 0].astype(np.int64) * dim_j + child_ijv[:, 1]]
+        keep = pc > 0
+        flat = pc[keep] * C + child_ijv[keep, 2].astype(np.int64)
+        return np.bincount(flat, minlength=P * C).reshape(P, C).astype(np.float64)
+
+    def fast_histogram_from_labels(parent_labels, child_labels):
+        if parent_labels.ndim != 2 or child_labels.ndim != 2 or not (
+            np.issubdtype(parent_labels.dtype, np.integer) and np.issubdtype(child_labels.dtype, np.integer)
+        ):
+            return orig_hist_labels(parent_labels, child_labels)
+        parent_count = np.max(parent_labels)
+        child_count = np.max(child_labels)
+        if parent_count < 0 or child_count < 0 or (int(parent_count) + 1) * (int(child_count) + 1) > 50_000_000:
+            return orig_hist_labels(parent_labels, child_labels)
+        common_shape = np.minimum(parent_labels.shape, child_labels.shape)
+        parent_labels = parent_labels[0 : common_shape[0], 0 : common_shape[1]]
+        child_labels = child_labels[0 : common_shape[0], 0 : common_shape[1]]
+        not_zero = (parent_labels > 0) & (child_labels > 0)
+        P, C = int(parent_count) + 1, int(child_count) + 1
+        flat = parent_labels[not_zero].astype(np.int64) * C + child_labels[not_zero].astype(np.int64)
+        return np.bincount(flat, minlength=P * C).reshape(P, C).astype(np.float64)
+
+    def _label_sums(labels):
+        """(count, sum_i, sum_j) per label value 0..max, or None to use SciPy."""
+        if labels.ndim != 2 or labels.size == 0 or labels.dtype not in (np.int32, np.int64):
+            return None
+        lab = np.ascontiguousarray(labels)
+        nlab = int(lab.max()) + 1
+        if nlab > 4 * lab.size + 1024:
+            return None
+        cnt = np.empty(nlab, np.int64); si = np.empty(nlab, np.int64); sj = np.empty(nlab, np.int64)
+        fn = lib.label_com_2d_i32 if lab.dtype == np.int32 else lib.label_com_2d_i64
+        if fn(lab.ctypes.data, int(lab.shape[0]), int(lab.shape[1]), nlab, cnt.ctypes.data, si.ctypes.data, sj.ctypes.data) != 0:
+            return None
+        return cnt, si, sj
+
+    def _centers(sums, index):
+        cnt, si, sj = sums
+        idx = np.asarray(index, dtype=np.int64)
+        inside = (idx >= 0) & (idx < cnt.size)
+        n = np.where(inside, cnt[np.where(inside, idx, 0)], 0).astype(np.float64)
+        yi = np.where(inside, si[np.where(inside, idx, 0)], 0).astype(np.float64)
+        xj = np.where(inside, sj[np.where(inside, idx, 0)], 0).astype(np.float64)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.stack([yi / n, xj / n], axis=1)
+
+    def fast_center_of_mass(self):
+        labels = self.segmented
+        sums = _label_sums(labels)
+        if sums is None or sums[0].min() < 0:
+            return orig_com(self)
+        index = np.flatnonzero(sums[0])
+        if index.size and index[0] == 0:
+            index = index[1:]
+        if index.size == 0:
+            return orig_com(self)
+        return _centers(sums, index)
+
+    def fast_add_object_location_measurements(measurements, object_name, labels, object_count=None):
+        if object_count is None:
+            object_count = np.max(labels)
+        sums = _label_sums(labels) if object_count else None
+        if sums is None:
+            return orig_add_loc(measurements, object_name, labels, object_count)
+        centers = _centers(sums, list(range(1, object_count + 1))).reshape((object_count, 2))
+        number = np.arange(1, object_count + 1)
+        measurements.add_measurement(object_name, M_LOCATION_CENTER_X, centers[:, 1])
+        measurements.add_measurement(object_name, M_LOCATION_CENTER_Y, centers[:, 0])
+        measurements.add_measurement(object_name, M_NUMBER_OBJECT_NUMBER, number)
+
+    cpo.Objects.histogram_from_ijv = staticmethod(fast_histogram_from_ijv)
+    cpo.Objects.histogram_from_labels = staticmethod(fast_histogram_from_labels)
+    cpo.Objects.center_of_mass = fast_center_of_mass
+    cp_identify.add_object_location_measurements = fast_add_object_location_measurements
+    import importlib
+    for mod_name in (
+        "cellprofiler.modules.identifytertiaryobjects", "cellprofiler.modules.maskobjects",
+        "cellprofiler.modules.combineobjects", "cellprofiler.modules.expandorshrinkobjects",
+        "cellprofiler.modules.untangleworms", "cellprofiler.modules.splitormergeobjects",
+        "cellprofiler.modules.identifyobjectsmanually", "cellprofiler.modules.identifyobjectsingrid",
+        "cellprofiler.modules.straightenworms", "cellprofiler_core.modules.namesandtypes",
+        "cellprofiler_core.modules.loaddata",
+    ):
+        try:
+            m = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        if getattr(m, "add_object_location_measurements", None) is orig_add_loc:
+            m.add_object_location_measurements = fast_add_object_location_measurements
+
+
+def _patch_skimage_watershed(lib: ctypes.CDLL) -> None:
+    """Replace scikit-image 0.18's Cython watershed_raveled with an exact C replica (same binary heap and
+    (value, age) ordering, so identical labels including ties between equal-valued markers). Only the plain
+    case (compactness 0, no watershed lines) is replaced; skimage's own Python wrapper still pads, ravels and
+    builds the neighbor offsets. Used by IdentifyPrimaryObjects declumping and IdentifySecondaryObjects."""
+    import types
+    import skimage
+    import skimage.segmentation._watershed as wsmod
+
+    if not skimage.__version__.startswith("0.18."):
+        return
+    orig_cy = wsmod._watershed_cy
+    if getattr(orig_cy, "_cp_cuda_exact", False):
+        return
+
+    def watershed_raveled(image, marker_locations, structure, mask, strides, compactness, output, wsl):
+        out = output
+        if (
+            compactness > 0 or wsl or not isinstance(out, np.ndarray) or out.dtype != np.int32
+            or not out.flags.c_contiguous or not out.flags.writeable
+        ):
+            return orig_cy.watershed_raveled(image, marker_locations, structure, mask, strides, compactness, output, wsl)
+        im = np.ascontiguousarray(image, dtype=np.float64)
+        ml = np.ascontiguousarray(marker_locations, dtype=np.int64)
+        st = np.ascontiguousarray(structure, dtype=np.int64)
+        mk = np.ascontiguousarray(mask, dtype=np.bool_).view(np.uint8)
+        if lib.watershed_raveled_exact(im.ctypes.data, ml.ctypes.data, int(ml.size), st.ctypes.data, int(st.size),
+                                       mk.ctypes.data, out.ctypes.data) != 0:
+            raise MemoryError("watershed heap allocation failed")
+
+    wsmod._watershed_cy = types.SimpleNamespace(watershed_raveled=watershed_raveled, _cp_cuda_exact=True)
+
+
 def apply_cp_accel_patches(
     so_path: Optional[Path] = None,
     enable_fast_tiff: bool = True,
@@ -3740,5 +3909,7 @@ def apply_cp_accel_patches(
     _patch_measure_object_size_shape(lib)
     _patch_export_to_spreadsheet(lib)
     _patch_measure_image_quality(lib)
+    _patch_object_relations(lib)
+    _patch_skimage_watershed(lib)
     _PATCHED = True
     return lib

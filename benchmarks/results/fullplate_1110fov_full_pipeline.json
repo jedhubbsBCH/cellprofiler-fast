@@ -1,0 +1,32 @@
+{
+ "dataset": "5-channel 1080x1080 uint16 Opera Phenix neuronal Cell Painting plate (1,110 FOVs); internal, not public",
+ "pipeline": "benchmarks/pipelines/jump_cpg0002_analysis_5ch.cppipe",
+ "commit": "44da541",
+ "measured": "2026-12-21",
+ "host": "Intel Xeon w7-2495X (24 cores / 48 threads), 503 GB RAM",
+ "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition (cuda:0, idle before each run)",
+ "workers": 48,
+ "runs_sequential_on_idle_machine": true,
+ "analysis_wall_seconds": {
+  "full_pipeline": {
+   "stock_cp428_48_containers": 2594.019,
+   "cpu_mode": 285.497,
+   "gpu_mode": 226.097,
+   "speedup_vs_stock": {
+    "cpu_mode": 9.09,
+    "gpu_mode": 11.47
+   },
+   "gpu_vs_cpu_mode": 1.26
+  },
+  "measure_image_quality_disabled": {
+   "stock_cp428_48_containers": 1843.146,
+   "cpu_mode": 164.398,
+   "gpu_mode": 110.022,
+   "speedup_vs_stock": {
+    "cpu_mode": 11.21,
+    "gpu_mode": 16.75
+   },
+   "gpu_vs_cpu_mode": 1.49
+  }
+ }
+}

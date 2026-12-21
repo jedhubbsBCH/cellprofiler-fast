@@ -1,6 +1,6 @@
 # cellprofiler-cuda
 
-Run CellProfiler 4.2.8¹ pipelines about 3–6× faster on the same computer, with an optional further gain from an NVIDIA GPU. The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
+Run CellProfiler 4.2.8¹ pipelines about 9× faster than stock CellProfiler on the same computer, or about 11× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
 
@@ -104,7 +104,7 @@ In a 24-field verification run on the public JUMP-CP dataset (`cpg0002-jump-scop
 - **GPU mode is bit-identical to CPU mode.** All 4,638 columns match exactly between CPU mode, the RTX 6000 Ada and the RTX PRO 6000 Blackwell, and repeated GPU runs match each other exactly.
 - **Illumination maps** are bit-identical to stock.
 
-The archived 48-field benchmark below shows the same pattern: 0 of 4,652 columns outside a tolerance of 10⁻⁴, 847 bit-identical columns, and a largest absolute difference of 2.8 × 10⁻⁵. `cp4-cuda verify-parity` reports a column as failing only when it differs by more than 10⁻⁴ both absolutely and relatively.
+The 48-field benchmark below shows the same pattern: 0 of 4,652 columns outside a tolerance of 10⁻⁴, 847 bit-identical columns, and a largest absolute difference of 2.8 × 10⁻⁵. `cp4-cuda verify-parity` reports a column as failing only when it differs by more than 10⁻⁴ both absolutely and relatively.
 
 ---
 
@@ -112,28 +112,32 @@ The archived 48-field benchmark below shows the same pattern: 0 of 4,652 columns
 
 All timings were measured on one workstation: Intel Xeon w7-2495X (24 cores / 48 threads, 503 GB RAM). The baseline is stock CellProfiler 4.2.8 split across 48 containers on the same machine, which is what `--stock` does. Raw timings and parity reports are in [`benchmarks/results/`](benchmarks/results/).
 
-**Public JUMP-CP, 48 fields of view, 5 channels, 1080×1080 (12,606 cells), full 25-module pipeline** *(archived before the `MeasureImageQuality` C99 speedup below)*:
+Both datasets use the bundled JUMP-style 5-channel analysis pipeline, including `MeasureImageQuality` (blur, saturation, and intensity metrics plus thresholds). Most Broad Cell Painting analysis pipelines include this module, as do all of its QC pipelines and the JUMP production pipeline. Runs were sequential on an otherwise idle machine; the GPU is an RTX PRO 6000 Blackwell.
 
-| | Stock (48 containers) | CPU mode | + RTX 6000 Ada | + RTX PRO 6000 Blackwell |
-|---|---:|---:|---:|---:|
-| Analysis, end to end | 207 s | 61 s (3.4×) | 60 s (3.4×) | 60 s (3.5×) |
-| Illumination (5 channels) | 43.1 s | 2.5 s (17.6×) | | |
+**Public JUMP-CP, 48 fields of view, 5 channels, 1080×1080 (12,606 cells):**
 
-*With the exact C99 `MeasureImageQuality` acceleration (Haralick correlation + focus scores), full-pipeline JUMP analysis is ~2× faster still: on the 24-field public JUMP verification run, wall time dropped from 30.1 s → 14.3 s on CPU and 28.6 s → 12.8 s on GPU with all 4,638 columns bit-identical.*
+| | Stock (48 containers) | CPU mode | + GPU |
+|---|---:|---:|---:|
+| Analysis | 207 s | 22.3 s (9.3×) | 19.5 s (10.6×) |
+| Analysis + CSV merge | 217 s | 31.9 s (6.8×) | 29.2 s (7.4×) |
+| Illumination (5 channels) | 42.9 s | 2.8 s (15×) | |
 
-**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view, 36,001 cells.** This dataset is not public:
+All 4,652 columns pass parity against stock (847 bit-identical, largest absolute difference 2.8 × 10⁻⁵); CPU and GPU mode give identical output.
 
-| | Stock (48 containers) | CPU mode | + RTX 6000 Ada | + RTX PRO 6000 Blackwell |
-|---|---:|---:|---:|---:|
-| Analysis | 494 s | 164 s (3.0×) | 104 s (4.7×) | 104 s (4.8×) |
+**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view.** This dataset is not public:
+
+| | Stock (48 containers) | CPU mode | + GPU |
+|---|---:|---:|---:|
+| Full pipeline | 2,594 s (43 min) | 286 s (9.1×) | 226 s (11.5×) |
+| Same, `MeasureImageQuality` removed | 1,843 s | 164 s (11.2×) | 110 s (16.8×) |
 
 Most of the gain comes from CPU-side changes and needs no GPU:
 
 - one long-lived CellProfiler process per core, instead of a fresh container per batch;
 - in-memory measurement storage, instead of a temporary HDF5 file per image;
-- C implementations of the heaviest measurements.
+- exact C implementations of the heaviest measurements, including `MeasureImageQuality`.
 
-A GPU adds up to about 1.6× more on large plates. The Ada and Blackwell cards perform the same, because the CPU becomes the limit.
+A GPU adds about 1.25× on the full pipeline and about 1.5× without `MeasureImageQuality`, which still runs on the CPU in both modes. The Ada and Blackwell cards perform the same, because the CPU becomes the limit.
 
 To reproduce the public numbers on your own machine (downloads from the Cell Painting Gallery, no credentials needed):
 

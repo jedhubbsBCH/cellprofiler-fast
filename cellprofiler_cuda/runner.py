@@ -2775,7 +2775,7 @@ def run_analysis(
         # row order within a group), not row order. Put the rows in that order up front so accelerated
         # per-FOV numbering, stock shard maps and the Group_* / plate rewrites all match a single stock run.
         group_order = [r for _key, rows in _cp_group_rows(ld_df, analysis_group_tags, strict=False) for r in rows]
-        if group_order != list(range(n_fovs)):
+        if len(group_order) == n_fovs and group_order != list(range(n_fovs)):
             ld_df = ld_df.iloc[group_order].reset_index(drop=True)
             print(
                 f"[cp4-cuda] Ordered LoadData rows by metadata group ({','.join(analysis_group_tags)}) to match "

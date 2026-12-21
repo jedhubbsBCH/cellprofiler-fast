@@ -392,26 +392,36 @@ def _patch_file_image() -> None:
     orig_get_md5 = FileImage.get_md5_hash
     _md5_cache: Dict[Tuple[str, int, int], str] = {}
 
+    def _is_remote_url(p: str) -> bool:
+        low_p = p.lower()
+        return low_p.startswith(("http://", "https://", "ftp://", "s3://", "omero:"))
+
     def fast_get_md5_hash(self, measurements):
         path = self.get_full_name()
-        if path and os.path.isfile(path):
-            st = os.stat(path)
-            key = (path, st.st_mtime_ns, st.st_size)
-            cached = _md5_cache.get(key)
-            if cached is not None:
-                return cached
-            h = hashlib.md5()
-            with open(path, "rb") as fd:
-                for chunk in iter(lambda: fd.read(1 << 20), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
-            if len(_md5_cache) > 4096:
-                _md5_cache.clear()
-            _md5_cache[key] = digest
-            return digest
+        if path:
+            if not _is_remote_url(path) and not os.path.isfile(path):
+                raise FileNotFoundError(f"Input image file missing: {path}")
+            if os.path.isfile(path):
+                st = os.stat(path)
+                key = (path, st.st_mtime_ns, st.st_size)
+                cached = _md5_cache.get(key)
+                if cached is not None:
+                    return cached
+                h = hashlib.md5()
+                with open(path, "rb") as fd:
+                    for chunk in iter(lambda: fd.read(1 << 20), b""):
+                        h.update(chunk)
+                digest = h.hexdigest()
+                if len(_md5_cache) > 4096:
+                    _md5_cache.clear()
+                _md5_cache[key] = digest
+                return digest
         return orig_get_md5(self, measurements)
 
     def fast_set_image(self):
+        full_path = self.get_full_name()
+        if full_path and not _is_remote_url(full_path) and not os.path.isfile(full_path):
+            raise FileNotFoundError(f"Input image file missing: {full_path}")
         if (
             not self._FileImage__volume
             and self.channel is None
@@ -420,7 +430,6 @@ def _patch_file_image() -> None:
         ):
             fname = self._FileImage__filename or ""
             low = fname.lower()
-            full_path = self.get_full_name()
             if low.endswith(".npy") and os.path.isfile(full_path):
                 img = np.load(full_path)
                 self.scale = 1.0

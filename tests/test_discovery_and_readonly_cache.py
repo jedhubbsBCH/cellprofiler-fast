@@ -1864,4 +1864,233 @@ def test_run_plate_freezes_input_manifest_when_new_fov_arrives_mid_run(tmp_path:
     assert sorted(img_df["Metadata_Well"].tolist()) == ["A01", "P24"]
 
 
+def test_input_replacement_deletion_and_fast_worker_abort(tmp_path: Path, monkeypatch) -> None:
+    """Replacing or deleting input TIFFs mid-run must abort `run_plate` on content-hash verification,
+    and a deleted TIFF in direct `run_analysis` must abort worker pool promptly without hanging."""
+    import time
+    from PIL import Image as PILImage
+
+    raw_dir = tmp_path / "raw_plate"
+    raw_dir.mkdir()
+    rng = np.random.default_rng(41)
+
+    def _write_well(row_i: int, col_i: int, shift: int) -> List[Path]:
+        written = []
+        for ch_i in range(1, 6):
+            p = raw_dir / f"r{row_i:02d}c{col_i:02d}f01p01-ch{ch_i}sk1fk1fl1.tiff"
+            PILImage.fromarray(rng.integers(300 * ch_i + shift, 2000 * ch_i + shift, (64, 64), dtype=np.uint16)).save(p)
+            written.append(p)
+        return written
+
+    a01_files = _write_well(1, 1, 0)
+    _write_well(16, 24, 500)
+
+    analysis_pipe = tmp_path / "min_analysis.cppipe"
+    analysis_pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\n"
+        "DateRevision:428\n"
+        "GitHash:\n"
+        "ModuleCount:2\n"
+        "HasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Elsewhere|/tmp\n"
+        "    Name of the file:load_data_with_illum.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:Default Input Folder|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:Yes\n"
+        "    Select metadata tags for grouping:Plate,Well,Site\n"
+        "    Rescale intensities?:Yes\n\n"
+        "ExportToSpreadsheet:[module_num:2|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    real_run_illum = runner_mod.run_illumination
+
+    # 1. Replace A01 TIFFs in-place between illumination and analysis -> must abort on content hash mismatch
+    def _replace_after_illum(*args, **kwargs):
+        res = real_run_illum(*args, **kwargs)
+        _write_well(1, 1, 2500)
+        return res
+
+    monkeypatch.setattr(runner_mod, "run_illumination", _replace_after_illum)
+    with pytest.raises(RuntimeError, match="Input manifest content changed.*modified file"):
+        runner_mod.run_plate(
+            input_dir=raw_dir,
+            output_dir=tmp_path / "out_replace",
+            illum_cppipe="jump-5ch",
+            analysis_cppipe=analysis_pipe,
+            plate_id="000123",
+            workers=2,
+            gpu="cpu",
+            accelerated=True,
+            write_parquet=False,
+        )
+
+    # 2. Delete one A01 TIFF between illumination and analysis -> must abort immediately
+    def _delete_after_illum(*args, **kwargs):
+        res = real_run_illum(*args, **kwargs)
+        a01_files[0].unlink()
+        return res
+
+    monkeypatch.setattr(runner_mod, "run_illumination", _delete_after_illum)
+    with pytest.raises(RuntimeError, match="Input manifest content changed.*deleted file"):
+        runner_mod.run_plate(
+            input_dir=raw_dir,
+            output_dir=tmp_path / "out_delete",
+            illum_cppipe="jump-5ch",
+            analysis_cppipe=analysis_pipe,
+            plate_id="000123",
+            workers=2,
+            gpu="cpu",
+            accelerated=True,
+            write_parquet=False,
+        )
+
+    # 3. Direct run_analysis with a missing TIFF referenced in LoadData must abort promptly (no hang!)
+    ld_missing = tmp_path / "ld_missing.csv"
+    pd.DataFrame(
+        [
+            {
+                "Metadata_Plate": "000123",
+                "Metadata_Well": "A01",
+                "Metadata_Site": "1",
+                "FileName_OrigDNA": a01_files[0].name,  # deleted above!
+                "PathName_OrigDNA": str(raw_dir),
+            },
+            {
+                "Metadata_Plate": "000123",
+                "Metadata_Well": "P24",
+                "Metadata_Site": "1",
+                "FileName_OrigDNA": "r16c24f01p01-ch1sk1fk1fl1.tiff",
+                "PathName_OrigDNA": str(raw_dir),
+            },
+        ]
+    ).to_csv(ld_missing, index=False)
+    t0 = time.perf_counter()
+    with pytest.raises(RuntimeError, match="FileNotFoundError|Input image file missing"):
+        run_analysis(analysis_pipe, ld_missing, tmp_path / "out_direct_missing", workers=2, gpu="cpu", accelerated=True)
+    assert (time.perf_counter() - t0) < 30.0
+
+
+def test_illum_duplicate_saveimages_integer_tiff_preflight_and_createbatchfiles_parity(tmp_path: Path) -> None:
+    """Standalone `run_illumination` must reject duplicate SaveImages per channel and 16-bit integer
+    TIFF at preflight, while enabled `CreateBatchFiles` must succeed identically in stock and accelerated."""
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(43)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    row = {"Metadata_Plate": "000123", "Metadata_Well": "A01", "Metadata_Site": "1"}
+    for idx, ch in enumerate(channels, start=1):
+        fn = f"A01_s1_{ch}.tif"
+        PILImage.fromarray(rng.integers(300 * idx, 2500 * idx, (64, 64), dtype=np.uint16)).save(img_dir / fn)
+        row[f"FileName_Orig{ch}"] = fn
+        row[f"PathName_Orig{ch}"] = str(img_dir)
+    ld_csv = tmp_path / "ld.csv"
+    pd.DataFrame([row]).to_csv(ld_csv, index=False)
+
+    base = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+
+    # 1. Duplicate SaveImages for the same channel (UpsampledIllumDNA) must fail fast at preflight
+    dup_save = (
+        "\nSaveImages:[module_num:23|svn_version:'Unknown'|variable_revision_number:15|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the type of image to save:Image\n"
+        "    Select the image to save:UpsampledIllumDNA\n"
+        "    Select method for constructing file names:Single name\n"
+        "    Select image name for file prefix:None\n"
+        "    Enter single file name:\\g<Plate>_IllumDNA_copy\n"
+        "    Number of digits:4\n"
+        "    Append a suffix to the image file name?:No\n"
+        "    Text to append to the image name:\n"
+        "    Saved file format:npy\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Image bit depth:8-bit integer\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    When to save:Last cycle\n"
+        "    Record the file and path information to the saved image?:No\n"
+        "    Create subfolders in the output folder?:No\n"
+        "    Base image folder:Elsewhere|\n"
+        "    How to save the series:T (Time)\n"
+        "    Save with lossless compression?:No\n"
+    )
+    p_dup = tmp_path / "dup_save.cppipe"
+    p_dup.write_text(base + dup_save, encoding="utf-8")
+    with pytest.raises(ValueError, match="Multiple SaveImages modules.*UpsampledIllumDNA"):
+        run_illumination(p_dup, ld_csv, tmp_path / "out_dup", accelerated=True)
+
+    # 2. Standalone 16-bit integer TIFF must fail fast at preflight (zero container launch)
+    p_int16 = tmp_path / "illum_int16.cppipe"
+    p_int16.write_text(
+        base.replace("Saved file format:npy", "Saved file format:tiff").replace(
+            "Image bit depth:8-bit integer", "Image bit depth:16-bit integer"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported TIFF bit depth"):
+        run_illumination(p_int16, ld_csv, tmp_path / "out_int16", accelerated=True)
+
+    # 3. Enabled CreateBatchFiles module (Broad UMUC9/adipocytes/iPSC/SNU761 pattern) works identically
+    #    in BOTH stock and accelerated modes and matches the non-CreateBatchFiles pipeline bit-for-bit.
+    cbf_mod = (
+        "\nCreateBatchFiles:[module_num:23|svn_version:'Unknown'|variable_revision_number:8|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Store batch files in default output folder?:Yes\n"
+        "    Output folder path:/tmp\n"
+        "    Are the cluster computers running Windows?:No\n"
+        "    Hidden- in batch mode:No\n"
+        "    Hidden- in distributed mode:No\n"
+        "    Hidden- default input folder at time of save:/tmp\n"
+        "    Hidden- revision number:0\n"
+        "    Hidden- from old matlab:No\n"
+    )
+    p_cbf = tmp_path / "illum_with_cbf.cppipe"
+    p_cbf.write_text(base + cbf_mod, encoding="utf-8")
+
+    def _run_i(args):
+        pp, out, acc = args
+        return out, run_illumination(pp, ld_csv, out, workers=2, accelerated=acc)
+
+    with cf.ThreadPoolExecutor(3) as pool:
+        (out_ref, res_ref), (out_cs, res_cs), (out_ca, res_ca) = pool.map(
+            _run_i,
+            [
+                (BUNDLED_ILLUM_5CH, tmp_path / "ref_no_cbf", True),
+                (p_cbf, tmp_path / "cbf_stock", False),
+                (p_cbf, tmp_path / "cbf_accel", True),
+            ],
+        )
+    assert res_cs["outputs"] == res_ref["outputs"]
+    assert res_ca["outputs"] == res_ref["outputs"]
+    for fn in res_ref["outputs"]:
+        ref_arr = np.load(out_ref / fn)
+        assert np.array_equal(np.load(out_cs / fn), ref_arr), fn
+        assert np.array_equal(np.load(out_ca / fn), ref_arr), fn
+
+
+
 

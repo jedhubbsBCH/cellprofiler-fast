@@ -126,9 +126,11 @@ def run_illumination_mapreduce(
     pipeline.load(str(cppipe_path))
     modules = list(pipeline.modules())
 
-    _ALLOWED_ACCEL_ILLUM_MODULES = {"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages"}
+    _ALLOWED_ACCEL_ILLUM_MODULES = {"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages", "CreateBatchFiles"}
     for m in modules:
         if not m.enabled:
+            continue
+        if m.module_name == "CreateBatchFiles":
             continue
         if m.module_name not in _ALLOWED_ACCEL_ILLUM_MODULES:
             raise ValueError(
@@ -185,6 +187,19 @@ def run_illumination_mapreduce(
                     f"Unsupported illumination SaveImages mode in {cppipe_path.name} "
                     f"(type={save_type!r}, when={when_save!r}, method={fn_method!r}); use `--stock`."
                 )
+            fmt = str(getattr(getattr(m, "file_format", None), "value", "npy")).lower().strip()
+            if fmt not in ("npy", "tiff", "tif"):
+                raise ValueError(
+                    f"Unsupported illumination format {fmt!r} in {cppipe_path.name}; "
+                    "accelerated illumination requires '.npy' or 32-bit floating point '.tiff' (use `--stock`)."
+                )
+            if fmt in ("tiff", "tif"):
+                bd = str(m.get_bit_depth() if hasattr(m, "get_bit_depth") else "").strip().lower()
+                if bd and bd not in ("32-bit floating point", "no conversion"):
+                    raise ValueError(
+                        f"Unsupported TIFF bit depth {bd!r} in {cppipe_path.name}; "
+                        "use '32-bit floating point' TIFF or 'npy' (or `--stock`)."
+                    )
 
     # Exact CellProfiler 4.2.8 LoadData grouping (supports Plate, Plate+Well, arbitrary tags, or ungrouped)
     group_tags: List[str] = []
@@ -277,6 +292,11 @@ def run_illumination_mapreduce(
             elif m.module_name == "Resize" and mod_calc is not None and m.x_name.value == mod_calc.illumination_image_name.value:
                 mod_up = m
             elif m.module_name == "SaveImages" and mod_up is not None and m.image_name.value == mod_up.y_name.value:
+                if mod_save is not None:
+                    raise ValueError(
+                        f"Multiple SaveImages modules for illumination channel {ch!r} ({mod_up.y_name.value!r}) "
+                        f"in {cppipe_path.name}; accelerated illumination supports exactly one SaveImages per channel (use `--stock`)."
+                    )
                 mod_save = m
         if mod_down is None or mod_calc is None or mod_up is None:
             raise ValueError(f"Could not resolve Resize->Calc->Resize chain for channel {ch} in {cppipe_path}")
@@ -641,6 +661,17 @@ def _analysis_worker_loop(
             global_img_num = int(row_idx) + 1
             _seq_ctx[0] = global_img_num
             cur_row = _WORKER_ROWS[row_idx]
+            # Fail fast before invoking CellProfiler if any local input file was deleted on disk
+            for col_i, col_name in enumerate(_WORKER_HEADER):
+                if col_name.startswith("FileName_"):
+                    pcol_name = "PathName_" + col_name[len("FileName_") :]
+                    if pcol_name in _WORKER_HEADER:
+                        p_val = str(cur_row[_WORKER_HEADER.index(pcol_name)]).strip()
+                        f_val = str(cur_row[col_i]).strip()
+                        if p_val and f_val and not p_val.lower().startswith(("http://", "https://", "ftp://", "s3://", "omero:")):
+                            full_p = os.path.join(p_val, f_val)
+                            if not os.path.isfile(full_p):
+                                raise FileNotFoundError(f"Input image file missing before analysis: {full_p}")
             with open(tmp_csv, "w", encoding="utf-8", newline="") as fh:
                 w = csv.writer(fh)
                 w.writerow(_WORKER_HEADER)
@@ -918,16 +949,45 @@ def run_analysis_pool(
     worker_stats: List[Dict[str, object]] = []
     errors: List[str] = []
     all_fallbacks: Set[str] = set()
+    reported_wids: Set[int] = set()
     try:
-        for _ in range(eff_workers):
-            wid, n_done, elapsed, err, w_fb = result_q.get()
-            worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
-            all_fallbacks.update(w_fb)
-            if err is not None:
-                errors.append(f"Worker {wid}:\n{err}")
+        import queue as _pyqueue
+
+        while len(reported_wids) < eff_workers:
+            try:
+                wid, n_done, elapsed, err, w_fb = result_q.get(timeout=0.5)
+                reported_wids.add(int(wid))
+                worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
+                all_fallbacks.update(w_fb)
+                if err is not None:
+                    errors.append(f"Worker {wid}:\n{err}")
+                    # Abort remaining workers promptly on first failure instead of waiting for queues/locks
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                    break
+            except _pyqueue.Empty:
+                # Detect workers that exited/crashed without reporting to result_q
+                dead_unreported = [
+                    (idx, p)
+                    for idx, p in enumerate(procs)
+                    if idx not in reported_wids and not p.is_alive()
+                ]
+                if dead_unreported:
+                    for idx, p in dead_unreported:
+                        errors.append(
+                            f"Worker {idx} (pid={p.pid}) exited unexpectedly with code {p.exitcode}"
+                        )
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                    break
 
         for p in procs:
-            p.join()
+            p.join(timeout=5.0)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=2.0)
             if p.exitcode != 0 and not errors:
                 errors.append(f"Worker pid={p.pid} exited with code {p.exitcode}")
     finally:

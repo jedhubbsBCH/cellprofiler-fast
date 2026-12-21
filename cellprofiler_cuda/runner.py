@@ -582,6 +582,11 @@ def prepare_runtime_cppipe(
                     eol = "\r\n" if ln.endswith("\r\n") else "\n"
                     out_mod[i] = f"{indent}Output file location:{_format_param_value('Default Output Folder|', cp3_enc)}{eol}"
 
+        elif mod_name == "CreateBatchFiles":
+            # CreateBatchFiles.prepare_run writes a batch file and returns False outside batch mode,
+            # aborting single-host headless execution in both stock and accelerated runs.
+            out_mod[0] = out_mod[0].replace("|enabled:True|", "|enabled:False|")
+
         elif mod_name == "MeasureImageQuality" and disable_image_quality:
             out_mod[0] = out_mod[0].replace("|enabled:True|", "|enabled:False|")
 
@@ -2039,7 +2044,9 @@ def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) 
     return sorted(unique_moves.keys())
 
 
-_ALLOWED_ACCEL_ILLUM_MODULES = frozenset({"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages"})
+_ALLOWED_ACCEL_ILLUM_MODULES = frozenset(
+    {"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages", "CreateBatchFiles"}
+)
 
 
 def _validate_accelerated_illum_pipeline(
@@ -2052,8 +2059,8 @@ def _validate_accelerated_illum_pipeline(
 
     Rejects any module or setting outside the verified `LoadData -> Resize(factor, Bilinear) ->
     CorrectIlluminationCalculate(Regular, All: Across cycles) -> Resize(factor, Bilinear) ->
-    SaveImages(Image, Single name, Last cycle)` contract before launching any container, directing
-    callers to `--stock` (`accelerated=False`).
+    SaveImages(Image, Single name, Last cycle, npy or 32-bit float tiff)` contract before launching
+    any container, directing callers to `--stock` (`accelerated=False`).
     """
     parsed_mods: List[Tuple[str, Dict[str, str]]] = []
     for mod in modules:
@@ -2063,6 +2070,9 @@ def _validate_accelerated_illum_pipeline(
         if hm is None:
             continue
         mname = _CP428_RENAMED_MODULES.get(hm.group(1), hm.group(1))
+        if mname == "CreateBatchFiles":
+            # Disabled automatically by prepare_runtime_cppipe for both stock and accelerated runs
+            continue
         kv: Dict[str, str] = {}
         for ln in mod[1:]:
             if ":" in ln:
@@ -2170,6 +2180,7 @@ def _validate_accelerated_illum_pipeline(
                 f"for channel {ch!r} in {Path(cppipe_path).name}; pass `--stock` (`accelerated=False`)."
             )
 
+    save_counts: Dict[str, int] = {}
     for mname, kv in parsed_mods:
         if mname == "SaveImages":
             saved_img = kv.get("Select the image to save", "?")
@@ -2177,6 +2188,13 @@ def _validate_accelerated_illum_pipeline(
                 raise ValueError(
                     f"SaveImages of {saved_img!r} in {Path(cppipe_path).name} is not bound to an accelerated "
                     "Resize->CorrectIlluminationCalculate->Resize chain; pass `--stock` (`accelerated=False`)."
+                )
+            save_counts[saved_img] = save_counts.get(saved_img, 0) + 1
+            if save_counts[saved_img] > 1:
+                raise ValueError(
+                    f"Multiple SaveImages modules ({save_counts[saved_img]}) for illumination image "
+                    f"{saved_img!r} in {Path(cppipe_path).name}; accelerated illumination supports exactly "
+                    "one SaveImages per channel. Pass `--stock` (`accelerated=False`)."
                 )
 
 
@@ -2298,6 +2316,7 @@ def _inspect_illum_cppipe_contract(
 
     if accelerated:
         _validate_accelerated_illum_pipeline(cppipe_path, modules, resolved_channels, ld_df)
+        _validate_plate_illum_pipeline_formats(save_formats, cppipe_path)
 
     meta_cols = [c for c in ld_df.columns if c.startswith("Metadata_")]
     rendered_meta: Dict[str, List[str]] = {
@@ -3056,6 +3075,84 @@ def run(
     )
 
 
+def _hash_single_file(path_str: str) -> Tuple[str, Optional[str]]:
+    p = Path(path_str)
+    if not p.is_file():
+        return path_str, None
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return path_str, h.hexdigest()
+
+
+def _hash_manifest_inputs(ld_df: pd.DataFrame) -> Dict[str, str]:
+    """Compute SHA-256 digests in parallel for every unique local input file in a LoadData manifest."""
+    unique_paths: Set[str] = set()
+    for col in ld_df.columns:
+        if not col.startswith("FileName_"):
+            continue
+        pcol = "PathName_" + col[len("FileName_") :]
+        if pcol not in ld_df.columns:
+            continue
+        for p_val, f_val in zip(ld_df[pcol].tolist(), ld_df[col].tolist()):
+            ps, fs = str(p_val).strip(), str(f_val).strip()
+            if not ps or not fs or ps.lower().startswith(("http://", "https://", "ftp://", "s3://", "omero:")):
+                continue
+            unique_paths.add(str((Path(ps) / fs).resolve()))
+    if not unique_paths:
+        return {}
+    sorted_paths = sorted(unique_paths)
+    max_w = min(len(sorted_paths), max(1, min(32, os.cpu_count() or 8)))
+    hashes: Dict[str, str] = {}
+    missing: List[str] = []
+    if max_w <= 1:
+        results = [_hash_single_file(p) for p in sorted_paths]
+    else:
+        with cf.ThreadPoolExecutor(max_workers=max_w) as pool:
+            results = list(pool.map(_hash_single_file, sorted_paths))
+    for p_str, digest in results:
+        if digest is None:
+            missing.append(p_str)
+        else:
+            hashes[p_str] = digest
+    if missing:
+        raise FileNotFoundError(
+            f"Input manifest references {len(missing)} missing file(s): {missing[:5]}"
+        )
+    return hashes
+
+
+def _verify_manifest_inputs(expected_hashes: Dict[str, str], stage_label: str) -> None:
+    """Verify every input file still exists and matches its frozen SHA-256 digest."""
+    if not expected_hashes:
+        return
+    sorted_paths = sorted(expected_hashes.keys())
+    max_w = min(len(sorted_paths), max(1, min(32, os.cpu_count() or 8)))
+    if max_w <= 1:
+        results = [_hash_single_file(p) for p in sorted_paths]
+    else:
+        with cf.ThreadPoolExecutor(max_workers=max_w) as pool:
+            results = list(pool.map(_hash_single_file, sorted_paths))
+    missing: List[str] = []
+    modified: List[str] = []
+    for p_str, cur_digest in results:
+        if cur_digest is None:
+            missing.append(p_str)
+        elif cur_digest != expected_hashes[p_str]:
+            modified.append(p_str)
+    if missing or modified:
+        parts: List[str] = []
+        if missing:
+            parts.append(f"{len(missing)} deleted file(s): {missing[:5]}")
+        if modified:
+            parts.append(f"{len(modified)} modified file(s): {modified[:5]}")
+        raise RuntimeError(
+            f"Input manifest content changed ({stage_label}): {'; '.join(parts)}. "
+            "Refusing to publish inconsistent illumination/analysis results."
+        )
+
+
 def run_plate(
     input_dir: Path,
     output_dir: Path,
@@ -3102,12 +3199,14 @@ def run_plate(
         flush=True,
     )
 
-    # Step 2: Fail fast if illum_cppipe uses an unsupported format or integer bit depth for analysis
+    # Step 2: Fail fast if illum_cppipe uses an unsupported format or integer bit depth for analysis,
+    # and freeze SHA-256 content hashes for every input file in the Step-1 manifest.
     illum_df = _read_load_data_csv(illum_csv)
     pre_contract = _inspect_illum_cppipe_contract(
         illum_cppipe_resolved, illum_df, "auto", accelerated=accelerated
     )
     _validate_plate_illum_pipeline_formats(pre_contract["save_formats"], illum_cppipe_resolved)
+    manifest_hashes = _hash_manifest_inputs(illum_df)
 
     # Step 3: Execute illumination and reconcile analysis LoadData strictly against THIS run's generated files
     illum_res = run_illumination(
@@ -3119,6 +3218,7 @@ def run_plate(
         accelerated=accelerated,
         backend=backend,
     )
+    _verify_manifest_inputs(manifest_hashes, "between illumination and analysis")
 
     generated_rel_set = set(illum_res.get("outputs", []))
     by_row = illum_res.get("outputs_by_row_channel", [])
@@ -3219,6 +3319,7 @@ def run_plate(
         disable_outlines=disable_outlines,
         disable_image_quality=disable_image_quality,
     )
+    _verify_manifest_inputs(manifest_hashes, "during analysis")
     combined = {
         "plate_id": resolved_plate,
         "channels": roles,

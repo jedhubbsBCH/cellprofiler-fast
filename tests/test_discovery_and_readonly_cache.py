@@ -2092,5 +2092,150 @@ def test_illum_duplicate_saveimages_integer_tiff_preflight_and_createbatchfiles_
         assert np.array_equal(np.load(out_ca / fn), ref_arr), fn
 
 
+def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mutation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mutating input TIFFs during analysis must raise and leave prior `output_dir` results
+    byte-for-byte intact (and publish zero files into a fresh `output_dir`), while a successful
+    run publishes final paths pointing to `output_dir` with zero leftover staging folders."""
+    import hashlib
+    from PIL import Image as PILImage
+
+    raw_dir = tmp_path / "raw_plate"
+    raw_dir.mkdir()
+    rng = np.random.default_rng(53)
+
+    def _write_well(row_i: int, col_i: int, shift: int) -> None:
+        for ch_i in range(1, 6):
+            p = raw_dir / f"r{row_i:02d}c{col_i:02d}f01p01-ch{ch_i}sk1fk1fl1.tiff"
+            PILImage.fromarray(rng.integers(300 * ch_i + shift, 2000 * ch_i + shift, (80, 80), dtype=np.uint16)).save(p)
+
+    _write_well(1, 1, 0)
+    _write_well(16, 24, 500)
+
+    analysis_pipe = tmp_path / "min_analysis_illum.cppipe"
+    analysis_pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\n"
+        "DateRevision:428\n"
+        "GitHash:\n"
+        "ModuleCount:3\n"
+        "HasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Elsewhere|/tmp\n"
+        "    Name of the file:load_data_with_illum.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:Default Input Folder|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:Yes\n"
+        "    Select metadata tags for grouping:Plate,Well,Site\n"
+        "    Rescale intensities?:Yes\n\n"
+        "CorrectIlluminationApply:[module_num:2|svn_version:'Unknown'|variable_revision_number:5|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the input image:OrigDNA\n"
+        "    Name the output image:DNA\n"
+        "    Select the illumination function:IllumDNA\n"
+        "    Select how the illumination function is applied:Divide\n"
+        "    Set output image values less than 0 equal to 0?:Yes\n"
+        "    Set output image values greater than 1 equal to 1?:Yes\n\n"
+        "ExportToSpreadsheet:[module_num:3|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    def _snapshot(root: Path) -> Dict[str, str]:
+        return {
+            fp.relative_to(root).as_posix(): hashlib.sha256(fp.read_bytes()).hexdigest()
+            for fp in sorted(p for p in root.rglob("*") if p.is_file())
+        }
+
+    # 1. Clean initial run publishes all outputs with rewritten paths pointing to `out_dir` (not staging)
+    out_dir = tmp_path / "plate_out"
+    runner_mod.run_plate(
+        input_dir=raw_dir,
+        output_dir=out_dir,
+        illum_cppipe="jump-5ch",
+        analysis_cppipe=analysis_pipe,
+        plate_id="000123",
+        workers=2,
+        gpu="cpu",
+        accelerated=True,
+        write_parquet=True,
+    )
+    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+    ld_pub = pd.read_csv(out_dir / "load_data" / "load_data_with_illum.csv", dtype=str)
+    img_pub = pd.read_csv(out_dir / "Image.csv", dtype=str)
+    for col in ("PathName_IllumDNA",):
+        for v in ld_pub[col].tolist() + img_pub[col].tolist():
+            assert ".cp4_plate_stage_" not in v
+            assert Path(v).resolve() == (out_dir / "illum").resolve()
+    before_snap = _snapshot(out_dir)
+    assert "Image.csv" in before_snap and "Image.parquet" in before_snap
+    assert "cp4_cuda_receipt.json" in before_snap and "cp4_cuda_plate_receipt.json" in before_snap
+
+    # 2. Failed rerun where A01 TIFFs are mutated during run_analysis -> raises AND preserves 100% of prior results
+    real_run_analysis = runner_mod.run_analysis
+
+    def _mutate_during_analysis(*args, **kwargs):
+        res = real_run_analysis(*args, **kwargs)
+        _write_well(1, 1, 2500)
+        return res
+
+    monkeypatch.setattr(runner_mod, "run_analysis", _mutate_during_analysis)
+    with pytest.raises(RuntimeError, match="Input manifest content changed \\(during analysis\\)"):
+        runner_mod.run_plate(
+            input_dir=raw_dir,
+            output_dir=out_dir,
+            illum_cppipe="jump-5ch",
+            analysis_cppipe=analysis_pipe,
+            plate_id="000123",
+            workers=2,
+            gpu="cpu",
+            accelerated=True,
+            write_parquet=True,
+        )
+    assert _snapshot(out_dir) == before_snap
+    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+
+    # 3. Fresh output_dir with during-analysis mutation publishes zero files
+    fresh_out = tmp_path / "fresh_failed_out"
+    with pytest.raises(RuntimeError, match="Input manifest content changed \\(during analysis\\)"):
+        runner_mod.run_plate(
+            input_dir=raw_dir,
+            output_dir=fresh_out,
+            illum_cppipe="jump-5ch",
+            analysis_cppipe=analysis_pipe,
+            plate_id="000123",
+            workers=2,
+            gpu="cpu",
+            accelerated=True,
+            write_parquet=True,
+        )
+    assert not fresh_out.exists()
+    assert not list(tmp_path.glob(".cp4_plate_stage_*"))
+
+
+
 
 

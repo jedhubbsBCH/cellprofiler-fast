@@ -3153,6 +3153,121 @@ def _verify_manifest_inputs(expected_hashes: Dict[str, str], stage_label: str) -
         )
 
 
+def _rewrite_plate_stage_refs(
+    run_stage: Path,
+    output_dir: Path,
+    string_meta_cols: Sequence[str],
+    *,
+    write_parquet: bool,
+) -> None:
+    """Rewrite staged `run_stage` path/URL prefixes to `output_dir` inside `load_data_with_illum.csv`
+    and merged CSV/Parquet tables before publishing staged outputs into `output_dir`."""
+    stage_prefixes = sorted(
+        {str(run_stage.resolve()).rstrip("/\\"), to_container_path(run_stage).rstrip("/")},
+        key=len,
+        reverse=True,
+    )
+    out_resolved = str(output_dir.resolve()).rstrip("/\\")
+    stage_url_prefixes = sorted(
+        {
+            "file:" + urllib.request.pathname2url(str(run_stage.resolve())).rstrip("/"),
+            "file:" + urllib.request.pathname2url(to_container_path(run_stage)).rstrip("/"),
+        },
+        key=len,
+        reverse=True,
+    )
+    out_url = "file:" + urllib.request.pathname2url(out_resolved).rstrip("/")
+
+    def _sub_path(v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        for sp in stage_prefixes:
+            if sp and v.startswith(sp) and (len(v) == len(sp) or v[len(sp)] in ("/", "\\")):
+                return out_resolved + v[len(sp) :]
+        return v
+
+    def _sub_url(v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        for su in stage_url_prefixes:
+            if su and v.startswith(su) and (len(v) == len(su) or v[len(su)] == "/"):
+                return out_url + v[len(su) :]
+        return v
+
+    # 1. Rewrite load_data_with_illum.csv (all columns text)
+    ld_with_illum = run_stage / "load_data" / "load_data_with_illum.csv"
+    if ld_with_illum.is_file():
+        ldf = _read_load_data_csv(ld_with_illum)
+        changed = False
+        for col in ldf.columns:
+            if col.startswith("PathName_"):
+                nc = ldf[col].map(_sub_path)
+                if not nc.equals(ldf[col]):
+                    ldf[col] = nc
+                    changed = True
+            elif col.startswith("URL_"):
+                nc = ldf[col].map(_sub_url)
+                if not nc.equals(ldf[col]):
+                    ldf[col] = nc
+                    changed = True
+        if changed:
+            ldf.to_csv(ld_with_illum, index=False)
+
+    # 2. Rewrite top-level merged CSVs (and regenerate corresponding Parquet if changed)
+    csv_conv = pacsv.ConvertOptions(column_types={c: pa.string() for c in string_meta_cols})
+    for csv_fp in sorted(run_stage.glob("*.csv")):
+        if not csv_fp.is_file() or csv_fp.stat().st_size == 0 or csv_fp.name.endswith("Experiment.csv"):
+            continue
+        df = pacsv.read_csv(str(csv_fp), convert_options=csv_conv).to_pandas()
+        if df.empty:
+            continue
+        changed = False
+        for col in df.columns:
+            if col.startswith("PathName_"):
+                nc = df[col].map(_sub_path)
+                if not nc.equals(df[col]):
+                    df[col] = nc
+                    changed = True
+            elif col.startswith("URL_"):
+                nc = df[col].map(_sub_url)
+                if not nc.equals(df[col]):
+                    df[col] = nc
+                    changed = True
+        if changed:
+            pa_tbl = pa.Table.from_pandas(df, preserve_index=False)
+            pacsv.write_csv(pa_tbl, str(csv_fp))
+            pq_fp = run_stage / f"{csv_fp.stem}.parquet"
+            if write_parquet and pq_fp.is_file():
+                pq.write_table(pa_tbl, str(pq_fp), compression="zstd")
+
+
+def _publish_plate_stage(run_stage: Path, output_dir: Path) -> None:
+    """Publish all verified outputs from `run_stage` into `output_dir`, replacing prior outputs only
+    after every validation gate has succeeded."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    # Publish managed subdirectories (`illum/`, `load_data/`) cleanly as full replacements
+    for sub_name in ("illum", "load_data"):
+        src_sub = run_stage / sub_name
+        if src_sub.is_dir():
+            dst_sub = output_dir / sub_name
+            if dst_sub.exists():
+                shutil.rmtree(dst_sub)
+            shutil.move(str(src_sub), str(dst_sub))
+    # Publish all remaining staged files/exports (tables, Parquets, receipts, SaveImages exports)
+    for src_item in sorted(run_stage.iterdir()):
+        dst_item = output_dir / src_item.name
+        if src_item.is_dir():
+            for fp in sorted(p for p in src_item.rglob("*") if p.is_file()):
+                rel = fp.relative_to(run_stage)
+                dst_fp = output_dir / rel
+                dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(fp), str(dst_fp))
+        else:
+            if dst_item.is_dir():
+                shutil.rmtree(dst_item)
+            shutil.move(str(src_item), str(dst_item))
+
+
 def run_plate(
     input_dir: Path,
     output_dir: Path,
@@ -3171,162 +3286,178 @@ def run_plate(
     disable_image_quality: bool = False,
     allow_incomplete_fovs: bool = False,
 ) -> Dict[str, Any]:
-    """One-command zero-CSV execution: scan raw TIFF folder -> illumination -> single-cell analysis."""
-    from .discovery import build_load_data_csvs
+    """One-command zero-CSV execution: scan raw TIFF folder -> illumination -> single-cell analysis.
+
+    All intermediate and final artifacts are staged in a sibling temporary directory and verified
+    against frozen SHA-256 input hashes before publishing into `output_dir`, so a failed run never
+    overwrites or leaves contradictory results in `output_dir`.
+    """
+    from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE, build_load_data_csvs
 
     t0 = time.perf_counter()
     output_dir = Path(output_dir).resolve()
-    illum_dir = output_dir / "illum"
-    csv_dir = output_dir / "load_data"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    run_stage = output_dir.parent / f".cp4_plate_stage_{output_dir.name}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    run_stage.mkdir(parents=True, exist_ok=False)
+    illum_dir = run_stage / "illum"
+    csv_dir = run_stage / "load_data"
 
-    illum_cppipe_resolved = resolve_cppipe_preset(illum_cppipe, kind="illum")
-    analysis_cppipe_resolved = resolve_cppipe_preset(analysis_cppipe, kind="analysis")
-    is_jump_preset = str(analysis_cppipe).strip().lower() in ("jump-5ch", "jump", "cpg0002", "cpg0002-5ch")
+    try:
+        illum_cppipe_resolved = resolve_cppipe_preset(illum_cppipe, kind="illum")
+        analysis_cppipe_resolved = resolve_cppipe_preset(analysis_cppipe, kind="analysis")
+        is_jump_preset = str(analysis_cppipe).strip().lower() in ("jump-5ch", "jump", "cpg0002", "cpg0002-5ch")
 
-    # Step 1: Discover raw images & generate illumination LoadData CSV only (do not assume .npy before illum runs)
-    illum_csv, _, resolved_plate, roles, n_fovs = build_load_data_csvs(
-        input_dir=Path(input_dir),
-        out_csv_dir=csv_dir,
-        illum_dir=None,
-        plate_id=plate_id,
-        channel_map_spec=channel_map,
-        use_jump_wgphalloidin_alias=is_jump_preset,
-        allow_incomplete_fovs=allow_incomplete_fovs,
-    )
-    print(
-        f"[cp4-cuda] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
-        flush=True,
-    )
-
-    # Step 2: Fail fast if illum_cppipe uses an unsupported format or integer bit depth for analysis,
-    # and freeze SHA-256 content hashes for every input file in the Step-1 manifest.
-    illum_df = _read_load_data_csv(illum_csv)
-    pre_contract = _inspect_illum_cppipe_contract(
-        illum_cppipe_resolved, illum_df, "auto", accelerated=accelerated
-    )
-    _validate_plate_illum_pipeline_formats(pre_contract["save_formats"], illum_cppipe_resolved)
-    manifest_hashes = _hash_manifest_inputs(illum_df)
-
-    # Step 3: Execute illumination and reconcile analysis LoadData strictly against THIS run's generated files
-    illum_res = run_illumination(
-        cppipe=illum_cppipe_resolved,
-        load_data_csv=illum_csv,
-        output_dir=illum_dir,
-        channels="auto",
-        workers=workers,
-        accelerated=accelerated,
-        backend=backend,
-    )
-    _verify_manifest_inputs(manifest_hashes, "between illumination and analysis")
-
-    generated_rel_set = set(illum_res.get("outputs", []))
-    by_row = illum_res.get("outputs_by_row_channel", [])
-    if len(by_row) != len(illum_df):
-        raise RuntimeError(
-            f"Illumination output row mapping length ({len(by_row)}) does not match frozen plate manifest "
-            f"({len(illum_df)} FOVs)."
+        # Step 1: Discover raw images ONCE into staging manifest (do not assume .npy before illum runs)
+        illum_csv, _, resolved_plate, roles, n_fovs = build_load_data_csvs(
+            input_dir=Path(input_dir),
+            out_csv_dir=csv_dir,
+            illum_dir=None,
+            plate_id=plate_id,
+            channel_map_spec=channel_map,
+            use_jump_wgphalloidin_alias=is_jump_preset,
+            allow_incomplete_fovs=allow_incomplete_fovs,
         )
-    generated_abs_paths: Set[Path] = set()
-    validated_cache: Dict[str, Path] = {}
+        print(
+            f"[cp4-cuda] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
+            flush=True,
+        )
 
-    def _validate_rel(ch: str, rel_fn: str) -> Path:
-        if rel_fn not in generated_rel_set:
+        # Step 2: Fail fast if illum_cppipe uses an unsupported format or integer bit depth for analysis,
+        # and freeze SHA-256 content hashes for every input file in the Step-1 manifest.
+        illum_df = _read_load_data_csv(illum_csv)
+        pre_contract = _inspect_illum_cppipe_contract(
+            illum_cppipe_resolved, illum_df, "auto", accelerated=accelerated
+        )
+        _validate_plate_illum_pipeline_formats(pre_contract["save_formats"], illum_cppipe_resolved)
+        manifest_hashes = _hash_manifest_inputs(illum_df)
+
+        # Step 3: Execute illumination into staging dir and reconcile strictly against THIS run's generated files
+        illum_res = run_illumination(
+            cppipe=illum_cppipe_resolved,
+            load_data_csv=illum_csv,
+            output_dir=illum_dir,
+            channels="auto",
+            workers=workers,
+            accelerated=accelerated,
+            backend=backend,
+        )
+        _verify_manifest_inputs(manifest_hashes, "between illumination and analysis")
+
+        generated_rel_set = set(illum_res.get("outputs", []))
+        by_row = illum_res.get("outputs_by_row_channel", [])
+        if len(by_row) != len(illum_df):
             raise RuntimeError(
-                f"Illumination channel {ch} expected {rel_fn!r}, which was not written in this run ({sorted(generated_rel_set)})."
+                f"Illumination output row mapping length ({len(by_row)}) does not match frozen plate manifest "
+                f"({len(illum_df)} FOVs)."
             )
-        if rel_fn not in validated_cache:
-            abs_fp = (illum_dir / rel_fn).resolve()
-            _validate_illumination_file_for_analysis(abs_fp)
-            validated_cache[rel_fn] = abs_fp
-            generated_abs_paths.add(abs_fp)
-        return validated_cache[rel_fn]
+        generated_abs_paths: Set[Path] = set()
+        validated_cache: Dict[str, Path] = {}
 
-    for row_map in by_row:
-        for ch, rel_fn in row_map.items():
-            _validate_rel(ch, rel_fn)
+        def _validate_rel(ch: str, rel_fn: str) -> Path:
+            if rel_fn not in generated_rel_set:
+                raise RuntimeError(
+                    f"Illumination channel {ch} expected {rel_fn!r}, which was not written in this run ({sorted(generated_rel_set)})."
+                )
+            if rel_fn not in validated_cache:
+                abs_fp = (illum_dir / rel_fn).resolve()
+                _validate_illumination_file_for_analysis(abs_fp)
+                validated_cache[rel_fn] = abs_fp
+                generated_abs_paths.add(abs_fp)
+            return validated_cache[rel_fn]
 
-    if not generated_abs_paths:
-        raise ValueError(
-            f"Illumination step for plate {resolved_plate} produced no channel-mapped outputs usable by analysis "
-            f"(outputs={illum_res.get('outputs', [])})."
+        for row_map in by_row:
+            for ch, rel_fn in row_map.items():
+                _validate_rel(ch, rel_fn)
+
+        if not generated_abs_paths:
+            raise ValueError(
+                f"Illumination step for plate {resolved_plate} produced no channel-mapped outputs usable by analysis "
+                f"(outputs={illum_res.get('outputs', [])})."
+            )
+
+        # Step 4: Build load_data_with_illum.csv strictly from the frozen Step-1 manifest (`illum_df`) and
+        # per-row validated illumination maps — never re-scan `input_dir`.
+        analysis_rows: List[Dict[str, str]] = []
+        for r_idx in range(len(illum_df)):
+            src_row = illum_df.iloc[r_idx]
+            ar: Dict[str, str] = {
+                col: str(src_row[col])
+                for col in illum_df.columns
+                if col.startswith("Metadata_")
+            }
+            row_illum = by_row[r_idx]
+            for r in roles:
+                cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(r, r) if is_jump_preset else r
+                ar[f"PathName_Orig{cp_role}"] = str(src_row[f"PathName_Orig{r}"])
+                ar[f"FileName_Orig{cp_role}"] = str(src_row[f"FileName_Orig{r}"])
+                if r in row_illum:
+                    abs_fp = validated_cache[row_illum[r]]
+                    ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
+                    ar[f"FileName_Illum{cp_role}"] = abs_fp.name
+            for ch, rel_fn in row_illum.items():
+                cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(ch, ch) if is_jump_preset else ch
+                if f"FileName_Illum{cp_role}" not in ar:
+                    abs_fp = validated_cache[rel_fn]
+                    ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
+                    ar[f"FileName_Illum{cp_role}"] = abs_fp.name
+            analysis_rows.append(ar)
+
+        analysis_csv = csv_dir / "load_data_with_illum.csv"
+        analysis_df = pd.DataFrame(analysis_rows, dtype=str)
+        analysis_df.to_csv(analysis_csv, index=False)
+        for col in analysis_df.columns:
+            if col.startswith("FileName_Illum"):
+                pcol = "PathName_" + col[len("FileName_") :]
+                if pcol not in analysis_df.columns:
+                    raise ValueError(f"Generated analysis LoadData missing {pcol} for {col}")
+                for p_val, f_val in set(zip(analysis_df[pcol].tolist(), analysis_df[col].tolist())):
+                    ref_fp = (Path(p_val) / f_val).resolve()
+                    if ref_fp not in generated_abs_paths:
+                        raise RuntimeError(
+                            f"Refusing to run analysis with stale or unverified illumination file {ref_fp}; "
+                            f"expected one of {sorted(str(p) for p in generated_abs_paths)}"
+                        )
+        _validate_load_data_against_cppipe(
+            analysis_cppipe_resolved,
+            analysis_df,
+            disable_outlines=disable_outlines,
+            disable_image_quality=disable_image_quality,
         )
 
-    # Step 4: Build load_data_with_illum.csv strictly from the frozen Step-1 manifest (`illum_df`) and
-    # per-row validated illumination maps — never re-scan `input_dir`, so ongoing microscope writes cannot
-    # desynchronize illumination and analysis or misbind per-well illumination maps.
-    from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE
+        # Step 5: Execute analysis into staging directory, verify input hashes, then publish atomically
+        analysis_res = run_analysis(
+            cppipe=analysis_cppipe_resolved,
+            load_data_csv=analysis_csv,
+            output_dir=run_stage,
+            workers=workers,
+            gpu=gpu,
+            backend=backend,
+            streams=streams,
+            accelerated=accelerated,
+            merge_csv=True,
+            write_parquet=write_parquet,
+            disable_outlines=disable_outlines,
+            disable_image_quality=disable_image_quality,
+        )
+        _verify_manifest_inputs(manifest_hashes, "during analysis")
 
-    analysis_rows: List[Dict[str, str]] = []
-    for r_idx in range(len(illum_df)):
-        src_row = illum_df.iloc[r_idx]
-        ar: Dict[str, str] = {
-            col: str(src_row[col])
-            for col in illum_df.columns
-            if col.startswith("Metadata_")
+        # Rewrite staged `run_stage` path/URL prefixes to final `output_dir` before publishing
+        _rewrite_plate_stage_refs(
+            run_stage,
+            output_dir,
+            _cp_string_metadata_columns(illum_df),
+            write_parquet=write_parquet,
+        )
+        combined = {
+            "plate_id": resolved_plate,
+            "channels": roles,
+            "n_fovs": n_fovs,
+            "illumination": illum_res,
+            "analysis": analysis_res,
+            "end_to_end_wall_seconds": round(time.perf_counter() - t0, 3),
         }
-        row_illum = by_row[r_idx]
-        for r in roles:
-            cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(r, r) if is_jump_preset else r
-            ar[f"PathName_Orig{cp_role}"] = str(src_row[f"PathName_Orig{r}"])
-            ar[f"FileName_Orig{cp_role}"] = str(src_row[f"FileName_Orig{r}"])
-            if r in row_illum:
-                abs_fp = validated_cache[row_illum[r]]
-                ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
-                ar[f"FileName_Illum{cp_role}"] = abs_fp.name
-        # Bind any additional channel saved by illumination (e.g. custom role names)
-        for ch, rel_fn in row_illum.items():
-            cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(ch, ch) if is_jump_preset else ch
-            if f"FileName_Illum{cp_role}" not in ar:
-                abs_fp = validated_cache[rel_fn]
-                ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
-                ar[f"FileName_Illum{cp_role}"] = abs_fp.name
-        analysis_rows.append(ar)
-
-    analysis_csv = csv_dir / "load_data_with_illum.csv"
-    analysis_df = pd.DataFrame(analysis_rows, dtype=str)
-    analysis_df.to_csv(analysis_csv, index=False)
-    for col in analysis_df.columns:
-        if col.startswith("FileName_Illum"):
-            pcol = "PathName_" + col[len("FileName_") :]
-            if pcol not in analysis_df.columns:
-                raise ValueError(f"Generated analysis LoadData missing {pcol} for {col}")
-            for p_val, f_val in set(zip(analysis_df[pcol].tolist(), analysis_df[col].tolist())):
-                ref_fp = (Path(p_val) / f_val).resolve()
-                if ref_fp not in generated_abs_paths:
-                    raise RuntimeError(
-                        f"Refusing to run analysis with stale or unverified illumination file {ref_fp}; "
-                        f"expected one of {sorted(str(p) for p in generated_abs_paths)}"
-                    )
-    _validate_load_data_against_cppipe(
-        analysis_cppipe_resolved,
-        analysis_df,
-        disable_outlines=disable_outlines,
-        disable_image_quality=disable_image_quality,
-    )
-
-    analysis_res = run_analysis(
-        cppipe=analysis_cppipe_resolved,
-        load_data_csv=analysis_csv,
-        output_dir=output_dir,
-        workers=workers,
-        gpu=gpu,
-        backend=backend,
-        streams=streams,
-        accelerated=accelerated,
-        merge_csv=True,
-        write_parquet=write_parquet,
-        disable_outlines=disable_outlines,
-        disable_image_quality=disable_image_quality,
-    )
-    _verify_manifest_inputs(manifest_hashes, "during analysis")
-    combined = {
-        "plate_id": resolved_plate,
-        "channels": roles,
-        "n_fovs": n_fovs,
-        "illumination": illum_res,
-        "analysis": analysis_res,
-        "end_to_end_wall_seconds": round(time.perf_counter() - t0, 3),
-    }
-    (output_dir / "cp4_cuda_plate_receipt.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
-    return combined
+        (run_stage / "cp4_cuda_plate_receipt.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
+        _publish_plate_stage(run_stage, output_dir)
+        return combined
+    finally:
+        shutil.rmtree(run_stage, ignore_errors=True)

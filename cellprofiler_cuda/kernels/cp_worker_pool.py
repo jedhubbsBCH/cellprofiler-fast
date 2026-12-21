@@ -967,6 +967,27 @@ def run_analysis_pool(
                             p.terminate()
                     break
             except _pyqueue.Empty:
+                # Drain any results that arrived right at the timeout boundary before checking dead workers
+                drained_any = False
+                while len(reported_wids) < eff_workers:
+                    try:
+                        wid, n_done, elapsed, err, w_fb = result_q.get_nowait()
+                        drained_any = True
+                        reported_wids.add(int(wid))
+                        worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
+                        all_fallbacks.update(w_fb)
+                        if err is not None:
+                            errors.append(f"Worker {wid}:\n{err}")
+                            for p in procs:
+                                if p.is_alive():
+                                    p.terminate()
+                            break
+                    except _pyqueue.Empty:
+                        break
+                if errors or len(reported_wids) >= eff_workers or drained_any:
+                    if errors:
+                        break
+                    continue
                 # Detect workers that exited/crashed without reporting to result_q
                 dead_unreported = [
                     (idx, p)
@@ -974,6 +995,36 @@ def run_analysis_pool(
                     if idx not in reported_wids and not p.is_alive()
                 ]
                 if dead_unreported:
+                    # Give clean-exit workers a brief grace drain for mp.Queue feeder thread flush
+                    if all(p.exitcode == 0 for _, p in dead_unreported):
+                        time.sleep(0.05)
+                        got_late = False
+                        while len(reported_wids) < eff_workers:
+                            try:
+                                wid, n_done, elapsed, err, w_fb = result_q.get_nowait()
+                                got_late = True
+                                reported_wids.add(int(wid))
+                                worker_stats.append({"worker_id": wid, "fovs": n_done, "seconds": round(elapsed, 3)})
+                                all_fallbacks.update(w_fb)
+                                if err is not None:
+                                    errors.append(f"Worker {wid}:\n{err}")
+                                    for p in procs:
+                                        if p.is_alive():
+                                            p.terminate()
+                                    break
+                            except _pyqueue.Empty:
+                                break
+                        if errors:
+                            break
+                        if got_late:
+                            continue
+                        dead_unreported = [
+                            (idx, p)
+                            for idx, p in enumerate(procs)
+                            if idx not in reported_wids and not p.is_alive()
+                        ]
+                        if not dead_unreported:
+                            continue
                     for idx, p in dead_unreported:
                         errors.append(
                             f"Worker {idx} (pid={p.pid}) exited unexpectedly with code {p.exitcode}"

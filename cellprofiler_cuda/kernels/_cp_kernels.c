@@ -4413,6 +4413,22 @@ int haralick_quantize_single_f32(const float *img, int64_t n, int32_t nlevels, i
         divisor = (double)d;
     }
     const double step = 1.0 / (double)nlevels;
+    /* For a power-of-two nlevels, step is an exact power of two and 0 <= normalized <= 1, so NumPy's
+     * floor_divide(normalized, step) (fmod-based npy_divmod) is exactly floor(normalized * nlevels):
+     * fmod is exact, normalized - fmod(normalized, step) is an exact multiple of step, and scaling by a
+     * power of two is exact. Other nlevels use the operation-for-operation replica. */
+    if ((nlevels & (nlevels - 1)) == 0) {
+        const double scale = (double)nlevels;
+        for (int64_t i = 0; i < n; ++i) {
+            float diff = img[i] - lmin;
+            double normalized = (double)diff / divisor;
+            int32_t qi = (int32_t)floor(normalized * scale);
+            if (qi < 0) qi = 0;
+            if (qi > nlevels - 1) qi = nlevels - 1;
+            out_q[i] = (int8_t)qi;
+        }
+        return 0;
+    }
     for (int64_t i = 0; i < n; ++i) {
         float diff = img[i] - lmin;
         double normalized = (double)diff / divisor;
@@ -4449,15 +4465,27 @@ int64_t haralick_cooc_single_i8(
         return -1; /* (0, <= 0) is not a valid centrosome offset; caller falls back */
     }
     if (rows <= 0 || cols <= 0) return 0;
+    /* Four interleaved sub-histograms break the increment dependency on runs of identical pairs;
+     * integer counts are exact in any order. */
+    const int32_t nb = nlevels * nlevels;
+    int64_t *sub = (int64_t *)calloc((size_t)nb * 4, sizeof(int64_t));
+    if (!sub) return -1;
     int64_t npairs = 0;
     for (int32_t r = 0; r < rows; ++r) {
         const int8_t *ra = q + (int64_t)(ay0 + r) * W + ax0;
         const int8_t *rb = q + (int64_t)(by0 + r) * W + bx0;
-        for (int32_t c = 0; c < cols; ++c) {
-            out_counts[(int32_t)ra[c] * nlevels + (int32_t)rb[c]]++;
+        int32_t c = 0;
+        for (; c + 4 <= cols; c += 4) {
+            sub[(int32_t)ra[c] * nlevels + (int32_t)rb[c]]++;
+            sub[nb + (int32_t)ra[c + 1] * nlevels + (int32_t)rb[c + 1]]++;
+            sub[2 * nb + (int32_t)ra[c + 2] * nlevels + (int32_t)rb[c + 2]]++;
+            sub[3 * nb + (int32_t)ra[c + 3] * nlevels + (int32_t)rb[c + 3]]++;
         }
+        for (; c < cols; ++c) sub[(int32_t)ra[c] * nlevels + (int32_t)rb[c]]++;
         npairs += cols;
     }
+    for (int32_t k = 0; k < nb; ++k) out_counts[k] = sub[k] + sub[nb + k] + sub[2 * nb + k] + sub[3 * nb + k];
+    free(sub);
     return npairs;
 }
 
@@ -4492,5 +4520,207 @@ int miq_grid_stats_f32(
         }
     }
     free(jlab);
+    return 0;
+}
+
+/* Unmasked focus grid for one scale. Within an image row each grid cell covers one contiguous run of
+ * columns, so a cell's running sum is loaded once, advanced pixel by pixel in column order and stored back:
+ * the same sequence of double additions as np.bincount (rows in order, columns in order). Four cells of a
+ * row are advanced together (independent chains). Counts are integers. */
+static int grid_runs_unmasked_f32(
+    const float *img, int32_t H, int32_t W, int32_t m, int32_t n, const double *lm, double *out_sum, int64_t *out_cnt
+) {
+    int32_t *start = (int32_t *)malloc(((size_t)n + 1) * sizeof(int32_t));
+    if (!start) return -1;
+    /* run r = columns with int(j * n / W) == r; labels are increasing in j and every r in [0, n) occurs */
+    int32_t r = 0;
+    start[0] = 0;
+    for (int32_t j = 0; j < W; ++j) {
+        int32_t lab = (int32_t)(((double)j * (double)n) / (double)W);
+        while (r < lab) start[++r] = j;
+    }
+    while (r < n) start[++r] = W;
+    for (int32_t i = 0; i < H; ++i) {
+        const int32_t base = (int32_t)(((double)i * (double)m) / (double)H) * n + 1;
+        const float *row = img + (int64_t)i * W;
+        int32_t g = 0;
+        for (; g + 4 <= n; g += 4) {
+            const int32_t s0 = start[g], s1 = start[g + 1], s2 = start[g + 2], s3 = start[g + 3], e3 = start[g + 4];
+            const int32_t l0 = s1 - s0, l1 = s2 - s1, l2 = s3 - s2, l3 = e3 - s3;
+            int32_t lmin = l0;
+            if (l1 < lmin) lmin = l1;
+            if (l2 < lmin) lmin = l2;
+            if (l3 < lmin) lmin = l3;
+            double a0 = out_sum[base + g], a1 = out_sum[base + g + 1], a2 = out_sum[base + g + 2], a3 = out_sum[base + g + 3];
+            if (lm == NULL) {
+                int32_t t = 0;
+                for (; t < lmin; ++t) {
+                    a0 += (double)row[s0 + t];
+                    a1 += (double)row[s1 + t];
+                    a2 += (double)row[s2 + t];
+                    a3 += (double)row[s3 + t];
+                }
+                for (int32_t u = t; u < l0; ++u) a0 += (double)row[s0 + u];
+                for (int32_t u = t; u < l1; ++u) a1 += (double)row[s1 + u];
+                for (int32_t u = t; u < l2; ++u) a2 += (double)row[s2 + u];
+                for (int32_t u = t; u < l3; ++u) a3 += (double)row[s3 + u];
+                out_cnt[base + g] += l0;
+                out_cnt[base + g + 1] += l1;
+                out_cnt[base + g + 2] += l2;
+                out_cnt[base + g + 3] += l3;
+            } else {
+                const double m0 = lm[base + g], m1 = lm[base + g + 1], m2 = lm[base + g + 2], m3 = lm[base + g + 3];
+                int32_t t = 0;
+                for (; t < lmin; ++t) {
+                    double d0 = (double)row[s0 + t] - m0, d1 = (double)row[s1 + t] - m1;
+                    double d2 = (double)row[s2 + t] - m2, d3 = (double)row[s3 + t] - m3;
+                    a0 += d0 * d0;
+                    a1 += d1 * d1;
+                    a2 += d2 * d2;
+                    a3 += d3 * d3;
+                }
+                for (int32_t u = t; u < l0; ++u) { double d = (double)row[s0 + u] - m0; a0 += d * d; }
+                for (int32_t u = t; u < l1; ++u) { double d = (double)row[s1 + u] - m1; a1 += d * d; }
+                for (int32_t u = t; u < l2; ++u) { double d = (double)row[s2 + u] - m2; a2 += d * d; }
+                for (int32_t u = t; u < l3; ++u) { double d = (double)row[s3 + u] - m3; a3 += d * d; }
+            }
+            out_sum[base + g] = a0;
+            out_sum[base + g + 1] = a1;
+            out_sum[base + g + 2] = a2;
+            out_sum[base + g + 3] = a3;
+        }
+        for (; g < n; ++g) {
+            double a = out_sum[base + g];
+            if (lm == NULL) {
+                for (int32_t j = start[g]; j < start[g + 1]; ++j) a += (double)row[j];
+                out_cnt[base + g] += start[g + 1] - start[g];
+            } else {
+                const double mm = lm[base + g];
+                for (int32_t j = start[g]; j < start[g + 1]; ++j) { double d = (double)row[j] - mm; a += d * d; }
+            }
+            out_sum[base + g] = a;
+        }
+    }
+    free(start);
+    return 0;
+}
+
+/* Focus-score grid statistics for several scales in one pass over the image. Each scale's labels, sums
+ * and counts are exactly those of miq_grid_stats_f32 (same per-label sequential row-major accumulation);
+ * the scales only share the pixel reads, giving independent accumulation chains.
+ *   ms, ns: per-scale grid sizes; lms: per-scale local means (NULL for pass 1) or NULL array;
+ *   sums: per-scale zeroed double[m*n+1]; cnts: per-scale zeroed int64[m*n+1] (pass 1) or NULL array. */
+int miq_grid_stats_multi_f32(
+    const float *img, const uint8_t *mask, int32_t H, int32_t W, int32_t ns_scales,
+    const int32_t *ms, const int32_t *ns, const double *const *lms, double *const *sums, int64_t *const *cnts
+) {
+    if (H <= 0 || W <= 0 || ns_scales <= 0 || ns_scales > 16) return -1;
+    for (int32_t s = 0; s < ns_scales; ++s) if (ms[s] <= 0 || ns[s] <= 0) return -1;
+    if (mask == NULL) {
+        for (int32_t s = 0; s < ns_scales; ++s)
+            if (grid_runs_unmasked_f32(img, H, W, ms[s], ns[s], lms ? lms[s] : NULL, sums[s], lms ? NULL : cnts[s]) != 0)
+                return -1;
+        return 0;
+    }
+    int32_t *jlab = (int32_t *)malloc((size_t)W * (size_t)ns_scales * sizeof(int32_t));
+    if (!jlab) return -1;
+    for (int32_t s = 0; s < ns_scales; ++s)
+        for (int32_t j = 0; j < W; ++j)
+            jlab[(int64_t)s * W + j] = (int32_t)(((double)j * (double)ns[s]) / (double)W);
+    int32_t ilab[16];
+    const int pass2 = (lms != NULL);
+    for (int32_t i = 0; i < H; ++i) {
+        for (int32_t s = 0; s < ns_scales; ++s)
+            ilab[s] = (int32_t)(((double)i * (double)ms[s]) / (double)H) * ns[s] + 1;
+        const float *row = img + (int64_t)i * W;
+        const uint8_t *mrow = mask ? mask + (int64_t)i * W : NULL;
+        for (int32_t j = 0; j < W; ++j) {
+            const int masked = (mrow && !mrow[j]);
+            const double v = (double)row[j];
+            for (int32_t s = 0; s < ns_scales; ++s) {
+                const int32_t lab = masked ? 0 : ilab[s] + jlab[(int64_t)s * W + j];
+                if (!pass2) {
+                    sums[s][lab] += v;
+                    cnts[s][lab] += 1;
+                } else if (lab > 0) {
+                    const double d = v - lms[s][lab];
+                    sums[s][lab] += d * d;
+                }
+            }
+        }
+    }
+    free(jlab);
+    return 0;
+}
+
+/* numpy.median of a float32 array (any shape, flattened), reproduced exactly:
+ *   odd n:  the (n/2)-th order statistic;  even n: float32((float32)(lo + hi) / 2) of the two middle ones
+ * (np.mean of the two partitioned float32 values). Order statistics are algorithm-independent except for
+ * signed zeros, so arrays containing -0.0 or NaN return -1 and the caller uses NumPy. */
+static inline uint32_t f32_key(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline float f32_from_key(uint32_t k) {
+    uint32_t u = (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+/* k-th smallest key (0-based) among keys[0..n), plus count of keys <= it. Two 16-bit histogram passes. */
+static int select_key_u32(const float *x, int64_t n, int64_t k, uint32_t *out_key, int64_t *out_le) {
+    int64_t *hist = (int64_t *)calloc(65536, sizeof(int64_t));
+    if (!hist) return -1;
+    for (int64_t i = 0; i < n; ++i) hist[f32_key(x[i]) >> 16]++;
+    int64_t below = 0;
+    uint32_t hi = 0;
+    for (uint32_t b = 0; b < 65536; ++b) {
+        if (below + hist[b] > k) { hi = b; break; }
+        below += hist[b];
+    }
+    memset(hist, 0, 65536 * sizeof(int64_t));
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t key = f32_key(x[i]);
+        if ((key >> 16) == hi) hist[key & 0xFFFFu]++;
+    }
+    int64_t kk = k - below, acc = 0;
+    uint32_t lo = 0;
+    for (uint32_t b = 0; b < 65536; ++b) {
+        if (acc + hist[b] > kk) { lo = b; acc += hist[b]; break; }
+        acc += hist[b];
+    }
+    free(hist);
+    *out_key = (hi << 16) | lo;
+    *out_le = below + acc;
+    return 0;
+}
+int median_f32_exact(const float *x, int64_t n, float *out) {
+    if (n <= 0) return -1;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t u;
+        memcpy(&u, &x[i], 4);
+        if (isnan(x[i]) || u == 0x80000000u) return -1;
+    }
+    const int64_t k2 = n / 2;
+    if (n % 2 == 1) {
+        uint32_t key; int64_t le;
+        if (select_key_u32(x, n, k2, &key, &le) != 0) return -1;
+        *out = f32_from_key(key);
+        return 0;
+    }
+    uint32_t key1; int64_t le1;
+    if (select_key_u32(x, n, k2 - 1, &key1, &le1) != 0) return -1;
+    uint32_t key2 = key1;
+    if (le1 <= k2) {
+        key2 = 0xFFFFFFFFu;
+        for (int64_t i = 0; i < n; ++i) {
+            uint32_t key = f32_key(x[i]);
+            if (key > key1 && key < key2) key2 = key;
+        }
+    }
+    volatile float s = f32_from_key(key1) + f32_from_key(key2);
+    volatile float m = s / 2.0f;
+    *out = m;
     return 0;
 }

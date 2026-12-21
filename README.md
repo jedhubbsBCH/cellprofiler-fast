@@ -1,6 +1,6 @@
 # cellprofiler-cuda
 
-Run CellProfiler 4.2.8¹ pipelines about 9× faster than stock CellProfiler on the same computer, or about 11× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
+Run CellProfiler 4.2.8¹ pipelines about 10× faster than stock CellProfiler on the same computer, or about 12× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
 
@@ -118,13 +118,13 @@ Both datasets use the bundled JUMP-style 5-channel analysis pipeline, including 
 
 | | Stock (48 containers) | CPU mode | + GPU |
 |---|---:|---:|---:|
-| Analysis | 207 s | 22.3 s (9.3×) | 19.5 s (10.6×) |
-| Analysis + CSV merge | 217 s | 31.9 s (6.8×) | 29.2 s (7.4×) |
+| Analysis | 207 s | 20.2 s (10.3×) | 17.1 s (12.1×) |
+| Analysis + CSV merge | 217 s | 29.4 s (7.4×) | 26.4 s (8.2×) |
 | Illumination (5 channels) | 42.9 s | 2.8 s (15×) | |
 
 All 4,652 columns pass parity against stock (847 bit-identical, largest absolute difference 2.8 × 10⁻⁵); CPU and GPU mode give identical output.
 
-**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view.** This dataset is not public:
+**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view.** This dataset is not public. Measured at commit `44da541`, before the latest `MeasureImageQuality` speedup, which cut that module from 4.9 to 2.8 s per field of view under full load on the public set:
 
 | | Stock (48 containers) | CPU mode | + GPU |
 |---|---:|---:|---:|
@@ -191,7 +191,7 @@ cellprofiler-cuda keeps the official CellProfiler 4.2.8 container image unchange
   - CellProfiler is loaded once, then forked into one worker per core. Workers pull fields of view from a shared queue.
   - Per-image measurements are kept in memory instead of a temporary HDF5 file.
   - Object tables are streamed straight to CSV from C.
-  - `MeasureImageQuality` Haralick correlation and focus-score grid reductions run in exact C99.
+  - `MeasureImageQuality`: Haralick correlation, focus-score grid reductions, power-spectrum radial binning, and intensity medians run in exact C99 or exact NumPy equivalents.
 - **On the host:** an optional CUDA server receives work from the container through shared memory. About ten heavy operations are offloaded:
   - granularity, Costes colocalization, rank-weighted colocalization;
   - Zernike moments, Haralick texture;

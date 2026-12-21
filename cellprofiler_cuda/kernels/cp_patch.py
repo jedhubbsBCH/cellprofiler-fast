@@ -187,6 +187,12 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
         c_vp, c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_vp, c_vp, c_vp,
     ]
     lib.miq_grid_stats_f32.restype = ctypes.c_int
+    lib.miq_grid_stats_multi_f32.argtypes = [
+        c_vp, c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_vp, c_vp, c_vp, c_vp, c_vp,
+    ]
+    lib.miq_grid_stats_multi_f32.restype = ctypes.c_int
+    lib.median_f32_exact.argtypes = [c_vp, ctypes.c_int64, c_vp]
+    lib.median_f32_exact.restype = ctypes.c_int
 
     # 8. Object pixel CSR
     lib.build_object_pixel_csr.argtypes = [
@@ -3463,31 +3469,44 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
                 if mean_image_value > 0:
                     focus_score = np.sum(squared_normalized_image) / (np.product(pixel_data.shape) * mean_image_value)
 
-            local_focus_score = []
-            for scale_group in image_group.scale_groups:
-                scale = scale_group.scale.value
+            # Grid sums for every scale in one pass over the image (same per-label accumulation order as
+            # np.bincount for each scale), then CellProfiler's per-scale arithmetic unchanged.
+            scales = [scale_group.scale.value for scale_group in image_group.scale_groups]
+            grids = []
+            for scale in scales:
                 m, n = (np.array(shape) + scale - 1) // scale
                 n_lab = int(m * n + 1)
-                grid_range = np.arange(0, m * n + 1, dtype=np.int32)
-                sums = np.zeros(n_lab, dtype=np.float64)
-                cnts = np.zeros(n_lab, dtype=np.int64)
-                mask_ptr = mask_c.ctypes.data if mask_c is not None else None
-                if lib.miq_grid_stats_f32(
-                    full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), int(m), int(n),
-                    None, sums.ctypes.data, cnts.ctypes.data,
-                ) != 0:
-                    return orig_focus(self, image_group, workspace)
+                grids.append((int(m), int(n), n_lab, np.arange(0, m * n + 1, dtype=np.int32),
+                              np.zeros(n_lab, dtype=np.float64), np.zeros(n_lab, dtype=np.int64),
+                              np.zeros(n_lab, dtype=np.float64)))
+            k = len(grids)
+            mask_ptr = mask_c.ctypes.data if mask_c is not None else None
+            ms_arr = np.array([g[0] for g in grids], dtype=np.int32)
+            ns_arr = np.array([g[1] for g in grids], dtype=np.int32)
+            # Pointer tables stay referenced (local names) for the duration of each C call
+            sum_ptrs = (ctypes.c_void_p * max(k, 1))(*[g[4].ctypes.data for g in grids])
+            cnt_ptrs = (ctypes.c_void_p * max(k, 1))(*[g[5].ctypes.data for g in grids])
+            sq_ptrs = (ctypes.c_void_p * max(k, 1))(*[g[6].ctypes.data for g in grids])
+            if k and lib.miq_grid_stats_multi_f32(
+                full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), k,
+                ms_arr.ctypes.data, ns_arr.ctypes.data, None, ctypes.addressof(sum_ptrs), ctypes.addressof(cnt_ptrs),
+            ) != 0:
+                return orig_focus(self, image_group, workspace)
+            lms = []
+            for (_m, _n, _nl, grid_range, sums, cnts, _sq) in grids:
                 # scipy.ndimage.mean: bincount sums / bincount counts as float64 (0/0 -> nan for empty labels)
                 with np.errstate(invalid="ignore", divide="ignore"):
-                    local_means = fix(sums[grid_range] / np.asanyarray(cnts[grid_range]).astype(np.float64))
-                sq_sums = np.zeros(n_lab, dtype=np.float64)
-                lm_c = np.ascontiguousarray(local_means, dtype=np.float64)
-                if lib.miq_grid_stats_f32(
-                    full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), int(m), int(n),
-                    lm_c.ctypes.data, sq_sums.ctypes.data, None,
-                ) != 0:
-                    return orig_focus(self, image_group, workspace)
+                    lms.append(fix(sums[grid_range] / np.asanyarray(cnts[grid_range]).astype(np.float64)))
+            lm_cs = [np.ascontiguousarray(lm, dtype=np.float64) for lm in lms]
+            lm_ptrs = (ctypes.c_void_p * max(k, 1))(*[lm.ctypes.data for lm in lm_cs])
+            if k and lib.miq_grid_stats_multi_f32(
+                full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), k,
+                ms_arr.ctypes.data, ns_arr.ctypes.data, ctypes.addressof(lm_ptrs), ctypes.addressof(sq_ptrs), None,
+            ) != 0:
+                return orig_focus(self, image_group, workspace)
 
+            local_focus_score = []
+            for (_m, _n, _nl, grid_range, _sums, cnts, sq_sums), local_means in zip(grids, lms):
                 grid_mask = (local_means != 0) & ~np.isnan(local_means)
                 nz_grid_range = grid_range[grid_mask]
                 if len(nz_grid_range) and nz_grid_range[0] == 0:
@@ -3502,6 +3521,7 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
                     local_norm_median = np.median(local_norm_var)
                     if np.isfinite(local_norm_median) and local_norm_median > 0:
                         local_focus_score[-1] = np.var(local_norm_var) / local_norm_median
+            scale = scales[-1] if scales else None
 
             focus_score_name = "{}_{}_{}".format(miq.C_IMAGE_QUALITY, miq.F_FOCUS_SCORE, image_name)
             workspace.add_measurement("Image", focus_score_name, focus_score)
@@ -3516,6 +3536,178 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
         return result
 
     miq.MeasureImageQuality.calculate_focus_scores = fast_calculate_focus_scores
+
+    def _median(a):
+        """numpy.median, with float32 arrays free of NaN and -0.0 done by exact selection in C."""
+        if isinstance(a, np.ndarray) and a.dtype == np.float32 and a.size > 0:
+            c = np.ascontiguousarray(a)
+            out = np.zeros(1, dtype=np.float32)
+            if lib.median_f32_exact(c.ctypes.data, int(c.size), out.ctypes.data) == 0:
+                return out[0]
+        return np.median(a)
+
+    def _more_than_one_unique(a) -> bool:
+        """len(numpy.unique(a)) > 1 without sorting (NumPy 1.24 unique collapses all NaNs into one)."""
+        a = np.asarray(a)
+        if a.size < 2:
+            return False
+        if a.dtype.kind == "c":
+            return len(np.unique(a)) > 1
+        if a.dtype.kind == "f":
+            nan = np.isnan(a)
+            if nan.any():
+                return not bool(nan.all())
+        return bool(a.min() != a.max())
+
+    _rps_cache = {}
+
+    def _rps_selection(shape):
+        """Pixels (ravel order) whose radius label is one of rps()'s summed labels, and those labels."""
+        hit = _rps_cache.get(shape)
+        if hit is None:
+            radii2 = (np.arange(shape[0]).reshape((shape[0], 1)) ** 2) + (np.arange(shape[1]) ** 2)
+            radii2 = np.minimum(radii2, np.flipud(radii2))
+            radii2 = np.minimum(radii2, np.fliplr(radii2))
+            radii = (np.floor(np.sqrt(radii2)).astype(int) + 1).ravel()
+            maxwidth = min(shape[0], shape[1]) / 8.0
+            labels = np.arange(2, np.floor(maxwidth)).astype(int).tolist()
+            if labels:
+                sel = np.flatnonzero((radii >= labels[0]) & (radii <= labels[-1]))
+                hit = (labels, sel, radii[sel], labels[-1] + 1)
+            else:
+                hit = (labels, None, None, 0)
+            if len(_rps_cache) > 8:
+                _rps_cache.clear()
+            _rps_cache[shape] = hit
+        return hit
+
+    def fast_rps(img):
+        """centrosome.radial_power_spectrum.rps. Only pixels in the summed radius labels are binned; np.bincount
+        adds each label's values in ravel order either way, so the sums are identical."""
+        assert img.ndim == 2
+        labels, sel, rsel, minlength = _rps_selection(tuple(img.shape))
+        if img.ptp() > 0:
+            img = img / _median(abs(img - img.mean()))  # intensity invariant
+        f = rps_mod.fft2(img - np.mean(img))
+        if len(labels) > 0:
+            mag = abs(f.ravel()[sel])
+            power = mag ** 2
+            magsum = np.bincount(rsel, weights=mag, minlength=minlength)[labels]
+            powersum = np.bincount(rsel, weights=power, minlength=minlength)[labels]
+            return np.array(labels), np.array(magsum), np.array(powersum)
+        return [2], [0], [0]
+
+    import centrosome.radial_power_spectrum as rps_mod
+    import scipy.linalg
+
+    def fast_calculate_power_spectrum(self, image_group, workspace):
+        result = []
+        for image_name in self.images_to_process(image_group, workspace):
+            image = workspace.image_set.get_image(image_name, must_be_grayscale=True)
+
+            if image.dimensions == 3:
+                continue
+
+            pixel_data = image.pixel_data
+
+            if image.has_mask:
+                pixel_data = np.array(pixel_data)  # make a copy
+                masked_pixels = pixel_data[image.mask]
+                pixel_count = np.product(masked_pixels.shape)
+                if pixel_count > 0:
+                    pixel_data[~image.mask] = np.mean(masked_pixels)
+                else:
+                    pixel_data[~image.mask] = 0
+
+            radii, magnitude, power = fast_rps(pixel_data)
+            if sum(magnitude) > 0 and _more_than_one_unique(pixel_data):
+                valid = magnitude > 0
+                radii = radii[valid].reshape((-1, 1))
+                power = power[valid].reshape((-1, 1))
+                if radii.shape[0] > 1:
+                    idx = np.isfinite(np.log(power))
+                    powerslope = scipy.linalg.basic.lstsq(
+                        np.hstack(
+                            (
+                                np.log(radii)[idx][:, np.newaxis],
+                                np.ones(radii.shape)[idx][:, np.newaxis],
+                            )
+                        ),
+                        np.log(power)[idx][:, np.newaxis],
+                    )[0][0]
+                else:
+                    powerslope = 0
+            else:
+                powerslope = 0
+
+            workspace.add_measurement(
+                "Image",
+                "{}_{}_{}".format(miq.C_IMAGE_QUALITY, miq.F_POWER_SPECTRUM_SLOPE, image_name),
+                powerslope,
+            )
+            result += [["{} {}".format(image_name, miq.F_POWER_SPECTRUM_SLOPE), "{:.1f}".format(float(powerslope))]]
+        return result
+
+    miq.MeasureImageQuality.calculate_power_spectrum = fast_calculate_power_spectrum
+
+    def fast_run_intensity_measurement(self, image_name, workspace):
+        """CellProfiler's run_intensity_measurement with the two medians done by exact selection."""
+        image = workspace.image_set.get_image(image_name, must_be_grayscale=True)
+        pixels = image.pixel_data
+        if image.has_mask:
+            pixels = pixels[image.mask]
+
+        volumetric = workspace.pipeline.volumetric()
+        area_text, area_measurement = (
+            ("Volume", miq.F_TOTAL_VOLUME) if volumetric else ("Area", miq.F_TOTAL_AREA)
+        )
+
+        pixel_count = np.product(pixels.shape)
+        if pixel_count == 0:
+            pixel_sum = 0
+            pixel_mean = 0
+            pixel_std = 0
+            pixel_mad = 0
+            pixel_median = 0
+            pixel_min = 0
+            pixel_max = 0
+        else:
+            pixel_sum = np.sum(pixels)
+            pixel_mean = pixel_sum / float(pixel_count)
+            pixel_std = np.std(pixels)
+            pixel_median = _median(pixels)
+            pixel_mad = _median(np.abs(pixels - pixel_median))
+            pixel_min = np.min(pixels)
+            pixel_max = np.max(pixels)
+
+        m = workspace.measurements
+        for feature, value in (
+            (area_measurement, pixel_count),
+            (miq.F_TOTAL_INTENSITY, pixel_sum),
+            (miq.F_MEAN_INTENSITY, pixel_mean),
+            (miq.F_MEDIAN_INTENSITY, pixel_median),
+            (miq.F_STD_INTENSITY, pixel_std),
+            (miq.F_MAD_INTENSITY, pixel_mad),
+            (miq.F_MAX_INTENSITY, pixel_max),
+            (miq.F_MIN_INTENSITY, pixel_min),
+        ):
+            m.add_image_measurement("_".join((miq.C_IMAGE_QUALITY, feature, image_name)), value)
+
+        return [
+            ["{} {}".format(image_name, feature_name), "{:.2f}".format(value)]
+            for feature_name, value in (
+                ("Total intensity", pixel_sum),
+                ("Mean intensity", pixel_mean),
+                ("Median intensity", pixel_median),
+                ("Std intensity", pixel_std),
+                ("MAD intensity", pixel_mad),
+                ("Min intensity", pixel_min),
+                ("Max intensity", pixel_max),
+                ("Total {}".format(area_text), pixel_count),
+            )
+        ]
+
+    miq.MeasureImageQuality.run_intensity_measurement = fast_run_intensity_measurement
 
 
 def apply_cp_accel_patches(

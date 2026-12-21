@@ -194,8 +194,9 @@ print("ALL_CONTAINER_C99_AND_FALLBACK_TESTS_PASSED")
 
 
 def test_measure_image_quality_exact_in_container() -> None:
-    """The C99 MeasureImageQuality paths (Haralick correlation, focus scores) must reproduce CellProfiler
-    4.2.8 bit for bit: every ImageQuality measurement and every centrosome Haralick feature."""
+    """The exact MeasureImageQuality paths (Haralick correlation, focus scores, power spectrum, intensity
+    medians) must reproduce CellProfiler 4.2.8 bit for bit: every ImageQuality measurement (same type and
+    bytes) and every centrosome Haralick feature."""
     so_path = ensure_cp_accel_so()
     assert so_path.is_file() and c99_source_hash() in so_path.name
     script = r"""
@@ -211,7 +212,8 @@ import centrosome.haralick as ch
 import cellprofiler.modules.measureimagequality as miq
 from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_measure_image_quality
 
-orig = {k: getattr(miq.MeasureImageQuality, k) for k in ("calculate_focus_scores", "calculate_correlation")}
+orig = {k: getattr(miq.MeasureImageQuality, k) for k in (
+    "calculate_focus_scores", "calculate_correlation", "calculate_power_spectrum", "run_intensity_measurement")}
 orig_init = ch.Haralick.__init__
 _patch_measure_image_quality(load_cp_kernels())
 patched = {k: getattr(miq.MeasureImageQuality, k) for k in orig}
@@ -227,6 +229,11 @@ images = {
     "Masked": (masked, mask),
     "Constant": (np.full((64, 96), 0.25, np.float32), None),
     "Tiny": (rng.uniform(0, 1, (30, 41)).astype(np.float32), None),
+    "Camera": ((rng.integers(0, 4096, (270, 333)) / 65535).astype(np.float32), None),
+    "CameraMasked": ((rng.integers(0, 4096, (270, 333)) / 65535).astype(np.float32), rng.random((270, 333)) > 0.2),
+    "Signed": (np.where(rng.random((96, 97)) < 0.3, -0.0, rng.normal(0, 1, (96, 97))).astype(np.float32), None),
+    "WithNaN": (np.where(rng.random((80, 81)) < 0.01, np.nan, rng.random((80, 81))).astype(np.float32), None),
+    "Float64": (rng.uniform(0, 1, (64, 65)), None),
 }
 
 def measure(variant):
@@ -259,9 +266,10 @@ def measure(variant):
 a = measure(orig)
 b = measure(patched)
 assert set(a) == set(b) and len(a) >= 4 * 12, (len(a), sorted(set(a) ^ set(b))[:5])
-diff = [f for f in a if not (a[f] == b[f] or (np.isnan(a[f]) and np.isnan(b[f])))]
+diff = [f for f in a if not (type(a[f]) is type(b[f]) and np.asarray(a[f]).tobytes() == np.asarray(b[f]).tobytes())]
 assert not diff, [(f, a[f], b[f]) for f in diff[:5]]
 assert any("Correlation_Smooth_5" in f for f in a) and any("LocalFocusScore_Masked_50" in f for f in a)
+assert any("PowerLogLogSlope_Camera" in f for f in a) and any("MADIntensity_CameraMasked" in f for f in a)
 
 feats = ["H%d" % i for i in range(1, 14)]
 n_cases = 0

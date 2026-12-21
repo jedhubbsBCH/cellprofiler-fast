@@ -83,6 +83,14 @@ struct GpuSlot {
     /* Pinned host scratch for small scalar/histogram readbacks */
     double *h_pinned_f64 = nullptr;
     int32_t *h_pinned_i32 = nullptr;
+
+    /* Unmasked CorrectIlluminationCalculate bleed-over image (Gaussian of an all-ones mask): depends
+     * only on (H, W, kernel), so it is computed once per slot and reused */
+    double *d_bleed_cache = nullptr;
+    size_t cap_bleed_cache = 0;
+    int32_t bleed_H = -1;
+    int32_t bleed_W = -1;
+    std::vector<double> bleed_kernel;
 };
 
 static GpuSlot g_slots[MAX_GPU_SLOTS];
@@ -285,12 +293,37 @@ __global__ void k_rwc_scatter_ranks(
  * Kernel 3: Zero-transcendental LUT Zernike (Trap #2, exact non-FMA r2 <= 1.0)
  * -------------------------------------------------------------------------- */
 
-__global__ void k_zernike_accum_2d(
-    const int32_t *__restrict__ labels,
-    int32_t H,
+/* Deterministic two-phase Zernike accumulation, bit-identical to the C99 zernike_score_2d loop.
+ * The C99 path adds each object's pixel terms in global row-major order. Here the host lists every
+ * object's pixels in that order (CSR `entries`); phase 1 computes all per-pixel terms in parallel with
+ * the C99 path's exact non-FMA arithmetic, and phase 2 adds each object's terms sequentially in CSR
+ * order. Same terms, same order -> same doubles, with no floating-point atomics (run-to-run stable).
+ * Skipped pixels (r2 > 1) and the absent imaginary part of m == 0 terms contribute +0.0, which is an
+ * exact identity for these accumulators (they start at +0.0 and round-to-nearest never yields -0.0). */
+/* Radix keys for the CSR build: key = object index (n_obj for background/unused labels), value =
+ * linear pixel index. cub's LSD radix sort is stable, so each object's pixels stay in row-major order.
+ * Integer atomics count pixels per object (order-independent). */
+__global__ void k_zernike_csr_keys(
+    const int32_t *__restrict__ labels, int32_t n_pix, const int32_t *__restrict__ rev_idx, int32_t max_label,
+    int32_t n_obj, uint32_t *__restrict__ keys, int32_t *__restrict__ vals, int32_t *__restrict__ counts
+) {
+    int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pix) return;
+    int32_t lbl = labels[i];
+    int32_t oi = (lbl > 0 && lbl <= max_label) ? rev_idx[lbl] : -1;
+    if (oi < 0 || oi >= n_obj) oi = n_obj;
+    keys[i] = static_cast<uint32_t>(oi);
+    vals[i] = i;
+    if (oi < n_obj) atomicAdd(&counts[oi], 1);
+}
+
+__global__ void k_zernike_terms(
+    const int32_t *__restrict__ entries,  /* linear pixel index per CSR entry */
+    const uint32_t *__restrict__ entry_obj,/* object index per CSR entry (sorted radix keys) */
+    const int32_t *__restrict__ n_entries, /* device scalar: number of foreground entries */
+    int32_t e0,
+    int32_t n_e,
     int32_t W,
-    const int32_t *__restrict__ rev_idx,
-    int32_t max_label,
     const double *__restrict__ centers_yx,
     const double *__restrict__ radii,
     const int32_t *__restrict__ zn,
@@ -299,27 +332,31 @@ __global__ void k_zernike_accum_2d(
     int32_t lut_stride,
     int32_t n_z,
     int32_t m_max,
-    double *__restrict__ acc_re,
-    double *__restrict__ acc_im
+    int32_t chunk_cap,
+    double *__restrict__ terms_re,        /* (chunk_cap, n_z): entry-major so phase 2 reads coalesce */
+    double *__restrict__ terms_im         /* (chunk_cap, n_z) */
 ) {
-    int32_t x = blockIdx.x * blockDim.x + threadIdx.x;
-    int32_t y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-
-    int32_t lbl = labels[static_cast<int64_t>(y) * W + x];
-    if (lbl <= 0 || lbl > max_label) return;
-    int32_t oi = rev_idx[lbl];
-    if (oi < 0) return;
-
+    int32_t le = blockIdx.x * blockDim.x + threadIdx.x;
+    if (le >= n_e) return;
+    int32_t e = e0 + le;
+    if (e >= *n_entries) return;
+    int32_t pix = entries[e];
+    int32_t oi = static_cast<int32_t>(entry_obj[e]);
+    int32_t y = pix / W;
+    int32_t x = pix - y * W;
     double r = radii[oi];
     double cy = centers_yx[2 * oi + 0];
     double cx = centers_yx[2 * oi + 1];
     double yn = __ddiv_rn(__dsub_rn(static_cast<double>(y), cy), r);
     double xn = __ddiv_rn(__dsub_rn(static_cast<double>(x), cx), r);
-    /* Explicit non-FMA IEEE-754 r2 matching centrosome.zernike & C -ffp-contract=off */
     double r2 = __dadd_rn(__dmul_rn(xn, xn), __dmul_rn(yn, yn));
-    if (r2 > 1.0) return;
-
+    if (r2 > 1.0) {
+        for (int32_t idx = 0; idx < n_z; ++idx) {
+            terms_re[static_cast<size_t>(le) * n_z + idx] = 0.0;
+            terms_im[static_cast<size_t>(le) * n_z + idx] = 0.0;
+        }
+        return;
+    }
     double zr[32], zi[32];
     zr[0] = 1.0;
     zi[0] = 0.0;
@@ -329,24 +366,61 @@ __global__ void k_zernike_accum_2d(
         zr[m] = __dsub_rn(__dmul_rn(pr, yn), __dmul_rn(pi, xn));
         zi[m] = __dadd_rn(__dmul_rn(pr, xn), __dmul_rn(pi, yn));
     }
-
-    size_t base = static_cast<size_t>(oi) * static_cast<size_t>(n_z);
     for (int32_t idx = 0; idx < n_z; ++idx) {
         int32_t n = zn[idx];
         int32_t m = zm[idx];
         int32_t nk = (n - m) / 2 + 1;
         const double *lrow = lut + static_cast<size_t>(idx) * static_cast<size_t>(lut_stride);
-        double s = 0.0;
+        double sv = 0.0;
         for (int32_t k = 0; k < nk; ++k) {
-            s = __dadd_rn(__dmul_rn(s, r2), lrow[k]);
+            sv = __dadd_rn(__dmul_rn(sv, r2), lrow[k]);
         }
+        double tre, tim;
         if (m == 0) {
-            atomicAdd(&acc_re[base + idx], s);
+            tre = sv;
+            tim = 0.0;
         } else {
-            atomicAdd(&acc_re[base + idx], __dmul_rn(s, zr[m]));
-            atomicAdd(&acc_im[base + idx], __dmul_rn(s, zi[m]));
+            tre = __dmul_rn(sv, zr[m]);
+            tim = __dmul_rn(sv, zi[m]);
         }
+        terms_re[static_cast<size_t>(le) * n_z + idx] = tre;
+        terms_im[static_cast<size_t>(le) * n_z + idx] = tim;
     }
+}
+
+__global__ void k_zernike_ordered_sum(
+    const int32_t *__restrict__ obj_start, /* (n_obj + 1) CSR offsets */
+    int32_t o_lo,
+    int32_t o_cnt,
+    int32_t e0,
+    int32_t e1,
+    int32_t n_z,
+    int32_t chunk_cap,
+    const double *__restrict__ terms_re,
+    const double *__restrict__ terms_im,
+    double *__restrict__ acc_re,           /* (n_obj, n_z), continued across chunks */
+    double *__restrict__ acc_im
+) {
+    int64_t t = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= static_cast<int64_t>(o_cnt) * n_z) return;
+    int32_t oi = o_lo + static_cast<int32_t>(t / n_z);
+    int32_t idx = static_cast<int32_t>(t % n_z);
+    int32_t b = obj_start[oi] > e0 ? obj_start[oi] : e0;
+    int32_t eend = obj_start[oi + 1] < e1 ? obj_start[oi + 1] : e1;
+    if (b >= eend) return;
+    size_t out_i = static_cast<size_t>(oi) * n_z + idx;
+    double sre = acc_re[out_i];
+    double sim = acc_im[out_i];
+    const double *tr = terms_re + idx;
+    const double *ti = terms_im + idx;
+#pragma unroll 8
+    for (int32_t e = b; e < eend; ++e) {
+        size_t off = static_cast<size_t>(e - e0) * n_z;
+        sre = __dadd_rn(sre, tr[off]);
+        sim = __dadd_rn(sim, ti[off]);
+    }
+    acc_re[out_i] = sre;
+    acc_im[out_i] = sim;
 }
 
 __global__ void k_zernike_finalize(
@@ -362,10 +436,11 @@ __global__ void k_zernike_finalize(
     if (idx >= total) return;
     int32_t oi = idx / n_z;
     double r = radii[oi];
-    double area = M_PI * r * r;
+    /* Same operation order as the C99 path: (M_PI * r) * r, sqrt(re*re + im*im) / area */
+    double area = __dmul_rn(__dmul_rn(M_PI, r), r);
     double re = acc_re[idx];
     double im = acc_im[idx];
-    out_scores[idx] = sqrt(re * re + im * im) / area;
+    out_scores[idx] = __ddiv_rn(__dsqrt_rn(__dadd_rn(__dmul_rn(re, re), __dmul_rn(im, im))), area);
 }
 
 /* --------------------------------------------------------------------------
@@ -563,138 +638,6 @@ __global__ void k_haralick_image_glcm_u8(
 }
 
 /* Exact host-side Haralick 13-feature computation from exact GPU integer GLCM */
-static void host_haralick_13_from_directed_cmat(
-    int32_t *cmat,
-    int32_t maxv,
-    double *out13
-) {
-    static thread_local int32_t touched[65536];
-    int32_t n_touch = 0;
-    int64_t T = 0;
-
-    for (int32_t i = 0; i < maxv; ++i) {
-        int32_t base = i << 8;
-        int32_t diag = cmat[base | i];
-        if (diag > 0) {
-            int32_t v = diag * 2;
-            cmat[base | i] = v;
-            touched[n_touch++] = base | i;
-            T += v;
-        }
-        for (int32_t j = i + 1; j < maxv; ++j) {
-            int32_t ij = base | j;
-            int32_t ji = (j << 8) | i;
-            int32_t s = cmat[ij] + cmat[ji];
-            if (s > 0) {
-                cmat[ij] = s;
-                cmat[ji] = s;
-                touched[n_touch++] = ij;
-                touched[n_touch++] = ji;
-                T += 2 * static_cast<int64_t>(s);
-            }
-        }
-    }
-    if (T <= 0) {
-        memset(out13, 0, 13 * sizeof(double));
-        return;
-    }
-
-    double px[256], log2_px[256], px_plus_y[512], px_minus_y[256];
-    memset(px, 0, static_cast<size_t>(maxv) * sizeof(double));
-    memset(px_plus_y, 0, static_cast<size_t>(2 * maxv) * sizeof(double));
-    memset(px_minus_y, 0, static_cast<size_t>(maxv) * sizeof(double));
-
-    double dT = static_cast<double>(T);
-    double f0_asm = 0.0, f4_idm = 0.0, f8_ent = 0.0, sum_ij_p = 0.0;
-    for (int32_t t = 0; t < n_touch; ++t) {
-        int32_t code = touched[t];
-        int32_t cnt = cmat[code];
-        if (cnt <= 0) continue;
-        int32_t i = code >> 8;
-        int32_t j = code & 0xFF;
-        double p = static_cast<double>(cnt) / dT;
-        px[i] += p;
-        px_plus_y[i + j] += p;
-        int32_t diff = i - j;
-        if (diff < 0) diff = -diff;
-        px_minus_y[diff] += p;
-        f0_asm += p * p;
-        f4_idm += p / (1.0 + static_cast<double>(diff * diff));
-        f8_ent -= p * log2(p);
-        sum_ij_p += static_cast<double>(i * j) * p;
-    }
-
-    double ux = 0.0, ux2 = 0.0, HX = 0.0;
-    for (int32_t i = 0; i < maxv; ++i) {
-        double pi = px[i];
-        if (pi > 0.0) {
-            ux += pi * static_cast<double>(i);
-            ux2 += pi * static_cast<double>(i * i);
-            double l2 = log2(pi);
-            log2_px[i] = l2;
-            HX -= pi * l2;
-        } else {
-            log2_px[i] = 0.0;
-        }
-    }
-    double vx = ux2 - ux * ux;
-    double sx = (vx > 0.0) ? sqrt(vx) : 0.0;
-
-    double f1_con = 0.0, f10_dent = 0.0, sum_dm = 0.0, sum_dm2 = 0.0;
-    for (int32_t k = 0; k < maxv; ++k) {
-        double pk = px_minus_y[k];
-        sum_dm += pk;
-        sum_dm2 += pk * pk;
-        if (pk > 0.0) {
-            f1_con += static_cast<double>(k * k) * pk;
-            f10_dent -= pk * log2(pk);
-        }
-    }
-    double mean_dm = sum_dm / static_cast<double>(maxv);
-    double f9_dvar = (sum_dm2 / static_cast<double>(maxv)) - mean_dm * mean_dm;
-
-    double f5_savg = 0.0, sum_tk2_p = 0.0, f7_sent = 0.0;
-    for (int32_t k = 0; k < 2 * maxv; ++k) {
-        double pk = px_plus_y[k];
-        if (pk > 0.0) {
-            f5_savg += static_cast<double>(k) * pk;
-            sum_tk2_p += static_cast<double>(k * k) * pk;
-            f7_sent -= pk * log2(pk);
-        }
-    }
-    double f6_svar = sum_tk2_p - f5_savg * f5_savg;
-
-    double HXY1 = 0.0;
-    for (int32_t t = 0; t < n_touch; ++t) {
-        int32_t code = touched[t];
-        int32_t cnt = cmat[code];
-        if (cnt <= 0) continue;
-        int32_t i = code >> 8;
-        int32_t j = code & 0xFF;
-        double p = static_cast<double>(cnt) / dT;
-        HXY1 -= p * (log2_px[i] + log2_px[j]);
-    }
-    double HXY2 = 2.0 * HX;
-
-    double f2_corr = (sx == 0.0) ? 1.0 : ((1.0 / sx / sx) * (sum_ij_p - ux * ux));
-    double f11_im1 = (HX == 0.0) ? (f8_ent - HXY1) : ((f8_ent - HXY1) / HX);
-    double arg12 = 1.0 - exp(-2.0 * (HXY2 - f8_ent));
-    double f12_im2 = (arg12 > 0.0) ? sqrt(arg12) : 0.0;
-
-    out13[0] = std::isfinite(f0_asm) ? f0_asm : 0.0;
-    out13[1] = std::isfinite(f1_con) ? f1_con : 0.0;
-    out13[2] = std::isfinite(f2_corr) ? f2_corr : 0.0;
-    out13[3] = std::isfinite(vx) ? vx : 0.0;
-    out13[4] = std::isfinite(f4_idm) ? f4_idm : 0.0;
-    out13[5] = std::isfinite(f5_savg) ? f5_savg : 0.0;
-    out13[6] = std::isfinite(f6_svar) ? f6_svar : 0.0;
-    out13[7] = std::isfinite(f7_sent) ? f7_sent : 0.0;
-    out13[8] = std::isfinite(f8_ent) ? f8_ent : 0.0;
-    out13[9] = std::isfinite(f9_dvar) ? f9_dvar : 0.0;
-    out13[10] = std::isfinite(f10_dent) ? f10_dent : 0.0;
-    out13[11] = std::isfinite(f11_im1) ? f11_im1 : 0.0;
-    out13[12] = std::isfinite(f12_im2) ? f12_im2 : 0.0;
-}
 
 /* --------------------------------------------------------------------------
  * Kernel 6: Granularity CSR SpMV (Trap #4 exact endpoint convention)
@@ -1298,51 +1241,58 @@ __global__ void k_block_min_f32_to_f64(
     }
 }
 
-__global__ void k_sep_conv1d_x_f64(
+/* scipy.ndimage.correlate1d (SciPy 1.9 NI_Correlate1D, symmetric-weights branch, mode="constant",
+ * cval=0) along one axis, reproduced operation for operation so results are bit-identical:
+ *     out = in[0] * w[0];  for j = -rad .. -1:  out += (in[j] + in[-j]) * w[j]
+ * `axis_y` != 0 filters along rows (axis 0), else along columns (axis 1). Out-of-range taps read 0.
+ * `round_f32` != 0 rounds each output to float32, as scipy does when filtering a float32 array (it
+ * accumulates each line in double and casts on write). */
+__global__ void k_scipy_corr1d_sym_const0_f64(
     const double *__restrict__ src,
     int32_t H,
     int32_t W,
-    const double *__restrict__ kernel,
+    const double *__restrict__ kernel, /* length 2 * rad + 1, exactly symmetric */
     int32_t rad,
+    int32_t axis_y,
+    int32_t round_f32,
     double *__restrict__ dst
 ) {
     int32_t x = blockIdx.x * blockDim.x + threadIdx.x;
     int32_t y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
-    const double *row = src + static_cast<size_t>(y) * W;
-    int32_t k0 = (x - rad < 0) ? -x : -rad;
-    int32_t k1 = (x + rad >= W) ? (W - 1 - x) : rad;
-    double acc = 0.0;
-    for (int32_t d = k0; d <= k1; ++d) {
-        acc = __dadd_rn(acc, __dmul_rn(row[x + d], kernel[rad + d]));
+    const int32_t pos = axis_y ? y : x;
+    const int32_t len = axis_y ? H : W;
+    const size_t stride = axis_y ? static_cast<size_t>(W) : 1u;
+    const double *line = src + (axis_y ? static_cast<size_t>(x) : static_cast<size_t>(y) * W);
+    double acc = __dmul_rn(line[static_cast<size_t>(pos) * stride], kernel[rad]);
+    for (int32_t jj = -rad; jj < 0; ++jj) {
+        const int32_t lo = pos + jj;
+        const int32_t hi = pos - jj;
+        const double a = (lo >= 0) ? line[static_cast<size_t>(lo) * stride] : 0.0;
+        const double b = (hi < len) ? line[static_cast<size_t>(hi) * stride] : 0.0;
+        acc = __dadd_rn(acc, __dmul_rn(__dadd_rn(a, b), kernel[rad + jj]));
     }
+    if (round_f32) acc = static_cast<double>(__double2float_rn(acc));
     dst[static_cast<size_t>(y) * W + x] = acc;
 }
 
-__global__ void k_sep_conv1d_y_norm_f64(
-    const double *__restrict__ tmp_x,
-    const double *__restrict__ bleed_img, /* nullptr -> use separable row_bleed * col_bleed */
-    const double *__restrict__ row_bleed,
-    const double *__restrict__ col_bleed,
-    int32_t H,
-    int32_t W,
-    const double *__restrict__ kernel,
-    int32_t rad,
+/* centrosome.smooth.smooth_with_function_and_mask epilogue: smoothed / (bleed_over + eps) */
+__global__ void k_div_bleed_eps_f64(
+    const double *__restrict__ smoothed,
+    const double *__restrict__ bleed,
+    size_t n,
     double *__restrict__ dst
 ) {
-    int32_t x = blockIdx.x * blockDim.x + threadIdx.x;
-    int32_t y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    int32_t k0 = (y - rad < 0) ? -y : -rad;
-    int32_t k1 = (y + rad >= H) ? (H - 1 - y) : rad;
-    double acc = 0.0;
-    for (int32_t d = k0; d <= k1; ++d) {
-        acc = __dadd_rn(acc, __dmul_rn(tmp_x[static_cast<size_t>(y + d) * W + x], kernel[rad + d]));
-    }
-    double denom = (bleed_img != nullptr)
-        ? bleed_img[static_cast<size_t>(y) * W + x]
-        : __dmul_rn(row_bleed[y], col_bleed[x]);
-    dst[static_cast<size_t>(y) * W + x] = acc / (denom + 2.220446049250313e-16);
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __ddiv_rn(smoothed[i], __dadd_rn(bleed[i], 2.220446049250313e-16));
+}
+
+/* mask.astype(float): 1.0 where valid (or everywhere when no mask), else 0.0 */
+__global__ void k_mask_to_f64(const uint8_t *__restrict__ mask, size_t n, double *__restrict__ dst) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = (mask == nullptr || mask[i] != 0) ? 1.0 : 0.0;
 }
 
 /* --------------------------------------------------------------------------
@@ -1991,6 +1941,8 @@ void gpu_shutdown() {
         cudaFree(g_slots[s].d_f64_f); g_slots[s].d_f64_f = nullptr; g_slots[s].cap_f64_f = 0;
         cudaFree(g_slots[s].d_f64_g); g_slots[s].d_f64_g = nullptr; g_slots[s].cap_f64_g = 0;
         cudaFree(g_slots[s].d_f64_h); g_slots[s].d_f64_h = nullptr; g_slots[s].cap_f64_h = 0;
+        cudaFree(g_slots[s].d_bleed_cache); g_slots[s].d_bleed_cache = nullptr; g_slots[s].cap_bleed_cache = 0;
+        g_slots[s].bleed_H = -1; g_slots[s].bleed_W = -1; g_slots[s].bleed_kernel.clear();
         cudaFree(g_slots[s].d_cub_tmp); g_slots[s].d_cub_tmp = nullptr; g_slots[s].cap_cub_tmp = 0;
         if (g_slots[s].h_pinned_f64) { cudaFreeHost(g_slots[s].h_pinned_f64); g_slots[s].h_pinned_f64 = nullptr; }
         if (g_slots[s].h_pinned_i32) { cudaFreeHost(g_slots[s].h_pinned_i32); g_slots[s].h_pinned_i32 = nullptr; }
@@ -2246,8 +2198,7 @@ int gpu_zernike_score_2d(
     size_t sz_meta_i = static_cast<size_t>(max_label + 1) + static_cast<size_t>(2 * n_z);
     size_t sz_meta_d = static_cast<size_t>(3 * n_obj) + sz_lut;
 
-    int rc = ensure_dev_buf(&sl.d_i32_a, &sl.cap_i32_a, n_pix); if (rc) return rc;
-    rc = ensure_dev_buf(&sl.d_i32_b, &sl.cap_i32_b, sz_meta_i); if (rc) return rc;
+    int rc = ensure_dev_buf(&sl.d_i32_b, &sl.cap_i32_b, sz_meta_i); if (rc) return rc;
     rc = ensure_dev_buf(&sl.d_f64_a, &sl.cap_f64_a, sz_meta_d); if (rc) return rc;
     rc = ensure_dev_buf(&sl.d_f64_b, &sl.cap_f64_b, 2 * sz_out); if (rc) return rc;
     rc = ensure_dev_buf(&sl.d_f64_c, &sl.cap_f64_c, sz_out); if (rc) return rc;
@@ -2262,21 +2213,64 @@ int gpu_zernike_score_2d(
     double *d_acc_im = d_acc_re + sz_out;
 
     cudaError_t err;
-    err = cudaMemcpyAsync(sl.d_i32_a, h_labels, n_pix * sizeof(int32_t), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_rev, h_rev_idx, static_cast<size_t>(max_label + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_zn, h_zn, static_cast<size_t>(n_z) * sizeof(int32_t), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_zm, h_zm, static_cast<size_t>(n_z) * sizeof(int32_t), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_centers, h_centers_yx, static_cast<size_t>(2 * n_obj) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_radii, h_radii, static_cast<size_t>(n_obj) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(d_lut, h_lut, sz_lut * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-    err = cudaMemsetAsync(sl.d_f64_b, 0, 2 * sz_out * sizeof(double), sl.stream); if (err) return err;
-
-    dim3 blk(16, 16);
-    dim3 grd((W + 15) / 16, (H + 15) / 16);
-    k_zernike_accum_2d<<<grd, blk, 0, sl.stream>>>(
-        sl.d_i32_a, H, W, d_rev, max_label, d_centers, d_radii,
-        d_zn, d_zm, d_lut, lut_stride, n_z, m_max, d_acc_re, d_acc_im
+    /* GPU CSR: each object's pixels in global row-major order (the C99 accumulation order) */
+    int rc2 = ensure_dev_buf(&sl.d_i32_a, &sl.cap_i32_a, n_pix); if (rc2) return rc2;
+    rc2 = ensure_dev_buf(&sl.d_u32_a, &sl.cap_u32_a, 2 * n_pix); if (rc2) return rc2;
+    rc2 = ensure_dev_buf(&sl.d_i32_c, &sl.cap_i32_c, 2 * n_pix + 2 * (static_cast<size_t>(n_obj) + 1)); if (rc2) return rc2;
+    uint32_t *d_keys_in = sl.d_u32_a;
+    uint32_t *d_keys_out = sl.d_u32_a + n_pix;
+    int32_t *d_vals_in = sl.d_i32_c;
+    int32_t *d_entries = sl.d_i32_c + n_pix;
+    int32_t *d_counts = sl.d_i32_c + 2 * n_pix;
+    int32_t *d_obj_start = d_counts + (n_obj + 1);
+    err = cudaMemcpyAsync(sl.d_i32_a, h_labels, n_pix * sizeof(int32_t), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
+    err = cudaMemsetAsync(d_counts, 0, (static_cast<size_t>(n_obj) + 1) * sizeof(int32_t), sl.stream); if (err) return err;
+    const int32_t n_pix_i = static_cast<int32_t>(n_pix);
+    k_zernike_csr_keys<<<(n_pix_i + 255) / 256, 256, 0, sl.stream>>>(
+        sl.d_i32_a, n_pix_i, d_rev, max_label, n_obj, d_keys_in, d_vals_in, d_counts
     );
+    int end_bit = 1;
+    while ((1u << end_bit) <= static_cast<uint32_t>(n_obj)) ++end_bit;
+    size_t sort_bytes = 0, scan_bytes = 0;
+    cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_keys_in, d_keys_out, d_vals_in, d_entries, n_pix_i, 0, end_bit, sl.stream);
+    cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_counts, d_obj_start, n_obj + 1, sl.stream);
+    rc2 = ensure_void_buf(&sl.d_cub_tmp, &sl.cap_cub_tmp, (sort_bytes > scan_bytes) ? sort_bytes : scan_bytes); if (rc2) return rc2;
+    err = cub::DeviceRadixSort::SortPairs(sl.d_cub_tmp, sort_bytes, d_keys_in, d_keys_out, d_vals_in, d_entries, n_pix_i, 0, end_bit, sl.stream); if (err) return err;
+    err = cub::DeviceScan::ExclusiveSum(sl.d_cub_tmp, scan_bytes, d_counts, d_obj_start, n_obj + 1, sl.stream); if (err) return err;
+    /* The foreground entry count (obj_start[n_obj]) stays on the device: chunks are planned over the
+     * n_pix upper bound and kernels ignore entries past it, so the call has a single host sync. */
+    const int32_t n_entries = n_pix_i;
+    const int32_t *d_n_entries = d_obj_start + n_obj;
+
+    /* Bound per-slot scratch to ~128 MiB of terms (re + im); typical images need one or two chunks */
+    int32_t CHUNK = static_cast<int32_t>((static_cast<size_t>(128) << 20) / (16u * static_cast<size_t>(n_z)));
+    if (CHUNK < 65536) CHUNK = 65536;
+    const int32_t chunk_cap = (n_entries < CHUNK) ? (n_entries > 0 ? n_entries : 1) : CHUNK;
+    rc2 = ensure_dev_buf(&sl.d_f64_d, &sl.cap_f64_d, 2 * static_cast<size_t>(n_z) * static_cast<size_t>(chunk_cap)); if (rc2) return rc2;
+    double *d_terms_re = sl.d_f64_d;
+    double *d_terms_im = d_terms_re + static_cast<size_t>(n_z) * static_cast<size_t>(chunk_cap);
+    err = cudaMemsetAsync(sl.d_f64_b, 0, 2 * sz_out * sizeof(double), sl.stream); if (err) return err;
+    const uint32_t *d_entry_obj = d_keys_out;
+
+    for (int32_t e0 = 0; e0 < n_entries; e0 += chunk_cap) {
+        int32_t e1 = (n_entries - e0 > chunk_cap) ? e0 + chunk_cap : n_entries;
+        int32_t n_e = e1 - e0;
+        k_zernike_terms<<<(n_e + 127) / 128, 128, 0, sl.stream>>>(
+            d_entries, d_entry_obj, d_n_entries, e0, n_e, W, d_centers, d_radii,
+            d_zn, d_zm, d_lut, lut_stride, n_z, m_max, chunk_cap, d_terms_re, d_terms_im
+        );
+        /* Threads whose object has no entries in [e0, e1) exit immediately */
+        int64_t n_thr = static_cast<int64_t>(n_obj) * n_z;
+        k_zernike_ordered_sum<<<static_cast<int>((n_thr + 127) / 128), 128, 0, sl.stream>>>(
+            d_obj_start, 0, n_obj, e0, e1, n_z, chunk_cap, d_terms_re, d_terms_im, d_acc_re, d_acc_im
+        );
+    }
     int fin_blk = 256;
     int fin_grd = static_cast<int>((sz_out + fin_blk - 1) / fin_blk);
     k_zernike_finalize<<<fin_grd, fin_blk, 0, sl.stream>>>(
@@ -2336,14 +2330,19 @@ int gpu_enhance_speckles_disk_f32(
 }
 
 /* Whole-image Haralick texture across all scales & 4 dirs via L2-resident GPU GLCM */
-int gpu_haralick_image_2d_u8(
+/* Image-level Haralick co-occurrence counting on the GPU. Returns the directed (non-symmetrized)
+ * integer count matrices and maxv; features are computed inside the CP 4.2.8 container by the same
+ * C99 code as CPU mode (haralick_image_feats_from_directed_cmats), so GPU and CPU modes share one
+ * libm and are bit-identical regardless of the host's glibc. Integer atomics are order-independent. */
+int gpu_haralick_image_glcm_u8(
     int slot_id,
     const uint8_t *h_img_u8,
     int32_t H,
     int32_t W,
     const int32_t *h_scales,
     int32_t n_scales,
-    double *h_out_feats /* shape (n_scales, 4, 13) */
+    int32_t *h_out_cmats, /* shape (n_scales * 4, 65536) */
+    int32_t *h_out_maxv   /* shape (1,): max(img) + 1 */
 ) {
     if (n_scales <= 0 || n_scales > 4) return -2;
     if (slot_id < 0 || slot_id >= MAX_GPU_SLOTS || !g_slots[slot_id].initialized) return -1;
@@ -2373,20 +2372,15 @@ int gpu_haralick_image_2d_u8(
         sl.d_u8_a, H, W, d_scales, n_scales, sl.d_i32_a, d_maxv
     );
 
+    /* DMA into the slot's pinned scratch (capacity 16 x 65536 int32 >= n_scales * 4 matrices), then copy
+     * into the caller's (shared-memory, pageable) output buffer */
     int32_t max_u8 = 0;
     err = cudaMemcpyAsync(sl.h_pinned_i32, sl.d_i32_a, cmat_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, sl.stream); if (err) return err;
     err = cudaMemcpyAsync(&max_u8, d_maxv, sizeof(int32_t), cudaMemcpyDeviceToHost, sl.stream); if (err) return err;
     err = cudaStreamSynchronize(sl.stream);
     if (err != cudaSuccess) return static_cast<int>(err);
-
-    int32_t maxv = max_u8 + 1;
-    for (size_t idx = 0; idx < n_cmats; ++idx) {
-        host_haralick_13_from_directed_cmat(
-            sl.h_pinned_i32 + idx * 65536,
-            maxv,
-            h_out_feats + idx * 13
-        );
-    }
+    std::memcpy(h_out_cmats, sl.h_pinned_i32, cmat_elems * sizeof(int32_t));
+    h_out_maxv[0] = max_u8 + 1;
     return 0;
 }
 
@@ -2913,59 +2907,49 @@ int gpu_illum_bg_gauss_f64(
         sl.d_f32_a, d_valid_mask, H, W, nb_y, nb_x, sl.d_f64_a
     );
 
+    /* CellProfiler 4.2.8 stores the block-minimum image as float32 (cellprofiler_core Image), so
+     * scipy.ndimage.gaussian_filter(img, sigma, mode="constant", cval=0) filters it as float32: axis 0
+     * then axis 1, each pass accumulated in double and rounded to float32. centrosome
+     * smooth_with_function_and_mask filters mask.astype(float) in float64 and divides in float64. */
+    rc = ensure_dev_buf(&sl.d_f64_e, &sl.cap_f64_e, n_pix); if (rc) return rc; /* mask as f64 */
+    rc = ensure_dev_buf(&sl.d_f64_f, &sl.cap_f64_f, n_pix); if (rc) return rc; /* mask tmp */
+    rc = ensure_dev_buf(&sl.d_f64_g, &sl.cap_f64_g, n_pix); if (rc) return rc; /* bleed_over */
+
     dim3 c_blk(16, 16);
     dim3 c_grd((W + 15) / 16, (H + 15) / 16);
-    k_sep_conv1d_x_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_a, H, W, sl.d_f64_d, rad, sl.d_f64_b);
+    const int lin_blk = 256;
+    const unsigned int lin_grd = static_cast<unsigned int>((n_pix + lin_blk - 1) / lin_blk);
 
+    /* smoothed = f32(G_x(f32(G_y(min_block)))) */
+    k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_a, H, W, sl.d_f64_d, rad, 1, 1, sl.d_f64_b);
+    k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_b, H, W, sl.d_f64_d, rad, 0, 1, sl.d_f64_c);
+    /* bleed_over = G_x(G_y(mask)) in float64; the unmasked result is cached per (H, W, kernel) */
+    const double *d_bleed = nullptr;
     if (h_mask == nullptr) {
-        /* Unmasked: exact separable 1D bleed_over[y, x] = row_bleed[y] * col_bleed[x] */
-        std::vector<double> h_rb(H), h_cb(W);
-        for (int32_t y = 0; y < H; ++y) {
-            int32_t k0 = (y - rad < 0) ? -y : -rad;
-            int32_t k1 = (y + rad >= H) ? (H - 1 - y) : rad;
-            double s = 0.0;
-            for (int32_t d = k0; d <= k1; ++d) s += h_kernel_1d[rad + d];
-            h_rb[y] = s;
+        bool hit = (sl.d_bleed_cache != nullptr && sl.bleed_H == H && sl.bleed_W == W &&
+                    sl.bleed_kernel.size() == static_cast<size_t>(klen) &&
+                    std::memcmp(sl.bleed_kernel.data(), h_kernel_1d, static_cast<size_t>(klen) * sizeof(double)) == 0);
+        if (!hit) {
+            sl.bleed_H = -1;
+            rc = ensure_dev_buf(&sl.d_bleed_cache, &sl.cap_bleed_cache, n_pix); if (rc) return rc;
+            k_mask_to_f64<<<lin_grd, lin_blk, 0, sl.stream>>>(nullptr, n_pix, sl.d_f64_e);
+            k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_e, H, W, sl.d_f64_d, rad, 1, 0, sl.d_f64_f);
+            k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_f, H, W, sl.d_f64_d, rad, 0, 0, sl.d_bleed_cache);
+            sl.bleed_kernel.assign(h_kernel_1d, h_kernel_1d + klen);
+            sl.bleed_H = H;
+            sl.bleed_W = W;
         }
-        for (int32_t x = 0; x < W; ++x) {
-            int32_t k0 = (x - rad < 0) ? -x : -rad;
-            int32_t k1 = (x + rad >= W) ? (W - 1 - x) : rad;
-            double s = 0.0;
-            for (int32_t d = k0; d <= k1; ++d) s += h_kernel_1d[rad + d];
-            h_cb[x] = s;
-        }
-        rc = ensure_dev_buf(&sl.d_f64_e, &sl.cap_f64_e, static_cast<size_t>(H)); if (rc) return rc;
-        rc = ensure_dev_buf(&sl.d_f64_f, &sl.cap_f64_f, static_cast<size_t>(W)); if (rc) return rc;
-        err = cudaMemcpyAsync(sl.d_f64_e, h_rb.data(), static_cast<size_t>(H) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-        err = cudaMemcpyAsync(sl.d_f64_f, h_cb.data(), static_cast<size_t>(W) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-
-        k_sep_conv1d_y_norm_f64<<<c_grd, c_blk, 0, sl.stream>>>(
-            sl.d_f64_b, nullptr, sl.d_f64_e, sl.d_f64_f, H, W, sl.d_f64_d, rad, sl.d_f64_c
-        );
+        d_bleed = sl.d_bleed_cache;
     } else {
-        /* Masked: compute full 2D Gaussian of mask -> d_f64_g */
-        rc = ensure_dev_buf(&sl.d_f64_e, &sl.cap_f64_e, n_pix); if (rc) return rc;
-        rc = ensure_dev_buf(&sl.d_f64_f, &sl.cap_f64_f, n_pix); if (rc) return rc;
-        rc = ensure_dev_buf(&sl.d_f64_g, &sl.cap_f64_g, n_pix); if (rc) return rc;
-        std::vector<double> h_mf(n_pix);
-        for (size_t i = 0; i < n_pix; ++i) h_mf[i] = (h_mask[i] != 0) ? 1.0 : 0.0;
-        err = cudaMemcpyAsync(sl.d_f64_e, h_mf.data(), n_pix * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-        k_sep_conv1d_x_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_e, H, W, sl.d_f64_d, rad, sl.d_f64_f);
-        /* Reuse y_norm with bleed=1.0 via simple y pass: just pass d_f64_e as dummy 1.0? No, let's compute y into d_f64_g */
-        /* Note: compute row/col ones of size H/W for pure unnormalized y-conv into d_f64_g */
-        std::vector<double> ones_h(H, 1.0), ones_w(W, 1.0);
-        rc = ensure_dev_buf(&sl.d_f64_h, &sl.cap_f64_h, static_cast<size_t>(H + W)); if (rc) return rc;
-        err = cudaMemcpyAsync(sl.d_f64_h, ones_h.data(), static_cast<size_t>(H) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-        err = cudaMemcpyAsync(sl.d_f64_h + H, ones_w.data(), static_cast<size_t>(W) * sizeof(double), cudaMemcpyHostToDevice, sl.stream); if (err) return err;
-        k_sep_conv1d_y_norm_f64<<<c_grd, c_blk, 0, sl.stream>>>(
-            sl.d_f64_f, nullptr, sl.d_f64_h, sl.d_f64_h + H, H, W, sl.d_f64_d, rad, sl.d_f64_g
-        );
-        k_sep_conv1d_y_norm_f64<<<c_grd, c_blk, 0, sl.stream>>>(
-            sl.d_f64_b, sl.d_f64_g, nullptr, nullptr, H, W, sl.d_f64_d, rad, sl.d_f64_c
-        );
+        k_mask_to_f64<<<lin_grd, lin_blk, 0, sl.stream>>>(d_valid_mask, n_pix, sl.d_f64_e);
+        k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_e, H, W, sl.d_f64_d, rad, 1, 0, sl.d_f64_f);
+        k_scipy_corr1d_sym_const0_f64<<<c_grd, c_blk, 0, sl.stream>>>(sl.d_f64_f, H, W, sl.d_f64_d, rad, 0, 0, sl.d_f64_g);
+        d_bleed = sl.d_f64_g;
     }
+    /* out = smoothed / (bleed_over + eps) */
+    k_div_bleed_eps_f64<<<lin_grd, lin_blk, 0, sl.stream>>>(sl.d_f64_c, d_bleed, n_pix, sl.d_f64_b);
 
-    err = cudaMemcpyAsync(h_dst, sl.d_f64_c, n_pix * sizeof(double), cudaMemcpyDeviceToHost, sl.stream); if (err) return err;
+    err = cudaMemcpyAsync(h_dst, sl.d_f64_b, n_pix * sizeof(double), cudaMemcpyDeviceToHost, sl.stream); if (err) return err;
     err = cudaStreamSynchronize(sl.stream);
     return (err == cudaSuccess) ? 0 : static_cast<int>(err);
 }

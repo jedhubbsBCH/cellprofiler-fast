@@ -170,6 +170,10 @@ class CudaRpcClient:
             p0=n, p1=off_si, p2=int(scale_max),
             d0=float(a), d1=float(b), d2=float(xmean), d3=float(ymean),
         )
+        if rc == -3:
+            # A near-zero-r step needs scipy.stats.pearsonr: the caller reruns this bisection on the
+            # container's CPU path (same result as CPU mode)
+            return None
         if rc != 0:
             raise RuntimeError(f"GPU bisection_costes_f32 failed with rc={rc}")
         return float(thr_fi), float(thr_si)
@@ -251,13 +255,20 @@ class CudaRpcClient:
             raise RuntimeError(f"GPU enhance_speckles_disk_f32 failed with rc={rc}")
         return np.frombuffer(self._mm, dtype=np.float32, count=H * W, offset=off_dst).reshape(H, W).copy()
 
-    def haralick_image_2d_u8(self, img_u8: np.ndarray, scales: np.ndarray) -> Optional[np.ndarray]:
+    def haralick_image_glcm_u8(
+        self, img_u8: np.ndarray, scales: np.ndarray
+    ) -> Optional[Tuple[np.ndarray, int]]:
+        """Count image-level directed co-occurrence matrices on the GPU.
+
+        Returns `(cmats, maxv)` with `cmats` shaped `(n_scales * 4, 65536)` int32; the caller computes
+        Haralick features with the container's C99 library so GPU and CPU modes are bit-identical.
+        """
         H, W = int(img_u8.shape[0]), int(img_u8.shape[1])
         n_scales = int(scales.size)
         if n_scales <= 0 or n_scales > 4:
             return None
-        out_cnt = n_scales * 4 * 13
-        needed = self._estimate_layout(0, (img_u8, scales), out_cnt * 8)
+        n_cmat_elems = n_scales * 4 * 65536
+        needed = self._estimate_layout(0, (img_u8, scales), n_cmat_elems * 4 + 64)
         if not self._ensure_shm_capacity(needed):
             return None
         off_img = 0
@@ -268,8 +279,10 @@ class CudaRpcClient:
             p0=H, p1=W, p2=n_scales, p3=off_img, p4=off_scales, p5=off_out,
         )
         if rc != 0:
-            raise RuntimeError(f"GPU haralick_image_2d_u8 failed with rc={rc}")
-        return np.frombuffer(self._mm, dtype=np.float64, count=out_cnt, offset=off_out).reshape(n_scales, 4, 13).copy()
+            raise RuntimeError(f"GPU haralick_image_glcm_u8 failed with rc={rc}")
+        cmats = np.frombuffer(self._mm, dtype=np.int32, count=n_cmat_elems, offset=off_out).reshape(n_scales * 4, 65536).copy()
+        maxv = int(np.frombuffer(self._mm, dtype=np.int32, count=1, offset=off_out + n_cmat_elems * 4)[0])
+        return cmats, maxv
 
     def granularity_csr_matvec_f64(
         self,

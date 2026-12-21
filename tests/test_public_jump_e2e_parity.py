@@ -52,6 +52,9 @@ def test_public_jump_1fov_stock_vs_cpu_and_cuda_e2e_parity(tmp_path: Path) -> No
         run_analysis(BUNDLED_ANALYSIS_5CH, analysis_ld_csv, out_cuda, workers=1, gpu=target_gpu, accelerated=True)
         rep_cuda = verify_csv_directories_parity(out_stock, out_cuda)
         assert rep_cuda["passed"], f"CUDA ({target_gpu}) parity failed: {rep_cuda}"
+        # GPU kernels reproduce the CPU path's arithmetic exactly: CUDA output must equal CPU output bit for bit
+        rep_gpu_cpu = verify_csv_directories_parity(out_cpu, out_cuda, abs_tol=0.0, rel_tol=0.0)
+        assert rep_gpu_cpu["passed"] and rep_gpu_cpu["total_failed_columns"] == 0, f"CUDA != CPU: {rep_gpu_cpu}"
 
         # 4. Also verify zero-WSL Windows-style in-container Docker `--gpus all` + `--shm-size` CUDA RPC mode
         if _docker_gpus_usable():
@@ -76,3 +79,5 @@ def test_public_jump_1fov_stock_vs_cpu_and_cuda_e2e_parity(tmp_path: Path) -> No
             assert sum(int(v) for v in res_ic["gpu_rpc"]["op_counts"].values()) > 0
             rep_ic = verify_csv_directories_parity(out_stock, out_incontainer)
             assert rep_ic["passed"], f"In-container CUDA ({target_gpu}) parity failed: {rep_ic}"
+            rep_ic_cpu = verify_csv_directories_parity(out_cpu, out_incontainer, abs_tol=0.0, rel_tol=0.0)
+            assert rep_ic_cpu["passed"] and rep_ic_cpu["total_failed_columns"] == 0, f"In-container CUDA != CPU: {rep_ic_cpu}"

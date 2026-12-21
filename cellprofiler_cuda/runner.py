@@ -1610,6 +1610,68 @@ def _find_group_scoped_save_images(
     return hits
 
 
+def _find_group_aggregation_modules(cppipe_path: Path) -> List[Tuple[str, str, bool]]:
+    """Return `[(module, reason, per_group_safe), ...]` for enabled modules that combine image sets within a
+    LoadData group.
+
+    Mirrors CellProfiler 4.2.8 `Module.is_aggregation_module()` for every module that overrides it
+    (SaveImages is reported separately by `_find_group_scoped_save_images`). Accelerated per-FOV execution
+    rejects all of them. `per_group_safe` marks modules whose results were verified to be identical whether
+    groups share one CellProfiler run or run in separate ones (MakeProjection, TrackObjects, Tile across
+    cycles, CorrectIlluminationCalculate "All: Across cycles"): stock runs may shard those on whole-group
+    boundaries. Modules that re-run the pipeline over the group inside `prepare_group`
+    (CorrectIlluminationCalculate "All: First cycle", RescaleIntensity all-images) give different results
+    for the second and later groups of a run, and UntangleWorms training is unverified, so stock runs those
+    as a single CellProfiler process.
+    """
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    hits: List[Tuple[str, str, bool]] = []
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None:
+            continue
+        mod_name = _CP428_RENAMED_MODULES.get(hm.group(1), hm.group(1))
+        kv: Dict[str, str] = {}
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                kv.setdefault(k.strip(), decode_cp3_value(v.strip()).strip().replace("\\x3A", ":"))
+        if mod_name in ("TrackObjects", "MakeProjection"):
+            hits.append((mod_name, "combines all image sets in a group", True))
+        elif mod_name == "CorrectIlluminationCalculate":
+            eoa = kv.get("Calculate function for each image individually, or based on all images?", "Each")
+            if eoa != "Each":
+                hits.append((mod_name, f"illumination function calculated on '{eoa}'", eoa == "All: Across cycles"))
+        elif mod_name == "RescaleIntensity":
+            lo = kv.get("Method to calculate the minimum intensity", "")
+            hi = kv.get("Method to calculate the maximum intensity", "")
+            if lo == "Minimum of all images" or hi == "Maximum of all images":
+                hits.append((mod_name, "rescales using the minimum/maximum of all images in a group", False))
+        elif mod_name == "Tile":
+            if kv.get("Tile assembly method", "") == "Across cycles":
+                hits.append((mod_name, "tiles across cycles", True))
+        elif mod_name == "UntangleWorms":
+            if kv.get("Train or untangle worms?", "") == "Train":
+                hits.append((mod_name, "trains a worm model across a group", False))
+    return hits
+
+
+def _partition_groups_for_shards(groups: Sequence[Sequence[int]], n_shards: int) -> List[np.ndarray]:
+    """Assign whole LoadData groups to at most `n_shards` stock shards (largest group first, onto the least
+    loaded shard; deterministic). Each shard's rows keep their LoadData order."""
+    n_shards = max(1, min(int(n_shards), len(groups)))
+    loads = [0] * n_shards
+    members: List[List[int]] = [[] for _ in range(n_shards)]
+    for gi in sorted(range(len(groups)), key=lambda g: (-len(groups[g]), g)):
+        tgt = min(range(n_shards), key=lambda si: (loads[si], si))
+        members[tgt].extend(int(r) for r in groups[gi])
+        loads[tgt] += len(groups[gi])
+    return [np.array(sorted(m), dtype=np.int64) for m in members if m]
+
+
 def _build_stage_path_rewrites(
     stage_dir: Optional[Path],
     output_dir: Path,
@@ -1823,6 +1885,11 @@ def _merge_single_table_worker(
             continue
         if "ImageNumber" in df.columns and local_to_global:
             df["ImageNumber"] = df["ImageNumber"].map(lambda v: local_to_global[int(v)])
+            # TrackObjects records parents by ImageNumber (0 = no parent): translate them the same way
+            for ref_col in [c for c in df.columns if c.startswith("TrackObjects_ParentImageNumber_")]:
+                df[ref_col] = df[ref_col].map(
+                    lambda v: local_to_global.get(int(v), int(v)) if pd.notna(v) and int(v) > 0 else v
+                )
         dfs.append(df)
 
     if not dfs:
@@ -2703,9 +2770,22 @@ def run_analysis(
         disable_image_quality=disable_image_quality,
     )
     analysis_group_tags = _loaddata_grouping_tags(cppipe)
+    if analysis_group_tags:
+        # With LoadData grouping, CellProfiler numbers image sets in group order (sorted group keys, LoadData
+        # row order within a group), not row order. Put the rows in that order up front so accelerated
+        # per-FOV numbering, stock shard maps and the Group_* / plate rewrites all match a single stock run.
+        group_order = [r for _key, rows in _cp_group_rows(ld_df, analysis_group_tags, strict=False) for r in rows]
+        if group_order != list(range(n_fovs)):
+            ld_df = ld_df.iloc[group_order].reset_index(drop=True)
+            print(
+                f"[cp4-cuda] Ordered LoadData rows by metadata group ({','.join(analysis_group_tags)}) to match "
+                "CellProfiler's ImageNumber order",
+                flush=True,
+            )
     analysis_group_map = _cp_group_measurements(ld_df, analysis_group_tags)
     max_group_len = max((v[2] for v in analysis_group_map.values()), default=n_fovs)
     group_scoped_saves = _find_group_scoped_save_images(cppipe, disable_outlines=disable_outlines)
+    group_agg_modules = _find_group_aggregation_modules(cppipe)
     if accelerated and max_group_len > 1 and group_scoped_saves:
         detail = "; ".join(f"{img} ({why})" for img, why in group_scoped_saves)
         raise ValueError(
@@ -2713,6 +2793,13 @@ def run_analysis(
             f"accelerated analysis (max group size={max_group_len}): {detail}. "
             "Use `cp4-cuda illum` for illumination pipelines, pass `--stock` (`accelerated=False`), "
             "or switch `When to save` to `Every cycle` with unique per-FOV metadata filenames."
+        )
+    if accelerated and max_group_len > 1 and group_agg_modules:
+        detail = "; ".join(f"{mn} ({why})" for mn, why, _safe in group_agg_modules)
+        raise ValueError(
+            f"Pipeline {cppipe.name} has module(s) that combine image sets within a LoadData group, which "
+            f"per-FOV accelerated analysis cannot reproduce (max group size={max_group_len}): {detail}. "
+            "Pass `--stock` (`accelerated=False`); stock runs keep every group inside one CellProfiler run."
         )
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
@@ -2940,15 +3027,29 @@ def run_analysis(
                     flush=True,
                 )
                 n_shards = 1
-            elif n_shards > 1 and max_group_len > 1 and group_scoped_saves:
-                detail = ", ".join(f"{img} ({why})" for img, why in group_scoped_saves)
-                print(
-                    f"[cp4-cuda] Stock pipeline uses group-scoped SaveImages ({detail}) with max group "
-                    f"size={max_group_len} -> running 1 stock shard to preserve exact group boundaries",
-                    flush=True,
-                )
-                n_shards = 1
-            shard_indices = np.array_split(np.arange(n_fovs), n_shards)
+            group_dependent = [f"SaveImages {img} ({why})" for img, why in group_scoped_saves] + [
+                f"{mn} ({why})" for mn, why, _safe in group_agg_modules
+            ]
+            shard_indices = None
+            if n_shards > 1 and max_group_len > 1 and group_dependent:
+                unsafe = [f"{mn} ({why})" for mn, why, safe in group_agg_modules if not safe]
+                if unsafe:
+                    print(
+                        f"[cp4-cuda] Stock pipeline has module(s) whose results depend on which groups share a "
+                        f"CellProfiler run ({'; '.join(unsafe)}) -> running 1 stock shard to reproduce a single run",
+                        flush=True,
+                    )
+                    n_shards = 1
+                else:
+                    stock_groups = [rows for _key, rows in _cp_group_rows(ld_df, analysis_group_tags, strict=False)]
+                    shard_indices = _partition_groups_for_shards(stock_groups, n_shards)
+                    print(
+                        f"[cp4-cuda] Stock pipeline combines image sets within groups ({'; '.join(group_dependent)}); "
+                        f"max group size={max_group_len} -> {len(shard_indices)} stock shard(s) holding whole groups",
+                        flush=True,
+                    )
+            if shard_indices is None:
+                shard_indices = np.array_split(np.arange(n_fovs), n_shards)
             shard_tasks: List[Tuple[Path, Path]] = []
             stock_shard_maps: Dict[str, Dict[int, int]] = {}
             for sid, idxs in enumerate(shard_indices):

@@ -162,6 +162,10 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
         c_i32_p, ctypes.c_int32, c_f64_p,
     ]
     lib.haralick_image_2d_u8.restype = ctypes.c_int
+    lib.haralick_image_feats_from_directed_cmats.argtypes = [
+        c_i32_p, ctypes.c_int32, ctypes.c_int32, c_f64_p,
+    ]
+    lib.haralick_image_feats_from_directed_cmats.restype = ctypes.c_int
 
     # 7. Zernike
     lib.zernike_score_2d.argtypes = [
@@ -1511,7 +1515,18 @@ def _patch_measure_texture(lib: ctypes.CDLL) -> None:
 
             if wants_img:
                 H, W = img_u8_full.shape
-                img_feats = _call_gpu_safe("haralick_image_2d_u8", img_u8_full, scales)
+                img_feats = None
+                # GPU counts the co-occurrence matrices; features always come from the container's C99
+                # code (same libm as CPU mode), so GPU and CPU results are bit-identical.
+                gpu_glcm = _call_gpu_safe("haralick_image_glcm_u8", img_u8_full, scales)
+                if gpu_glcm is not None:
+                    cmats, glcm_maxv = gpu_glcm
+                    cmats = np.ascontiguousarray(cmats, dtype=np.int32)
+                    feats_buf = np.empty((n_scales, 4, 13), dtype=np.float64)
+                    if lib.haralick_image_feats_from_directed_cmats(
+                        _as_ptr_i32(cmats), int(cmats.shape[0]), int(glcm_maxv), _as_ptr_f64(feats_buf)
+                    ) == 0:
+                        img_feats = feats_buf
                 if img_feats is None:
                     img_feats = np.empty((n_scales, 4, 13), dtype=np.float64)
                     rc = lib.haralick_image_2d_u8(
@@ -2168,6 +2183,10 @@ def _patch_correct_illumination_calculate() -> None:
         if k1d is None:
             k1d = np.ascontiguousarray(_gaussian_kernel1d(sigma, 0, rad), dtype=np.float64)
             kern_cache[ckey] = k1d
+        # The GPU kernel reproduces scipy.ndimage.correlate1d's symmetric-weights branch exactly; any
+        # other kernel would take a different scipy code path, so leave it to stock CellProfiler.
+        if not np.array_equal(k1d, k1d[::-1]):
+            return orig_run(self, workspace)
 
         mask_u8 = (
             np.ascontiguousarray(orig_image.mask, dtype=np.uint8)

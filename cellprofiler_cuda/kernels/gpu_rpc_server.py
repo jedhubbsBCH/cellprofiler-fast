@@ -43,7 +43,6 @@ except ImportError:  # pragma: no cover - POSIX
     _msvcrt = None  # type: ignore[assignment]
 
 import numpy as np
-import scipy.stats
 
 CP_ACCEL_DIR = Path(__file__).resolve().parent
 CUDA_SRC = CP_ACCEL_DIR / "_cp_cuda_kernels.cu"
@@ -325,10 +324,10 @@ def load_cuda_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.gpu_enhance_speckles_disk_f32.restype = ctypes.c_int
 
-    lib.gpu_haralick_image_2d_u8.argtypes = [
-        ctypes.c_int, c_vp, ctypes.c_int32, ctypes.c_int32, c_vp, ctypes.c_int32, c_vp,
+    lib.gpu_haralick_image_glcm_u8.argtypes = [
+        ctypes.c_int, c_vp, ctypes.c_int32, ctypes.c_int32, c_vp, ctypes.c_int32, c_vp, c_vp,
     ]
-    lib.gpu_haralick_image_2d_u8.restype = ctypes.c_int
+    lib.gpu_haralick_image_glcm_u8.restype = ctypes.c_int
 
     lib.gpu_granularity_csr_matvec_f64.argtypes = [
         ctypes.c_int, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
@@ -499,9 +498,6 @@ class CudaGpuEngine:
             valid = 1.0
             state = (ctypes.c_double * 5)(left, right, mid, lastmid, valid)
 
-            fi_view = None
-            si_view = None
-
             while True:
                 rc = self.lib.gpu_costes_bisect_run_f32(
                     slot, n, float(scale_max), a, b, xmean, ymean, state
@@ -511,40 +507,18 @@ class CudaGpuEngine:
                 if rc != 1:
                     return rc, 0.0, 0.0, 1, n_fb
 
-                # Trap #1 guardrail: |r| < 1e-4 or non-finite -> exact scipy.stats.pearsonr step
+                # Trap #1 guardrail (|r| tiny or non-finite): the exact step needs scipy.stats.pearsonr.
+                # Never evaluate it with the host's SciPy (its version can differ from the container's);
+                # report rc=-3 so the container reruns this bisection on its C99 + SciPy 1.9 CPU path,
+                # which is the CPU-mode result by construction.
                 n_fb += 1
-                left, right, mid, lastmid, valid = [float(state[i]) for i in range(5)]
-                if fi_view is None:
-                    fi_view = np.frombuffer(mm, dtype=np.float32, count=n, offset=0)
-                    si_view = np.frombuffer(mm, dtype=np.float32, count=n, offset=off_si)
-                thr_fi = mid / float(scale_max)
-                thr_si = (a * thr_fi) + b
-                combt = (fi_view < np.float32(thr_fi)) | (si_view < np.float32(thr_si))
-                if int(np.count_nonzero(combt)) <= 2:
-                    left = mid - 1.0
-                else:
-                    try:
-                        r_val, _ = scipy.stats.pearsonr(fi_view[combt], si_view[combt])
-                        if r_val < 0:
-                            left = mid - 1.0
-                        elif r_val >= 0:
-                            right = mid + 1.0
-                            valid = mid
-                    except ValueError:
-                        left = mid - 1.0
-                lastmid = mid
-                if right - left > 6.0:
-                    mid = ((right - left) // (6 / 5)) + left
-                else:
-                    mid = ((right - left) // 2) + left
-                state[0], state[1], state[2], state[3], state[4] = left, right, mid, lastmid, valid
+                with self._stats_lock:
+                    self._costes_fallbacks += 1
+                return -3, 0.0, 0.0, 1, n_fb
 
             valid_final = float(state[4])
             thr_fi_c = (valid_final - 1.0) / float(scale_max)
             thr_si_c = (a * thr_fi_c) + b
-            if n_fb > 0:
-                with self._stats_lock:
-                    self._costes_fallbacks += n_fb
             return 0, thr_fi_c, thr_si_c, int(valid_final), n_fb
         finally:
             self._slot_q.put(slot)
@@ -602,8 +576,12 @@ class CudaGpuEngine:
         t0 = time.perf_counter()
         slot = self._slot_q.get()
         try:
-            return self.lib.gpu_haralick_image_2d_u8(
-                slot, base_addr + off_img, H, W, base_addr + off_scales, n_scales, base_addr + off_out
+            # Output layout at off_out: (n_scales * 4, 65536) int32 directed counts, then int32 maxv.
+            # Haralick features are computed by the container's C99 library (same libm as CPU mode).
+            off_maxv = off_out + n_scales * 4 * 65536 * 4
+            return self.lib.gpu_haralick_image_glcm_u8(
+                slot, base_addr + off_img, H, W, base_addr + off_scales, n_scales,
+                base_addr + off_out, base_addr + off_maxv,
             )
         finally:
             self._slot_q.put(slot)

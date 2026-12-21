@@ -2370,7 +2370,175 @@ def test_publish_stage_preserves_backup_and_reports_errors_when_rollback_fails(
         assert data in recovered_blobs, f"Lost original backup for {rel}"
 
 
+def test_group_aggregation_modules_and_group_order_image_numbers(tmp_path: Path) -> None:
+    """(a) Modules that combine image sets within a LoadData group (CellProfiler `is_aggregation_module`)
+    are rejected by per-FOV accelerated analysis and run as one stock CellProfiler process.
+    (b) With LoadData grouping, CellProfiler numbers image sets in group order; accelerated and multi-shard
+    stock runs must reproduce a single stock run's ImageNumber / Group_* assignment for unsorted rows."""
+    import re
+    from PIL import Image as PILImage
+
+    # Detection mirrors CellProfiler 4.2.8 is_aggregation_module() (incl. `\x3A`-encoded values)
+    src = BUNDLED_ANALYSIS_5CH.read_text(encoding="utf-8").strip()
+    blocks = re.split(r"\n\n(?=[A-Za-z]+:\[module_num)", src)
+    hdr, mods = blocks[0], blocks[1:]
+    pick = lambda pre: next(m for m in mods if m.startswith(pre))
+    cic = pick("CorrectIlluminationCalculate:")
+    assert "based on all images?:Each" in cic
+    assert runner_mod._find_group_aggregation_modules(BUNDLED_ANALYSIS_5CH) == []
+    for variant in ("All: First cycle", "All\\x3A Across cycles"):
+        p_v = tmp_path / "variant.cppipe"
+        p_v.write_text(src.replace("based on all images?:Each", f"based on all images?:{variant}"), encoding="utf-8")
+        hits_v = runner_mod._find_group_aggregation_modules(p_v)
+        assert [h[0] for h in hits_v] == ["CorrectIlluminationCalculate"] and "All:" in hits_v[0][1]
+        # Only "All: Across cycles" was verified identical across run compositions
+        assert hits_v[0][2] is (variant != "All: First cycle")
+
+    # 3 wells x 3 sites; LoadData rows site-major, so row order != CellProfiler's group order
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(5)
+    yy, xx = np.mgrid[:64, :64]
+    rows = []
+    for site in ("1", "2", "3"):
+        for wi, well in enumerate(("A01", "A02", "A03")):
+            arr = (800 + 600 * wi + 4 * yy + 2 * xx + rng.integers(0, 400, (64, 64))).astype(np.uint16)
+            fn = f"{well}_s{site}_DNA.tif"
+            PILImage.fromarray(arr).save(img_dir / fn)
+            rows.append({"Metadata_Plate": "P1", "Metadata_Well": well, "Metadata_Site": site,
+                         "FileName_OrigDNA": fn, "PathName_OrigDNA": str(img_dir)})
+    ld_csv = tmp_path / "ld.csv"
+    pd.DataFrame(rows).to_csv(ld_csv, index=False)
+
+    ld_mod = pick("LoadData:").replace(
+        "Select metadata tags for grouping:Plate,Well,Site", "Select metadata tags for grouping:Well"
+    )
+    mii_tpl = (
+        "MeasureImageIntensity:[module_num:5|svn_version:'Unknown'|variable_revision_number:4|show_window:False|"
+        "notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select images to measure:{img}\n"
+        "    Measure the intensity only from areas enclosed by objects?:No\n"
+        "    Select input object sets:\n"
+        "    Calculate custom percentiles:No\n"
+        "    Specify percentiles to measure:10,90"
+    )
+
+    def _write_pipe(name: str, mod_list: List[str]) -> Path:
+        mod_list = [re.sub(r"module_num:\d+", f"module_num:{k + 1}", m, count=1) for k, m in enumerate(mod_list)]
+        pp = tmp_path / name
+        pp.write_text(
+            re.sub(r"ModuleCount:\d+", f"ModuleCount:{len(mod_list)}", hdr) + "\n\n" + "\n\n".join(mod_list) + "\n",
+            encoding="utf-8",
+        )
+        return pp
+
+    cic_all = (
+        cic.replace("based on all images?:Each", "based on all images?:All: First cycle")
+        .replace("calculated:Background", "calculated:Regular")
+        .replace("Select the input image:DNA", "Select the input image:OrigDNA")
+    )
+    cia = (
+        pick("CorrectIlluminationApply:[module_num:7|")
+        .replace("Select the input image:DNA", "Select the input image:OrigDNA")
+        .replace("applied:Subtract", "applied:Divide")
+    )
+    pipe_agg = _write_pipe("group_all.cppipe", [ld_mod, cic_all, cia, mii_tpl.format(img="CorrBlue"), pick("ExportToSpreadsheet:")])
+    pipe_plain = _write_pipe("group_plain.cppipe", [ld_mod, mii_tpl.format(img="OrigDNA"), pick("ExportToSpreadsheet:")])
+    assert [h[0] for h in runner_mod._find_group_aggregation_modules(pipe_agg)] == ["CorrectIlluminationCalculate"]
+    assert runner_mod._find_group_aggregation_modules(pipe_plain) == []
+
+    # (a) aggregation: accelerated rejects up front; stock collapses to one CellProfiler process
+    with pytest.raises(ValueError, match="combine image sets within a LoadData group"):
+        run_analysis(pipe_agg, ld_csv, tmp_path / "out_acc_agg", workers=3, gpu="cpu", accelerated=True)
+
+    cols_common = ["ImageNumber", "Metadata_Well", "Metadata_Site", "Group_Number", "Group_Index", "Group_Length"]
+    jobs = {
+        "agg_s1": (pipe_agg, 1, False), "agg_s3": (pipe_agg, 3, False),
+        "plain_s1": (pipe_plain, 1, False), "plain_s3": (pipe_plain, 3, False), "plain_a3": (pipe_plain, 3, True),
+    }
+    with cf.ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+        futs = {
+            k: ex.submit(run_analysis, pp, ld_csv, tmp_path / f"out_{k}", workers=w, gpu="cpu", accelerated=acc)
+            for k, (pp, w, acc) in jobs.items()
+        }
+        res = {k: f.result() for k, f in futs.items()}
+    assert res["agg_s1"]["n_workers"] == 1 and res["agg_s3"]["n_workers"] == 1
+    assert res["plain_s3"]["n_workers"] == 3
+
+    def _img(k: str, extra: str) -> pd.DataFrame:
+        return (
+            pd.read_csv(tmp_path / f"out_{k}" / "Image.csv", usecols=cols_common + [extra], dtype={"Metadata_Site": str})
+            .sort_values("ImageNumber")
+            .reset_index(drop=True)
+        )
+
+    pd.testing.assert_frame_equal(
+        _img("agg_s1", "Intensity_MeanIntensity_CorrBlue"), _img("agg_s3", "Intensity_MeanIntensity_CorrBlue"),
+        check_exact=True,
+    )
+
+    # (b) single stock run = truth: CellProfiler numbers image sets well by well (group order)
+    truth = _img("plain_s1", "Intensity_MeanIntensity_OrigDNA")
+    assert truth["Metadata_Well"].tolist() == ["A01"] * 3 + ["A02"] * 3 + ["A03"] * 3
+    assert truth["Metadata_Site"].tolist() == ["1", "2", "3"] * 3
+    assert truth["Group_Number"].tolist() == [1] * 3 + [2] * 3 + [3] * 3
+    assert truth["Group_Index"].tolist() == [1, 2, 3] * 3
+    pd.testing.assert_frame_equal(truth, _img("plain_s3", "Intensity_MeanIntensity_OrigDNA"), check_exact=True)
+    acc = _img("plain_a3", "Intensity_MeanIntensity_OrigDNA")
+    pd.testing.assert_frame_equal(truth[cols_common], acc[cols_common], check_exact=True)
+    np.testing.assert_allclose(acc["Intensity_MeanIntensity_OrigDNA"], truth["Intensity_MeanIntensity_OrigDNA"], rtol=1e-12, atol=0)
 
 
+def test_group_safe_modules_shard_on_whole_groups_matching_single_stock_run(tmp_path: Path) -> None:
+    """MakeProjection, TrackObjects and group-scoped SaveImages give identical results whether LoadData groups
+    share a CellProfiler run or not: stock runs shard them on whole-group boundaries (all cores) and must
+    match a single stock run exactly, including global ImageNumber / Group_* and TrackObjects parent
+    ImageNumber references. Accelerated per-FOV analysis rejects them."""
+    from PIL import Image as PILImage
 
+    pipe = Path(__file__).resolve().parent / "fixtures" / "group_safe_projection_tracking.cppipe"
+    hits = runner_mod._find_group_aggregation_modules(pipe)
+    assert sorted(h[0] for h in hits) == ["MakeProjection", "TrackObjects"] and all(h[2] for h in hits)
 
+    # 3 wells x 3 sites (site-major rows); blobs drift between sites so TrackObjects links them
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(3)
+    yy, xx = np.mgrid[:96, :96]
+    centers = {w: rng.integers(15, 81, (6, 2)) for w in ("A01", "A02", "A03")}
+    rows = []
+    for site in (1, 2, 3):
+        for wi, well in enumerate(("A01", "A02", "A03")):
+            a = 300 + 100 * wi + rng.integers(0, 80, (96, 96)).astype(float)
+            for cy, cx in centers[well]:
+                a += (3000 + 500 * site + 300 * wi) * np.exp(-((yy - cy - 2 * site) ** 2 + (xx - cx - site) ** 2) / 32.0)
+            fn = f"{well}_s{site}.tif"
+            PILImage.fromarray(a.astype(np.uint16)).save(img_dir / fn)
+            rows.append({"Metadata_Plate": "P1", "Metadata_Well": well, "Metadata_Site": str(site),
+                         "FileName_OrigDNA": fn, "PathName_OrigDNA": str(img_dir)})
+    ld_csv = tmp_path / "ld.csv"
+    pd.DataFrame(rows).to_csv(ld_csv, index=False)
+
+    with pytest.raises(ValueError, match="group-scoped SaveImages|combine image sets within a LoadData group"):
+        run_analysis(pipe, ld_csv, tmp_path / "out_acc", workers=3, gpu="cpu", accelerated=True)
+
+    with cf.ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(run_analysis, pipe, ld_csv, tmp_path / "out_w1", workers=1, gpu="cpu", accelerated=False)
+        f3 = ex.submit(run_analysis, pipe, ld_csv, tmp_path / "out_w3", workers=3, gpu="cpu", accelerated=False)
+        r1, r3 = f1.result(), f3.result()
+    assert r1["n_workers"] == 1 and r3["n_workers"] == 3
+    assert sorted(r1["exported_files"]) == sorted(r3["exported_files"]) == ["A01_proj.npy", "A02_proj.npy", "A03_proj.npy"]
+    for fn in r1["exported_files"]:
+        assert (tmp_path / "out_w1" / fn).read_bytes() == (tmp_path / "out_w3" / fn).read_bytes()
+    skip = ("ExecutionTime_", "PathName_", "FileName_", "URL_", "ModuleError_", "ProcessingStatus")
+    for tname in ("Image.csv", "Nuclei.csv"):
+        a = pd.read_csv(tmp_path / "out_w1" / tname, low_memory=False)
+        b = pd.read_csv(tmp_path / "out_w3" / tname, low_memory=False)
+        keys = ["ImageNumber"] + (["ObjectNumber"] if "ObjectNumber" in a.columns else [])
+        a = a.sort_values(keys).reset_index(drop=True)
+        b = b.sort_values(keys).reset_index(drop=True)
+        cols = [c for c in a.columns if not c.startswith(skip)]
+        pd.testing.assert_frame_equal(a[cols], b[cols], check_exact=True)
+    nuc = pd.read_csv(tmp_path / "out_w3" / "Nuclei.csv")
+    parents = sorted(set(int(v) for v in nuc["TrackObjects_ParentImageNumber_10"].dropna()) - {0})
+    assert parents == [1, 2, 4, 5, 7, 8]  # global ImageNumbers of each well's sites 1 and 2

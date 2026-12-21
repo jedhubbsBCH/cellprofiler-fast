@@ -1487,6 +1487,39 @@ int haralick_objects_2d_u8(
     return 0;
 }
 
+/* Symmetrize the compact maxv x maxv block of a directed co-occurrence matrix in place, compute the
+ * 13 Haralick features (left untouched when the matrix is empty), then zero the touched entries. */
+static void haralick_13_from_directed_cmat(int32_t *cmat, int32_t *touched, int32_t maxv, double *out13) {
+    int32_t n_touch = 0;
+    int64_t T = 0;
+    for (int32_t i = 0; i < maxv; ++i) {
+        int32_t base = i << 8;
+        int32_t diag = cmat[base | i];
+        if (diag > 0) {
+            int32_t v = diag * 2;
+            cmat[base | i] = v;
+            touched[n_touch++] = base | i;
+            T += v;
+        }
+        for (int32_t j = i + 1; j < maxv; ++j) {
+            int32_t ij = base | j;
+            int32_t ji = (j << 8) | i;
+            int32_t s = cmat[ij] + cmat[ji];
+            if (s > 0) {
+                cmat[ij] = s;
+                cmat[ji] = s;
+                touched[n_touch++] = ij;
+                touched[n_touch++] = ji;
+                T += 2 * (int64_t)s;
+            }
+        }
+    }
+    if (T > 0) {
+        compute_haralick_13_from_sparse(cmat, touched, n_touch, maxv, T, out13);
+    }
+    for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+}
+
 int haralick_image_2d_u8(
     const uint8_t *img_u8,
     int32_t H,
@@ -1528,42 +1561,35 @@ int haralick_image_2d_u8(
                     cmat[((int32_t)ir1[c] << 8) | (int32_t)ir2[c + dc]]++;
                 }
             }
-            /* Symmetrize compact maxv x maxv block and collect nonzero entries */
-            int32_t n_touch = 0;
-            int64_t T = 0;
-            for (int32_t i = 0; i < maxv; ++i) {
-                int32_t base = i << 8;
-                int32_t diag = cmat[base | i];
-                if (diag > 0) {
-                    int32_t v = diag * 2;
-                    cmat[base | i] = v;
-                    touched[n_touch++] = base | i;
-                    T += v;
-                }
-                for (int32_t j = i + 1; j < maxv; ++j) {
-                    int32_t ij = base | j;
-                    int32_t ji = (j << 8) | i;
-                    int32_t s = cmat[ij] + cmat[ji];
-                    if (s > 0) {
-                        cmat[ij] = s;
-                        cmat[ji] = s;
-                        touched[n_touch++] = ij;
-                        touched[n_touch++] = ji;
-                        T += 2 * (int64_t)s;
-                    }
-                }
-            }
-            if (T > 0) {
-                compute_haralick_13_from_sparse(
-                    cmat, touched, n_touch, maxv, T,
-                    out_feats + ((size_t)si * 4 + (size_t)dir) * 13
-                );
-            }
-            for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+            haralick_13_from_directed_cmat(
+                cmat, touched, maxv, out_feats + ((size_t)si * 4 + (size_t)dir) * 13
+            );
         }
     }
 
     free(cmat);
+    free(touched);
+    return 0;
+}
+
+/* Haralick features for directed image-level co-occurrence matrices counted elsewhere (e.g. on the
+ * GPU). Runs the exact symmetrize + feature code path of haralick_image_2d_u8 inside the CP 4.2.8
+ * container so CPU and GPU modes share one libm and produce bit-identical features.
+ *   cmats: (n_cmats, 65536) directed counts, indexed (a << 8) | b; modified in place (zeroed on return)
+ *   out_feats: (n_cmats, 13), zero-filled for empty matrices */
+int haralick_image_feats_from_directed_cmats(
+    int32_t *cmats,
+    int32_t n_cmats,
+    int32_t maxv,
+    double *out_feats
+) {
+    if (n_cmats < 0 || maxv < 1 || maxv > 256) return -1;
+    int32_t *touched = (int32_t *)malloc(65536 * sizeof(int32_t));
+    if (!touched) return -1;
+    memset(out_feats, 0, (size_t)n_cmats * 13 * sizeof(double));
+    for (int32_t ci = 0; ci < n_cmats; ++ci) {
+        haralick_13_from_directed_cmat(cmats + (size_t)ci * 65536, touched, maxv, out_feats + (size_t)ci * 13);
+    }
     free(touched);
     return 0;
 }

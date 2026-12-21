@@ -160,8 +160,23 @@ def test_cuda_rpc_all_10_opcodes_parity_and_shm_cleanup(tmp_path: Path) -> None:
             mins_t = scipy.ndimage.minimum(img_f32, bl_t, np.arange(nb_y * nb_x))
             min_blk_t = mins_t[bl_t].astype(np.float64)
             bleed_t = scipy.ndimage.gaussian_filter(np.ones((H_t, W_t), dtype=np.float64), sigma_t, mode="constant", cval=0.0)
-            ref_illum = scipy.ndimage.gaussian_filter(min_blk_t, sigma_t, mode="constant", cval=0.0) / (bleed_t + np.finfo(float).eps)
-            assert np.max(np.abs(cli.illum_bg_gauss_f64(img_f32, None, 30, 30, k1d_t, krad_t) - ref_illum)) < 1e-13
+            # CellProfiler 4.2.8 stores the block-minimum image as float32, so scipy filters it in float32
+            # (per-axis double accumulation, float32 output); the mask bleed-over stays float64.
+            sm32_t = scipy.ndimage.gaussian_filter(min_blk_t.astype(np.float32), sigma_t, mode="constant", cval=0.0)
+            ref_illum = sm32_t / (bleed_t + np.finfo(float).eps)
+            assert np.array_equal(cli.illum_bg_gauss_f64(img_f32, None, 30, 30, k1d_t, krad_t), ref_illum)
+            mask_t = np.ones((H_t, W_t), dtype=bool)
+            mask_t[:, :40] = False
+            mask_t[100:140, :] = False
+            bl_m = bl_t.copy()
+            bl_m[~mask_t] = -1
+            mins_m = np.asarray(scipy.ndimage.minimum(img_f32, bl_m, np.arange(nb_y * nb_x)))
+            min_blk_m = np.zeros((H_t, W_t), dtype=np.float32)
+            min_blk_m[mask_t] = mins_m[bl_m[mask_t]]
+            bleed_m = scipy.ndimage.gaussian_filter(mask_t.astype(float), sigma_t, mode="constant", cval=0.0)
+            ref_m = scipy.ndimage.gaussian_filter(min_blk_m, sigma_t, mode="constant", cval=0.0) / (bleed_m + np.finfo(float).eps)
+            got_m = cli.illum_bg_gauss_f64(img_f32, np.ascontiguousarray(mask_t, dtype=np.uint8), 30, 30, k1d_t, krad_t)
+            assert np.array_equal(got_m, ref_m)
 
             # 9 & 10. Batched multi-channel GPU MeasureGranularity
             imgs2 = np.ascontiguousarray(np.stack([img_f32, img_f32 * np.float32(0.5)], axis=0), dtype=np.float32)
@@ -173,6 +188,84 @@ def test_cuda_rpc_all_10_opcodes_parity_and_shm_cleanup(tmp_path: Path) -> None:
                 np.zeros(1, dtype=np.float64), np.zeros(1, dtype=np.int32),
             )
             assert sm_b.shape == (2,) and im_b.shape == (6, 2)
+
+            # 11. Zernike: bit-identical to the C99 zernike_score_2d accumulation order and run-to-run
+            #     deterministic (no floating-point atomics)
+            lab_z = np.zeros((48, 56), dtype=np.int32)
+            yz, xz = np.mgrid[:48, :56]
+            lab_z[(yz - 14) ** 2 + (xz - 15) ** 2 <= 81] = 1
+            lab_z[((yz - 30) ** 2) * 2 + (xz - 38) ** 2 <= 140] = 3
+            lab_z[40:46, 2:20] = 4
+            idx_z = np.array([1, 3, 4], dtype=np.int32)
+            zi_z = np.array([(n, m) for n in range(6) for m in range(n + 1) if (n - m) % 2 == 0], dtype=np.int32)
+            cen_z = np.array([[np.mean(np.nonzero(lab_z == k)[0]), np.mean(np.nonzero(lab_z == k)[1])] for k in idx_z])
+            rad_z = np.array([
+                np.sqrt(np.max((np.nonzero(lab_z == k)[0] - c[0]) ** 2 + (np.nonzero(lab_z == k)[1] - c[1]) ** 2))
+                for k, c in zip(idx_z, cen_z)
+            ])
+            rev_z = np.full(5, -1, dtype=np.int32)
+            rev_z[idx_z] = np.arange(3, dtype=np.int32)
+            fac_z = np.ones(6)
+            fac_z[1:] = np.cumprod(np.arange(1, 6, dtype=float))
+            lut_z = np.zeros((zi_z.shape[0], 3))
+            for ii, (n, m) in enumerate(zi_z):
+                alt = 1
+                for k in range((n - m) // 2 + 1):
+                    lut_z[ii, k] = alt * fac_z[n - k] / (fac_z[k] * fac_z[(n + m) // 2 - k] * fac_z[(n - m) // 2 - k])
+                    alt = -alt
+            zn_z = np.ascontiguousarray(zi_z[:, 0])
+            zm_z = np.ascontiguousarray(zi_z[:, 1])
+            acc_re = np.zeros((3, zi_z.shape[0]))
+            acc_im = np.zeros((3, zi_z.shape[0]))
+            for y in range(48):  # pure-Python copy of the C99 loop (IEEE double, no FMA, row-major order)
+                for x in range(56):
+                    lbl = int(lab_z[y, x])
+                    if lbl <= 0 or rev_z[lbl] < 0:
+                        continue
+                    oi = int(rev_z[lbl])
+                    yn = (float(y) - float(cen_z[oi, 0])) / float(rad_z[oi])
+                    xn = (float(x) - float(cen_z[oi, 1])) / float(rad_z[oi])
+                    r2 = xn * xn + yn * yn
+                    if r2 > 1.0:
+                        continue
+                    zr, zim = [1.0], [0.0]
+                    for m in range(1, int(zm_z.max()) + 1):
+                        zr.append(zr[-1] * yn - zim[-1] * xn)
+                        zim.append(zr[-2] * xn + zim[-1] * yn)
+                    for ii, (n, m) in enumerate(zi_z):
+                        sacc = 0.0
+                        for k in range((n - m) // 2 + 1):
+                            sacc = sacc * r2 + float(lut_z[ii, k])
+                        if m == 0:
+                            acc_re[oi, ii] += sacc
+                        else:
+                            acc_re[oi, ii] += sacc * zr[m]
+                            acc_im[oi, ii] += sacc * zim[m]
+            ref_z = np.array([
+                [np.sqrt(acc_re[oi, ii] * acc_re[oi, ii] + acc_im[oi, ii] * acc_im[oi, ii]) / (np.pi * rad_z[oi] * rad_z[oi])
+                 for ii in range(zi_z.shape[0])]
+                for oi in range(3)
+            ])
+            args_z = (lab_z, rev_z, np.ascontiguousarray(cen_z), np.ascontiguousarray(rad_z), zn_z, zm_z, np.ascontiguousarray(lut_z))
+            got_z1 = cli.zernike_score_2d(*args_z)
+            got_z2 = cli.zernike_score_2d(*args_z)
+            assert np.array_equal(got_z1, ref_z)
+            assert np.array_equal(got_z1, got_z2)
+
+            # 12. Image-level Haralick: GPU returns exact integer co-occurrence counts (features are computed
+            #     by the container's C99 library, shared with CPU mode)
+            img8_h = (rng.uniform(0.0, 1.0, size=(131, 97)) ** 2 * 200).astype(np.uint8)
+            scales_h = np.array([3, 5], dtype=np.int32)
+            cm_h, maxv_h = cli.haralick_image_glcm_u8(img8_h, scales_h)
+            assert maxv_h == int(img8_h.max()) + 1 and cm_h.shape == (8, 65536)
+            Hh, Wh = img8_h.shape
+            for si, d in enumerate(scales_h):
+                for di, (dr, dc) in enumerate([(0, d), (d, d), (d, 0), (d, -d)]):
+                    c0, c1 = max(0, -dc), Wh - max(0, dc)
+                    a_h = img8_h[0 : Hh - dr, c0:c1].astype(np.int64)
+                    b_h = img8_h[dr:Hh, c0 + dc : c1 + dc].astype(np.int64)
+                    ref_h = np.bincount(((a_h << 8) | b_h).ravel(), minlength=65536)
+                    assert np.array_equal(cm_h[si * 4 + di], ref_h)
         finally:
             cli.close()
 

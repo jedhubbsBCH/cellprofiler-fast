@@ -47,7 +47,6 @@ from .runtime_resources import (
 
 CP_DOCKER_IMAGE = os.environ.get("CP_CUDA_DOCKER_IMAGE", "cellprofiler/cellprofiler:4.2.8")
 CP_LOCAL_PYTHON = Path(os.environ.get("CP_LOCAL_PYTHON", "/opt/venv/bin/python3"))
-CP_LOCAL_BIN = Path(os.environ.get("CP_LOCAL_BIN", "/opt/venv/bin/cellprofiler"))
 
 PKG_DIR = Path(__file__).resolve().parent
 KERNELS_DIR = PKG_DIR / "kernels"
@@ -439,6 +438,15 @@ def encode_cp3_value(text: str) -> str:
         else:
             out.append(f"\\x{byte:02x}")
     return "".join(out)
+
+
+def _clean_save_subdir(raw: str) -> str:
+    """Trim separators from a SaveImages `Default Output Folder sub-folder` path without eating the
+    backslash of a leading metadata tag (`\\g<Plate>/maps` must stay `\\g<Plate>/maps`)."""
+    s = str(raw).strip("/").rstrip("\\")
+    while s.startswith("\\") and not s.startswith("\\g<"):
+        s = s[1:].lstrip("/")
+    return s
 
 
 def _split_cppipe_modules(text: str) -> Tuple[List[str], List[List[str]]]:
@@ -1439,6 +1447,31 @@ def _run_streaming(cmd: Sequence[str], label: str, env: Optional[Dict[str, str]]
         raise RuntimeError(f"{label} failed (exit {rc}):\n" + "\n".join(tail[-60:]))
 
 
+# Stock CellProfiler entry point with exactly one change: LoadData keeps zero-padded digit strings
+# ('000123', '01') as text instead of coercing them to int. This mirrors
+# `cp_worker_pool._preserve_leading_zero_loaddata_strings` so `\g<Plate>` renders identically
+# (e.g. `000123`) in stock and accelerated SaveImages filenames *and* sub-folders. Only metadata
+# typing is affected; no image or measurement code path is patched.
+_STOCK_CP_BOOTSTRAP = (
+    "import sys\n"
+    "import cellprofiler_core.preferences as _cpprefs\n"
+    "_cpprefs.set_headless()\n"
+    "import cellprofiler_core.modules.loaddata as _ld_mod\n"
+    "import cellprofiler_core.utilities.core.modules.load_data as _ld_util\n"
+    "from cellprofiler_core.constants.measurement import COLTYPE_VARCHAR\n"
+    "_orig = _ld_util.get_loaddata_type\n"
+    "def _safe(x):\n"
+    "    if isinstance(x, str) and len(x) > 1 and x[0] == '0' and x.isdigit():\n"
+    "        return COLTYPE_VARCHAR\n"
+    "    return _orig(x)\n"
+    "_ld_util.get_loaddata_type = _safe\n"
+    "_ld_mod.get_loaddata_type = _safe\n"
+    "from cellprofiler.__main__ import main\n"
+    "sys.argv = ['cellprofiler'] + sys.argv[1:]\n"
+    "sys.exit(main())\n"
+)
+
+
 def run_stock_cellprofiler_container(
     cppipe_path: Path,
     load_data_csv: Path,
@@ -1448,12 +1481,16 @@ def run_stock_cellprofiler_container(
     *,
     backend: str = "auto",
 ) -> None:
-    """Run 1 unpatched stock CellProfiler 4.2.8 worker container (`local`, `docker`, or `apptainer`)."""
+    """Run 1 stock CellProfiler 4.2.8 worker container (`local`, `docker`, or `apptainer`).
+
+    No image-processing or measurement code is patched; only LoadData's metadata typing keeps
+    zero-padded identifiers as strings (see `_STOCK_CP_BOOTSTRAP`).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
     if kind == "local":
         cmd = [
-            str(CP_LOCAL_BIN), "-c", "-r",
+            str(CP_LOCAL_PYTHON), "-c", _STOCK_CP_BOOTSTRAP, "-c", "-r",
             "-p", str(cppipe_path.resolve()),
             "--data-file", str(load_data_csv.resolve()),
             "-o", str(out_dir.resolve()),
@@ -1467,7 +1504,7 @@ def run_stock_cellprofiler_container(
         )
         cmd = [
             bin_path, "exec", "--cleanenv", *bind_flags, str(sif_path),
-            "/opt/venv/bin/cellprofiler", "-c", "-r",
+            "/opt/venv/bin/python3", "-c", _STOCK_CP_BOOTSTRAP, "-c", "-r",
             "-p", to_container_path(cppipe_path),
             "--data-file", to_container_path(load_data_csv),
             "-o", to_container_path(out_dir),
@@ -1484,8 +1521,10 @@ def run_stock_cellprofiler_container(
             "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
             "-e", "MKL_NUM_THREADS=1", "-e", "NUMEXPR_NUM_THREADS=1",
             "-e", "PYTHONHASHSEED=0", "-e", "PYTHONUNBUFFERED=1",
-            *mount_flags, CP_DOCKER_IMAGE,
-            "-c", "-r",
+            *mount_flags,
+            "--entrypoint", "/opt/venv/bin/python3",
+            CP_DOCKER_IMAGE,
+            "-c", _STOCK_CP_BOOTSTRAP, "-c", "-r",
             "-p", to_container_path(cppipe_path),
             "--data-file", to_container_path(load_data_csv),
             "-o", to_container_path(out_dir),
@@ -1524,6 +1563,48 @@ def _has_sequential_save_images(cppipe_path: Path) -> bool:
     return False
 
 
+def _find_group_scoped_save_images(
+    cppipe_path: Path,
+    *,
+    disable_outlines: bool = False,
+) -> List[Tuple[str, str]]:
+    """Return `[(image_name, reason), ...]` for enabled `SaveImages` modules that require multi-FOV
+    group state (`When to save: First cycle / Last cycle` or `Select the type of image to save: Movie/Stack`)."""
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    disabled_outline_outputs: Set[str] = set()
+    hits: List[Tuple[str, str]] = []
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None:
+            continue
+        mod_name = hm.group(1)
+        kv: Dict[str, str] = {}
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                kv[k.strip()] = decode_cp3_value(v.strip()).strip()
+        if mod_name == "OverlayOutlines" and disable_outlines:
+            out_nm = kv.get("Name the output image", "")
+            if out_nm:
+                disabled_outline_outputs.add(out_nm)
+            continue
+        if mod_name != "SaveImages":
+            continue
+        saved_img = kv.get("Select the image to save", "") or "<unnamed>"
+        if disable_outlines and ("Outline" in saved_img or saved_img in disabled_outline_outputs):
+            continue
+        save_type = kv.get("Select the type of image to save", "Image")
+        when_save = kv.get("When to save", "Every cycle")
+        if save_type == "Movie/Stack":
+            hits.append((saved_img, "Select the type of image to save: Movie/Stack"))
+        elif when_save in ("First cycle", "Last cycle"):
+            hits.append((saved_img, f"When to save: {when_save}"))
+    return hits
+
+
 def _build_stage_path_rewrites(stage_dir: Optional[Path], output_dir: Path) -> Tuple[Optional[str], Optional[str], str, str]:
     """Return `(path_regex_pattern, url_regex_pattern, dst_path_str, dst_url_prefix)` to replace
     ephemeral per-worker/per-shard staging directories recorded by `SaveImages` with `output_dir`.
@@ -1548,6 +1629,84 @@ def _build_stage_path_rewrites(stage_dir: Optional[Path], output_dir: Path) -> T
     return path_pat, url_pat, out_resolved, out_url
 
 
+def _loaddata_grouping_tags(cppipe_path: Path) -> List[str]:
+    """Return the LoadData `Select metadata tags for grouping` tags in setting order, or `[]` when the
+    pipeline does not group (CellProfiler then treats the whole run as a single group)."""
+    raw_text = Path(cppipe_path).read_bytes().decode("utf-8")
+    _, modules = _split_cppipe_modules(raw_text)
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None or hm.group(1) != "LoadData":
+            continue
+        kv: Dict[str, str] = {}
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                kv[k.strip()] = decode_cp3_value(v.strip()).strip()
+        if kv.get("Load images based on this data?", "Yes").lower() != "yes":
+            return []
+        if kv.get("Group images by metadata?", "No").lower() != "yes":
+            return []
+        return [t.strip() for t in kv.get("Select metadata tags for grouping", "").split(",") if t.strip()]
+    return []
+
+
+def _cp_metadata_strings(values: Sequence[Any]) -> List[str]:
+    """Render a LoadData metadata column the way CellProfiler 4.2.8 stores it and `str()`s it for grouping:
+    whole-column int32 -> int, else float -> float, else text; zero-padded digit strings stay text
+    (matching the zero-pad-preserving LoadData typing used by both stock and accelerated runs)."""
+    i32 = (-(2**31), 2**31 - 1)
+
+    def _ldtype(x: str) -> str:
+        if len(x) > 1 and x[0] == "0" and x.isdigit():
+            return "str"
+        try:
+            iv = int(x)
+            return "int" if i32[0] <= iv <= i32[1] else "str"
+        except ValueError:
+            try:
+                float(x)
+                return "float"
+            except ValueError:
+                return "str"
+
+    svals = ["" if v is None else str(v) for v in values]
+    col_t = "int"
+    for s in svals:
+        lt = _ldtype(s)
+        if col_t == "int" or (col_t == "float" and lt != "int"):
+            col_t = lt
+        if col_t == "str":
+            break
+    if col_t == "int":
+        return [str(int(s)) for s in svals]
+    if col_t == "float":
+        return [str(float(s)) for s in svals]
+    return svals
+
+
+def _cp_group_measurements(load_data_df: pd.DataFrame, group_tags: Sequence[str]) -> Dict[int, Tuple[int, int, int]]:
+    """Reproduce CellProfiler 4.2.8 `Group_Number`/`Group_Index`/`Group_Length` for a single run over the
+    full LoadData table (global `ImageNumber` = row index + 1). Groups are ordered by the sorted tuple of
+    `str()` metadata values (`Measurements.get_groupings`); images within a group keep `ImageNumber` order."""
+    n = len(load_data_df)
+    cols = [f"Metadata_{t}" for t in group_tags]
+    if any(c not in load_data_df.columns for c in cols):
+        return {}
+    rendered = [_cp_metadata_strings(load_data_df[c].tolist()) for c in cols]
+    groups: Dict[Tuple[str, ...], List[int]] = {}
+    for i in range(n):
+        groups.setdefault(tuple(r[i] for r in rendered), []).append(i + 1)
+    out: Dict[int, Tuple[int, int, int]] = {}
+    for g_num, key in enumerate(sorted(groups.keys()), start=1):
+        members = groups[key]
+        for g_idx, img in enumerate(members, start=1):
+            out[img] = (g_num, g_idx, len(members))
+    return out
+
+
 def _merge_single_table_worker(
     args: Tuple[
         str,
@@ -1556,9 +1715,18 @@ def _merge_single_table_worker(
         bool,
         Dict[int, str],
         Tuple[Optional[str], Optional[str], str, str],
+        Dict[int, Tuple[int, int, int]],
     ]
 ) -> Dict[str, Any]:
-    table_name, shard_entries, out_dir_s, write_parquet, global_plate_by_img, path_rewrite = args
+    (
+        table_name,
+        shard_entries,
+        out_dir_s,
+        write_parquet,
+        global_plate_by_img,
+        path_rewrite,
+        group_by_img,
+    ) = args
     out_dir = Path(out_dir_s)
     csv_conv = pacsv.ConvertOptions(
         column_types={"Metadata_Plate": pa.string(), "Metadata_Well": pa.string()}
@@ -1590,6 +1758,15 @@ def _merge_single_table_worker(
         merged["Metadata_Plate"] = merged["ImageNumber"].map(
             lambda v: global_plate_by_img.get(int(v), "")
         )
+
+    # Per-FOV accelerated runs and per-shard stock runs each see only part of the experiment, so their
+    # Group_* values are local; restore the single-run CellProfiler values from the global LoadData.
+    if not merged.empty and group_by_img and "ImageNumber" in merged.columns:
+        img_nums = merged["ImageNumber"].astype(int)
+        for j, col in enumerate(("Group_Number", "Group_Index", "Group_Length")):
+            if col in merged.columns:
+                fixed = img_nums.map({k: v[j] for k, v in group_by_img.items()})
+                merged[col] = fixed.where(fixed.notna(), merged[col]).astype(merged[col].dtype)
 
     path_pat, url_pat, dst_path_s, dst_url_s = path_rewrite
     if not merged.empty and path_pat and url_pat:
@@ -1627,8 +1804,13 @@ def merge_shard_csvs(
     explicit_shard_maps: Optional[Dict[str, Dict[int, int]]] = None,
     preserve_image_numbers: bool = False,
     stage_dir: Optional[Path] = None,
+    group_tags: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Merge per-worker shard CSV tables into `output_dir` with deterministic global `ImageNumber` `1..N`."""
+    """Merge per-worker shard CSV tables into `output_dir` with deterministic global `ImageNumber` `1..N`.
+
+    `group_tags` (LoadData grouping tags, `[]` = ungrouped) rewrites `Group_Number`/`Group_Index`/
+    `Group_Length` to single-run CellProfiler values; `None` leaves them as the shards wrote them.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     all_tables = sorted(
         {
@@ -1713,6 +1895,7 @@ def merge_shard_csvs(
         }
 
     path_rewrite = _build_stage_path_rewrites(stage_dir, output_dir)
+    group_by_img = _cp_group_measurements(load_data_df, group_tags) if group_tags is not None else {}
     merge_tasks = [
         (
             tbl_name,
@@ -1721,6 +1904,7 @@ def merge_shard_csvs(
             bool(write_parquet),
             global_plate_by_img,
             path_rewrite,
+            group_by_img,
         )
         for tbl_name in all_tables
     ]
@@ -1858,7 +2042,7 @@ def _inspect_illum_cppipe_contract(
             out_loc = kv.get("Output file location", "")
             sub_dir = ""
             if out_loc.startswith("Default Output Folder sub-folder|"):
-                sub_dir = out_loc.split("|", 1)[1].strip("/\\")
+                sub_dir = _clean_save_subdir(out_loc.split("|", 1)[1])
             ch = img_to_channel.get(inp)
             save_specs.append((ch, method, sfn, ext, bit_depth, sub_dir))
             save_formats[ch or inp or f"save_{len(save_specs)}"] = (ext, bit_depth)
@@ -2075,14 +2259,6 @@ def run_illumination(
             run_stock_cellprofiler_container(
                 runtime_pipe, container_csv, stage_out, ro_dirs, [stage_dir, stage_out], backend=kind
             )
-            for raw_pid in unique_plates:
-                if len(raw_pid) > 1 and raw_pid[0] == "0" and raw_pid.isdigit():
-                    stripped_prefix = f"{int(raw_pid)}_"
-                    for fp in sorted(p for p in stage_out.rglob("*") if p.is_file()):
-                        if fp.name.startswith(stripped_prefix):
-                            dst_fp = fp.parent / (f"{raw_pid}_" + fp.name[len(stripped_prefix) :])
-                            if not dst_fp.exists():
-                                fp.rename(dst_fp)
         elif kind == "local":
             cmd = [
                 str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
@@ -2213,6 +2389,18 @@ def run_analysis(
         disable_outlines=disable_outlines,
         disable_image_quality=disable_image_quality,
     )
+    analysis_group_tags = _loaddata_grouping_tags(cppipe)
+    analysis_group_map = _cp_group_measurements(ld_df, analysis_group_tags)
+    max_group_len = max((v[2] for v in analysis_group_map.values()), default=n_fovs)
+    group_scoped_saves = _find_group_scoped_save_images(cppipe, disable_outlines=disable_outlines)
+    if accelerated and max_group_len > 1 and group_scoped_saves:
+        detail = "; ".join(f"{img} ({why})" for img, why in group_scoped_saves)
+        raise ValueError(
+            f"Pipeline {cppipe.name} has group-scoped SaveImages module(s) incompatible with per-FOV "
+            f"accelerated analysis (max group size={max_group_len}): {detail}. "
+            "Use `cp4-cuda illum` for illumination pipelines, pass `--stock` (`accelerated=False`), "
+            "or switch `When to save` to `Every cycle` with unique per-FOV metadata filenames."
+        )
     output_dir.mkdir(parents=True, exist_ok=True)
     kind, bin_path, sif_path = ensure_container_runtime(backend)
 
@@ -2438,6 +2626,14 @@ def run_analysis(
                     flush=True,
                 )
                 n_shards = 1
+            elif n_shards > 1 and max_group_len > 1 and group_scoped_saves:
+                detail = ", ".join(f"{img} ({why})" for img, why in group_scoped_saves)
+                print(
+                    f"[cp4-cuda] Stock pipeline uses group-scoped SaveImages ({detail}) with max group "
+                    f"size={max_group_len} -> running 1 stock shard to preserve exact group boundaries",
+                    flush=True,
+                )
+                n_shards = 1
             shard_indices = np.array_split(np.arange(n_fovs), n_shards)
             shard_tasks: List[Tuple[Path, Path]] = []
             stock_shard_maps: Dict[str, Dict[int, int]] = {}
@@ -2485,6 +2681,7 @@ def run_analysis(
                 explicit_shard_maps=None if accelerated else stock_shard_maps,
                 preserve_image_numbers=bool(accelerated),
                 stage_dir=stage_dir,
+                group_tags=_loaddata_grouping_tags(runtime_pipe),
             )
             exported_files = _collect_shard_exported_files(shard_dirs, output_dir)
         else:

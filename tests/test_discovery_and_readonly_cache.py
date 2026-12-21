@@ -1210,3 +1210,207 @@ def test_sequential_saveimages_multiworker_collision_guard_and_path_recording(tm
     for w in (1, 2):
         with pytest.raises(RuntimeError, match="Export filename collision"):
             run_analysis(coll_pipe, ld_csv, tmp_path / f"out_coll_{w}w", workers=w, gpu="cpu", accelerated=True)
+
+
+def test_save_subfolder_tag_cleanup_and_single_run_group_measurements(tmp_path: Path) -> None:
+    """Sub-folder cleanup keeps a leading `\\g<Tag>`; merged Group_Number/Index/Length reproduce a single
+    CellProfiler 4.2.8 run (string-sorted group keys, zero-padded plates kept as text) across shards."""
+    clean = runner_mod._clean_save_subdir
+    assert clean("\\g<Plate>/maps") == "\\g<Plate>/maps"
+    assert clean("/\\g<Plate>/maps/") == "\\g<Plate>/maps"
+    assert clean("maps/\\g<Plate>") == "maps/\\g<Plate>"
+    assert clean("\\maps\\") == "maps"
+
+    assert runner_mod._cp_metadata_strings(["1", "10", "2"]) == ["1", "10", "2"]
+    assert runner_mod._cp_metadata_strings(["000123", "000124"]) == ["000123", "000124"]
+    assert runner_mod._cp_metadata_strings(["1", "1.5"]) == ["1.0", "1.5"]
+    assert runner_mod._loaddata_grouping_tags(BUNDLED_ANALYSIS_5CH) == ["Plate", "Well", "Site"]
+
+    ld = pd.DataFrame(
+        {
+            "Metadata_Plate": ["000123"] * 4,
+            "Metadata_Well": ["A01", "A01", "A01", "A02"],
+            "Metadata_Site": ["1", "2", "10", "1"],
+            "FileName_OrigDNA": [f"f{i}.tif" for i in range(1, 5)],
+        }
+    )
+    # Two shards that each numbered (and grouped) their own images from 1
+    shard_rows = {"shard_000": [0, 1], "shard_001": [2, 3]}
+    shard_dirs, maps = [], {}
+    for name, idxs in shard_rows.items():
+        sd = tmp_path / name
+        sd.mkdir()
+        part = ld.iloc[idxs].reset_index(drop=True).copy()
+        part.insert(0, "ImageNumber", range(1, len(part) + 1))
+        part["Group_Number"] = range(1, len(part) + 1)
+        part["Group_Index"] = 1
+        part["Group_Length"] = 1
+        part.to_csv(sd / "Image.csv", index=False)
+        shard_dirs.append(sd)
+        maps[str(sd)] = {k: g + 1 for k, g in enumerate(idxs, start=1)}
+
+    def _merged(tags, out_name):
+        out = tmp_path / out_name
+        runner_mod.merge_shard_csvs(shard_dirs, ld, out, n_workers=1, explicit_shard_maps=maps, group_tags=tags)
+        df = pd.read_csv(out / "Image.csv").sort_values("ImageNumber")
+        return df[["Group_Number", "Group_Index", "Group_Length"]].values.tolist()
+
+    # Plate,Well,Site keys sort as strings: site '10' < '2', so A01/s10 is group 2 and A01/s2 group 3
+    assert _merged(["Plate", "Well", "Site"], "by_site") == [[1, 1, 1], [3, 1, 1], [2, 1, 1], [4, 1, 1]]
+    assert _merged(["Plate", "Well"], "by_well") == [[1, 1, 3], [1, 2, 3], [1, 3, 3], [2, 1, 1]]
+    assert _merged([], "ungrouped") == [[1, 1, 4], [1, 2, 4], [1, 3, 4], [1, 4, 4]]
+
+
+def test_illum_metadata_tag_subfolder_zero_padded_plate_stock_and_accel(tmp_path: Path) -> None:
+    """`\\g<Plate>` in a SaveImages sub-folder (leading and embedded) renders the zero-padded plate in both
+    stock and accelerated illumination, with bit-identical maps."""
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(5)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    row = {"Metadata_Plate": "000123", "Metadata_Well": "A01", "Metadata_Site": "1"}
+    for idx, ch in enumerate(channels, start=1):
+        arr = rng.integers(200 * idx, 3000 * idx, (80, 80)).astype(np.uint16)
+        PILImage.fromarray(arr).save(img_dir / f"img_{ch}.tif")
+        row[f"FileName_Orig{ch}"] = f"img_{ch}.tif"
+        row[f"PathName_Orig{ch}"] = str(img_dir)
+    ld_csv = tmp_path / "ld_illum.csv"
+    pd.DataFrame([row]).to_csv(ld_csv, index=False)
+
+    raw_txt = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+    assert "Output file location:Default Output Folder|" in raw_txt
+    tag_pipe = tmp_path / "illum_tag_subfolder.cppipe"
+    tag_pipe.write_text(
+        raw_txt.replace(
+            "Output file location:Default Output Folder|",
+            "Output file location:Default Output Folder sub-folder|\\g<Plate>/maps_\\g<Plate>",
+        ),
+        encoding="utf-8",
+    )
+    expected = sorted(f"000123/maps_000123/000123_Illum{ch}.npy" for ch in channels)
+
+    def _run(acc: bool):
+        out = tmp_path / ("out_acc" if acc else "out_stock")
+        return out, run_illumination(tag_pipe, ld_csv, out, channels="auto", workers=1, accelerated=acc)
+
+    with cf.ThreadPoolExecutor(2) as pool:
+        (out_s, res_s), (out_a, res_a) = pool.map(_run, [False, True])
+    assert res_s["outputs"] == expected
+    assert res_a["outputs"] == expected
+    for rel in expected:
+        assert np.array_equal(np.load(out_s / rel), np.load(out_a / rel)), rel
+
+
+def test_group_scoped_saveimages_preflight_and_stock_single_shard(tmp_path: Path) -> None:
+    """Group-scoped SaveImages (`Last cycle` / `First cycle` / `Movie/Stack`) on multi-FOV groups must
+    fail fast in accelerated preflight and collapse to 1 shard in stock mode; 1-FOV groups are allowed."""
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(11)
+    rows = []
+    for s in ("1", "2"):
+        fn = f"A01_s{s}_DNA.tif"
+        PILImage.fromarray(rng.integers(200, 3000, (48, 48), dtype=np.uint16)).save(img_dir / fn)
+        rows.append(
+            {
+                "Metadata_Plate": "000123",
+                "Metadata_Well": "A01",
+                "Metadata_Site": s,
+                "FileName_OrigDNA": fn,
+                "PathName_OrigDNA": str(img_dir),
+            }
+        )
+    ld_csv = tmp_path / "ld.csv"
+    pd.DataFrame(rows).to_csv(ld_csv, index=False)
+
+    def _make_pipe(when: str, group_tags: str, name_pat: str, fname: str) -> Path:
+        p = tmp_path / fname
+        p.write_text(
+            "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+            "Version:5\n"
+            "DateRevision:428\n"
+            "GitHash:\n"
+            "ModuleCount:3\n"
+            "HasImagePlaneDetails:False\n\n"
+            "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+            "    Input data file location:Elsewhere|/tmp\n"
+            "    Name of the file:ld.csv\n"
+            "    Load images based on this data?:Yes\n"
+            "    Base image location:Default Input Folder|\n"
+            "    Process just a range of rows?:No\n"
+            "    Rows to process:1,100000\n"
+            "    Group images by metadata?:Yes\n"
+            f"    Select metadata tags for grouping:{group_tags}\n"
+            "    Rescale intensities?:Yes\n\n"
+            "SaveImages:[module_num:2|svn_version:'Unknown'|variable_revision_number:16|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+            "    Select the type of image to save:Image\n"
+            "    Select the image to save:OrigDNA\n"
+            "    Select method for constructing file names:Single name\n"
+            "    Select image name for file prefix:None\n"
+            f"    Enter single file name:{name_pat}\n"
+            "    Number of digits:4\n"
+            "    Append a suffix to the image file name?:No\n"
+            "    Text to append to the image name:\n"
+            "    Saved file format:png\n"
+            "    Output file location:Default Output Folder|\n"
+            "    Image bit depth:8-bit integer\n"
+            "    Overwrite existing files without warning?:Yes\n"
+            f"    When to save:{when}\n"
+            "    Record the file and path information to the saved image?:No\n"
+            "    Create subfolders in the output folder?:No\n"
+            "    Base image folder:Elsewhere|\n"
+            "    How to save the series:T (Time)\n"
+            "    Save with lossless compression?:No\n\n"
+            "ExportToSpreadsheet:[module_num:3|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+            "    Select the column delimiter:Comma (\",\")\n"
+            "    Add image metadata columns to your object data file?:No\n"
+            "    Add image file and folder names to your object data file?:No\n"
+            "    Select the measurements to export:No\n"
+            "    Calculate the per-image mean values for object measurements?:No\n"
+            "    Calculate the per-image median values for object measurements?:No\n"
+            "    Calculate the per-image standard deviation values for object measurements?:No\n"
+            "    Output file location:Default Output Folder|\n"
+            "    Create a GenePattern GCT file?:No\n"
+            "    Select source of sample row name:Metadata\n"
+            "    Select the image to use as the identifier:None\n"
+            "    Select the metadata to use as the identifier:None\n"
+            "    Export all measurement types?:Yes\n"
+            "    Press button to select measurements:\n"
+            "    Representation of Nan/Inf:NaN\n"
+            "    Add a prefix to file names?:No\n"
+            "    Filename prefix:\n"
+            "    Overwrite existing files without warning?:Yes\n"
+            "    Data to export:Do not use\n"
+            "    Combine these object measurements with those of the previous object?:No\n"
+            "    File name:DATA.csv\n"
+            "    Use the object name for the file name?:Yes\n",
+            encoding="utf-8",
+        )
+        return p
+
+    # 1. Multi-FOV group (Plate -> group size 2) with Last cycle / First cycle must fail fast in accelerated preflight
+    pipe_last = _make_pipe("Last cycle", "Plate", "\\g<Plate>_last", "last_plate.cppipe")
+    pipe_first = _make_pipe("First cycle", "Plate", "\\g<Plate>_first", "first_plate.cppipe")
+    with pytest.raises(ValueError, match="group-scoped SaveImages.*OrigDNA \\(When to save: Last cycle\\)"):
+        run_analysis(pipe_last, ld_csv, tmp_path / "out_acc_last", workers=2, gpu="cpu", accelerated=True)
+    with pytest.raises(ValueError, match="group-scoped SaveImages.*OrigDNA \\(When to save: First cycle\\)"):
+        run_analysis(pipe_first, ld_csv, tmp_path / "out_acc_first", workers=2, gpu="cpu", accelerated=True)
+
+    # 2. Stock mode with workers=2 auto-collapses to 1 shard and delivers exact single-run Last cycle output (site 2)
+    out_s1 = tmp_path / "out_stock_1w"
+    out_s2 = tmp_path / "out_stock_2w"
+    res_s1 = run_analysis(pipe_last, ld_csv, out_s1, workers=1, gpu="cpu", accelerated=False)
+    res_s2 = run_analysis(pipe_last, ld_csv, out_s2, workers=2, gpu="cpu", accelerated=False)
+    assert res_s1["exported_files"] == ["000123_last.png"]
+    assert res_s2["exported_files"] == ["000123_last.png"]
+    assert (out_s1 / "000123_last.png").read_bytes() == (out_s2 / "000123_last.png").read_bytes()
+
+    # 3. 1-FOV groups (Plate,Well,Site -> max group size 1) with unique filenames are NOT rejected in accelerated mode
+    pipe_per_fov = _make_pipe("Last cycle", "Plate,Well,Site", "\\g<Plate>_s\\g<Site>", "last_per_fov.cppipe")
+    res_acc = run_analysis(pipe_per_fov, ld_csv, tmp_path / "out_acc_per_fov", workers=2, gpu="cpu", accelerated=True)
+    assert res_acc["exported_files"] == ["000123_s1.png", "000123_s2.png"]
+

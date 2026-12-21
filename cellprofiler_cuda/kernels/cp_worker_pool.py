@@ -203,7 +203,10 @@ def run_illumination_mapreduce(
         if mod_save is not None and hasattr(mod_save, "pathname"):
             pn = mod_save.pathname
             if getattr(pn, "dir_choice", "") == "Default Output Folder sub-folder":
-                raw_sub = str(getattr(pn, "custom_path", "")).strip("/\\")
+                # Keep the backslash of a leading `\g<Tag>` (mirrors runner._clean_save_subdir)
+                raw_sub = str(getattr(pn, "custom_path", "")).strip("/").rstrip("\\")
+                while raw_sub.startswith("\\") and not raw_sub.startswith("\\g<"):
+                    raw_sub = raw_sub[1:].lstrip("/")
                 for tag, val in pm.items():
                     raw_sub = raw_sub.replace(f"\\g<{tag}>", val)
                 if raw_sub and "\\g<" not in raw_sub:

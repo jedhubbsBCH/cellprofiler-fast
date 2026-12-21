@@ -4361,3 +4361,136 @@ int write_object_csv_f64_i64(
     fclose(fp);
     return 0;
 }
+
+/* --------------------------------------------------------------------------
+ * 12. MeasureImageQuality: exact replicas of the NumPy/SciPy hot paths
+ *
+ *  (a) centrosome.haralick normalized_per_object + quantize for a single object covering the whole image
+ *      (labels == 1 everywhere), producing the identical int8 quantized image.
+ *  (b) centrosome.haralick.cooccurrence integer pair counts for that single object.
+ *  (c) Focus-score block statistics: scipy.ndimage.mean / sum over the CellProfiler grid labels, which
+ *      reduce to np.bincount (sequential double accumulation in row-major order).
+ * -------------------------------------------------------------------------- */
+
+/* numpy 1.24 npy_divmod quotient (floor division of doubles), operation for operation */
+static inline double npy_floor_divide_f64(double a, double b) {
+    double mod = fmod(a, b);
+    if (b == 0.0) return a / b;
+    double div = (a - mod) / b;
+    if (mod != 0.0) {
+        if ((b < 0) != (mod < 0)) {
+            div -= 1.0;
+        }
+    }
+    double floordiv;
+    if (div != 0.0) {
+        floordiv = floor(div);
+        if (div - floordiv > 0.5) floordiv += 1.0;
+    } else {
+        floordiv = copysign(0.0, a / b);
+    }
+    return floordiv;
+}
+
+/* normalized_per_object(image, labels) with labels == 1 everywhere, then quantize(normalized, nlevels):
+ *   lmin, lmax  = float32 extrema of the image
+ *   divisor     = (double)(float)(lmax - lmin) if lmax > lmin else 1.0
+ *   normalized  = (double)(float)(img - lmin) / divisor
+ *   q           = clip((int8) floor_divide(normalized, 1.0 / nlevels), 0, nlevels - 1)
+ * Returns 0, or -1 if any pixel is non-finite (caller falls back to centrosome). */
+int haralick_quantize_single_f32(const float *img, int64_t n, int32_t nlevels, int8_t *out_q) {
+    if (n <= 0 || nlevels <= 0 || nlevels > 127) return -1;
+    float lmin = img[0], lmax = img[0];
+    for (int64_t i = 0; i < n; ++i) {
+        float v = img[i];
+        if (!isfinite(v)) return -1;
+        if (v < lmin) lmin = v;
+        if (v > lmax) lmax = v;
+    }
+    double divisor = 1.0;
+    if (lmax > lmin) {
+        float d = lmax - lmin;
+        divisor = (double)d;
+    }
+    const double step = 1.0 / (double)nlevels;
+    for (int64_t i = 0; i < n; ++i) {
+        float diff = img[i] - lmin;
+        double normalized = (double)diff / divisor;
+        double qd = npy_floor_divide_f64(normalized, step);
+        int8_t q = (int8_t)qd;
+        if (q < 0) q = 0;
+        if (q > nlevels - 1) q = (int8_t)(nlevels - 1);
+        out_q[i] = q;
+    }
+    return 0;
+}
+
+/* centrosome.haralick.cooccurrence pair counts for one object covering the image.
+ * Pairs (a, b) follow the same slicing as centrosome for each (scale_i, scale_j) sign case.
+ * out_counts: nlevels * nlevels int64 (row = level of a, col = level of b); returns number of pairs. */
+int64_t haralick_cooc_single_i8(
+    const int8_t *q, int32_t H, int32_t W, int32_t scale_i, int32_t scale_j, int32_t nlevels, int64_t *out_counts
+) {
+    for (int32_t k = 0; k < nlevels * nlevels; ++k) out_counts[k] = 0;
+    if (scale_i < 0) {
+        scale_i = -scale_i;
+        scale_j = -scale_j;
+    }
+    int32_t ay0, ax0, by0, bx0, rows, cols;
+    if (scale_i == 0 && scale_j > 0) {
+        ay0 = 0; ax0 = 0; by0 = 0; bx0 = scale_j; rows = H; cols = W - scale_j;
+    } else if (scale_i > 0 && scale_j == 0) {
+        ay0 = 0; ax0 = 0; by0 = scale_i; bx0 = 0; rows = H - scale_i; cols = W;
+    } else if (scale_i > 0 && scale_j > 0) {
+        ay0 = 0; ax0 = 0; by0 = scale_i; bx0 = scale_j; rows = H - scale_i; cols = W - scale_j;
+    } else if (scale_i > 0 && scale_j < 0) {
+        ay0 = 0; ax0 = -scale_j; by0 = scale_i; bx0 = 0; rows = H - scale_i; cols = W + scale_j;
+    } else {
+        return -1; /* (0, <= 0) is not a valid centrosome offset; caller falls back */
+    }
+    if (rows <= 0 || cols <= 0) return 0;
+    int64_t npairs = 0;
+    for (int32_t r = 0; r < rows; ++r) {
+        const int8_t *ra = q + (int64_t)(ay0 + r) * W + ax0;
+        const int8_t *rb = q + (int64_t)(by0 + r) * W + bx0;
+        for (int32_t c = 0; c < cols; ++c) {
+            out_counts[(int32_t)ra[c] * nlevels + (int32_t)rb[c]]++;
+        }
+        npairs += cols;
+    }
+    return npairs;
+}
+
+/* CellProfiler MeasureImageQuality focus-score grid: label(i, j) = int(i * m / H) * n + int(j * n / W) + 1,
+ * or 0 where mask == 0. Sums follow np.bincount: one sequential double accumulation per label in
+ * row-major pixel order.
+ *   pass 1 (lm == NULL): out_sum[label] += (double)img, out_cnt[label] += 1
+ *   pass 2 (lm != NULL): out_sum[label] += ((double)img - lm[label])^2   (labels > 0 only)
+ * out arrays have m * n + 1 entries and must be zeroed by the caller. */
+int miq_grid_stats_f32(
+    const float *img, const uint8_t *mask, int32_t H, int32_t W, int32_t m, int32_t n,
+    const double *lm, double *out_sum, int64_t *out_cnt
+) {
+    if (H <= 0 || W <= 0 || m <= 0 || n <= 0) return -1;
+    int32_t *jlab = (int32_t *)malloc((size_t)W * sizeof(int32_t));
+    if (!jlab) return -1;
+    for (int32_t j = 0; j < W; ++j) jlab[j] = (int32_t)(((double)j * (double)n) / (double)W);
+    for (int32_t i = 0; i < H; ++i) {
+        int32_t ilab = (int32_t)(((double)i * (double)m) / (double)H);
+        const float *row = img + (int64_t)i * W;
+        const uint8_t *mrow = mask ? mask + (int64_t)i * W : NULL;
+        for (int32_t j = 0; j < W; ++j) {
+            int32_t lab = (mrow && !mrow[j]) ? 0 : ilab * n + jlab[j] + 1;
+            double v = (double)row[j];
+            if (lm == NULL) {
+                out_sum[lab] += v;
+                if (out_cnt) out_cnt[lab] += 1;
+            } else if (lab > 0) {
+                double d = v - lm[lab];
+                out_sum[lab] += d * d;
+            }
+        }
+    }
+    free(jlab);
+    return 0;
+}

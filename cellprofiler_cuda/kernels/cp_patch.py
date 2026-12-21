@@ -175,6 +175,19 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.zernike_score_2d.restype = ctypes.c_int
 
+    # 12. MeasureImageQuality exact hot paths
+    c_vp = ctypes.c_void_p
+    lib.haralick_quantize_single_f32.argtypes = [c_vp, ctypes.c_int64, ctypes.c_int32, c_vp]
+    lib.haralick_quantize_single_f32.restype = ctypes.c_int
+    lib.haralick_cooc_single_i8.argtypes = [
+        c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_vp,
+    ]
+    lib.haralick_cooc_single_i8.restype = ctypes.c_int64
+    lib.miq_grid_stats_f32.argtypes = [
+        c_vp, c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, c_vp, c_vp, c_vp,
+    ]
+    lib.miq_grid_stats_f32.restype = ctypes.c_int
+
     # 8. Object pixel CSR
     lib.build_object_pixel_csr.argtypes = [
         c_i32_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
@@ -3313,6 +3326,198 @@ def _patch_export_to_spreadsheet(lib: ctypes.CDLL) -> None:
     ets.ExportToSpreadsheet.make_object_file = fast_make_object_file
 
 
+# ---------------------------------------------------------------------------
+# 12. MeasureImageQuality: Haralick correlation + focus scores (exact, C99)
+# ---------------------------------------------------------------------------
+def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
+    """Exact C99 replacements for the MeasureImageQuality hot paths.
+
+    * centrosome Haralick (used for the blur "Correlation" at each scale): for a single object covering the
+      whole image (MeasureImageQuality's unmasked case) the quantized image and the co-occurrence counts are
+      computed in C with NumPy's exact arithmetic; centrosome's own Haralick.__init__ / H3 then run unchanged
+      on those inputs. Any other input (masks, multiple objects, non-float32, non-finite) uses centrosome.
+    * calculate_focus_scores: CellProfiler's code verbatim, with the two scipy.ndimage grid reductions
+      (np.bincount: sequential double accumulation in row-major order) done in C.
+    """
+    import centrosome.cpmorphology
+    import centrosome.haralick as ch
+    import cellprofiler.modules.measureimagequality as miq
+    orig_init = ch.Haralick.__init__
+
+    def _single_object(labels: np.ndarray) -> bool:
+        return labels.ndim == 2 and labels.size > 0 and int(labels.min()) == 1 and int(labels.max()) == 1
+
+    def _fast_eligible(image, labels, nlevels, mask) -> bool:
+        return (
+            mask is None
+            and isinstance(image, np.ndarray)
+            and image.ndim == 2
+            and image.dtype == np.float32
+            and isinstance(labels, np.ndarray)
+            and labels.shape == image.shape
+            and np.issubdtype(labels.dtype, np.integer)
+            and 0 < int(nlevels) <= 127
+            and _single_object(labels)
+        )
+
+    def _quantize_single(image, nlevels):
+        img_c = np.ascontiguousarray(image)
+        q = np.empty(img_c.shape, dtype=np.int8)
+        if lib.haralick_quantize_single_f32(img_c.ctypes.data, int(img_c.size), int(nlevels), q.ctypes.data) != 0:
+            return None
+        return q
+
+    def _init_from_quantized(self, image, labels, scale_i, scale_j, nlevels, q) -> bool:
+        """Run centrosome's Haralick.__init__ with C-computed quantized image and co-occurrence counts."""
+        H, W = q.shape
+        nl = q.max() + 1  # same numpy scalar type centrosome.cooccurrence derives
+        nl_i = int(nl)
+        counts = np.zeros(nl_i * nl_i, dtype=np.int64)
+        npairs = int(lib.haralick_cooc_single_i8(q.ctypes.data, H, W, int(scale_i), int(scale_j), nl_i, counts.ctypes.data))
+        if npairs < 0:
+            return False
+        if npairs == 0:
+            cooc = (np.zeros((1, nl, nl)), nl)
+        else:
+            P = counts.reshape(1, nl_i, nl_i)
+            pixel_count = np.tile(np.array([float(npairs)])[:, np.newaxis, np.newaxis], (1, nl_i, nl_i))
+            cooc = (P.astype(float) / pixel_count.astype(float), nl)
+        saved = (ch.normalized_per_object, ch.quantize, ch.cooccurrence)
+        ch.normalized_per_object = lambda _image, _labels: None
+        ch.quantize = lambda _normalized, _nlevels: q
+        ch.cooccurrence = lambda _q, _labels, _si=3, _sj=0: cooc
+        try:
+            orig_init(self, image, labels, scale_i, scale_j, nlevels, None)
+        finally:
+            ch.normalized_per_object, ch.quantize, ch.cooccurrence = saved
+        return True
+
+    def fast_haralick_init(self, image, labels, scale_i, scale_j, nlevels=8, mask=None):
+        if not _fast_eligible(image, labels, nlevels, mask):
+            return orig_init(self, image, labels, scale_i, scale_j, nlevels, mask)
+        q = _quantize_single(image, nlevels)
+        if q is None or not _init_from_quantized(self, image, labels, scale_i, scale_j, nlevels, q):
+            return orig_init(self, image, labels, scale_i, scale_j, nlevels, mask)
+
+    ch.Haralick.__init__ = fast_haralick_init
+
+    def fast_calculate_correlation(self, image_group, workspace):
+        """CellProfiler's calculate_correlation, quantizing each unmasked image once for all scales."""
+        result = []
+        for image_name in self.images_to_process(image_group, workspace):
+            image = workspace.image_set.get_image(image_name, must_be_grayscale=True)
+            pixel_data = image.pixel_data
+
+            image_labels = np.ones(pixel_data.shape, int)
+            if image.has_mask:
+                image_labels[~image.mask] = 0
+            q = _quantize_single(pixel_data, 8) if _fast_eligible(pixel_data, image_labels, 8, None) else None
+            for scale_group in image_group.scale_groups:
+                scale = scale_group.scale.value
+
+                h = ch.Haralick.__new__(ch.Haralick)
+                if q is None or not _init_from_quantized(h, pixel_data, image_labels, 0, scale, 8, q):
+                    h = ch.Haralick(pixel_data, image_labels, 0, scale)
+                value = h.H3()
+
+                if len(value) != 1 or not np.isfinite(value[0]):
+                    value = 0.0
+                else:
+                    value = float(value)
+
+                workspace.add_measurement(
+                    "Image",
+                    "{}_{}_{}_{:d}".format(miq.C_IMAGE_QUALITY, miq.F_CORRELATION, image_name, scale),
+                    float(value),
+                )
+                result += [["{} {} @{:d}".format(image_name, miq.F_CORRELATION, scale), "{:.2f}".format(float(value))]]
+        return result
+
+    miq.MeasureImageQuality.calculate_correlation = fast_calculate_correlation
+
+    orig_focus = miq.MeasureImageQuality.calculate_focus_scores
+    fix = centrosome.cpmorphology.fixup_scipy_ndimage_result
+
+    def fast_calculate_focus_scores(self, image_group, workspace):
+        images = []
+        for image_name in self.images_to_process(image_group, workspace):
+            image = workspace.image_set.get_image(image_name, must_be_grayscale=True)
+            if image.dimensions != 2 or image.pixel_data.ndim != 2 or image.pixel_data.dtype != np.float32:
+                return orig_focus(self, image_group, workspace)
+            images.append((image_name, image))
+
+        result = []
+        for image_name, image in images:
+            pixel_data = image.pixel_data
+            shape = image.pixel_data.shape
+            full_c = np.ascontiguousarray(image.pixel_data)
+            mask_c = np.ascontiguousarray(image.mask, dtype=np.uint8) if image.has_mask else None
+            if image.has_mask:
+                pixel_data = pixel_data[image.mask]
+
+            # Image-wide focus score: identical for every scale, computed exactly as CellProfiler does
+            focus_score = 0
+            if len(pixel_data):
+                mean_image_value = np.mean(pixel_data)
+                squared_normalized_image = (pixel_data - mean_image_value) ** 2
+                if mean_image_value > 0:
+                    focus_score = np.sum(squared_normalized_image) / (np.product(pixel_data.shape) * mean_image_value)
+
+            local_focus_score = []
+            for scale_group in image_group.scale_groups:
+                scale = scale_group.scale.value
+                m, n = (np.array(shape) + scale - 1) // scale
+                n_lab = int(m * n + 1)
+                grid_range = np.arange(0, m * n + 1, dtype=np.int32)
+                sums = np.zeros(n_lab, dtype=np.float64)
+                cnts = np.zeros(n_lab, dtype=np.int64)
+                mask_ptr = mask_c.ctypes.data if mask_c is not None else None
+                if lib.miq_grid_stats_f32(
+                    full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), int(m), int(n),
+                    None, sums.ctypes.data, cnts.ctypes.data,
+                ) != 0:
+                    return orig_focus(self, image_group, workspace)
+                # scipy.ndimage.mean: bincount sums / bincount counts as float64 (0/0 -> nan for empty labels)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    local_means = fix(sums[grid_range] / np.asanyarray(cnts[grid_range]).astype(np.float64))
+                sq_sums = np.zeros(n_lab, dtype=np.float64)
+                lm_c = np.ascontiguousarray(local_means, dtype=np.float64)
+                if lib.miq_grid_stats_f32(
+                    full_c.ctypes.data, mask_ptr, int(shape[0]), int(shape[1]), int(m), int(n),
+                    lm_c.ctypes.data, sq_sums.ctypes.data, None,
+                ) != 0:
+                    return orig_focus(self, image_group, workspace)
+
+                grid_mask = (local_means != 0) & ~np.isnan(local_means)
+                nz_grid_range = grid_range[grid_mask]
+                if len(nz_grid_range) and nz_grid_range[0] == 0:
+                    nz_grid_range = nz_grid_range[1:]
+                    local_means = local_means[1:]
+                    grid_mask = grid_mask[1:]
+                local_focus_score += [0]
+                if len(nz_grid_range):
+                    lsums = fix(sq_sums[nz_grid_range])
+                    pixel_counts = fix(cnts[nz_grid_range].astype(np.float64))
+                    local_norm_var = lsums / (pixel_counts * local_means[grid_mask])
+                    local_norm_median = np.median(local_norm_var)
+                    if np.isfinite(local_norm_median) and local_norm_median > 0:
+                        local_focus_score[-1] = np.var(local_norm_var) / local_norm_median
+
+            focus_score_name = "{}_{}_{}".format(miq.C_IMAGE_QUALITY, miq.F_FOCUS_SCORE, image_name)
+            workspace.add_measurement("Image", focus_score_name, focus_score)
+            result += [["{} focus score @{:d}".format(image_name, scale), focus_score]]
+            for idx, scale_group in enumerate(image_group.scale_groups):
+                scale = scale_group.scale.value
+                local_focus_score_name = "{}_{}_{}_{:d}".format(
+                    miq.C_IMAGE_QUALITY, miq.F_LOCAL_FOCUS_SCORE, image_name, scale
+                )
+                workspace.add_measurement("Image", local_focus_score_name, local_focus_score[idx])
+                result += [["{} local focus score @{:d}".format(image_name, scale), local_focus_score[idx]]]
+        return result
+
+    miq.MeasureImageQuality.calculate_focus_scores = fast_calculate_focus_scores
+
+
 def apply_cp_accel_patches(
     so_path: Optional[Path] = None,
     enable_fast_tiff: bool = True,
@@ -3342,5 +3547,6 @@ def apply_cp_accel_patches(
     _patch_segmentation_and_threshold(lib)
     _patch_measure_object_size_shape(lib)
     _patch_export_to_spreadsheet(lib)
+    _patch_measure_image_quality(lib)
     _PATCHED = True
     return lib

@@ -191,3 +191,103 @@ print("ALL_CONTAINER_C99_AND_FALLBACK_TESTS_PASSED")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ALL_CONTAINER_C99_AND_FALLBACK_TESTS_PASSED" in proc.stdout
+
+
+def test_measure_image_quality_exact_in_container() -> None:
+    """The C99 MeasureImageQuality paths (Haralick correlation, focus scores) must reproduce CellProfiler
+    4.2.8 bit for bit: every ImageQuality measurement and every centrosome Haralick feature."""
+    so_path = ensure_cp_accel_so()
+    assert so_path.is_file() and c99_source_hash() in so_path.name
+    script = r"""
+import numpy as np
+import cellprofiler_core.preferences as cpprefs
+cpprefs.set_headless()
+from cellprofiler_core.image import Image as CPImage, ImageSetList
+from cellprofiler_core.measurement import Measurements
+from cellprofiler_core.object import ObjectSet
+from cellprofiler_core.pipeline import Pipeline
+from cellprofiler_core.workspace import Workspace
+import centrosome.haralick as ch
+import cellprofiler.modules.measureimagequality as miq
+from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_measure_image_quality
+
+orig = {k: getattr(miq.MeasureImageQuality, k) for k in ("calculate_focus_scores", "calculate_correlation")}
+orig_init = ch.Haralick.__init__
+_patch_measure_image_quality(load_cp_kernels())
+patched = {k: getattr(miq.MeasureImageQuality, k) for k in orig}
+patched_init = ch.Haralick.__init__
+
+rng = np.random.default_rng(7)
+yy, xx = np.mgrid[:311, :257]
+smooth = ((yy * 0.002 + xx * 0.001 + rng.normal(0, 0.05, yy.shape)) % 1.0).astype(np.float32)
+masked = rng.uniform(0, 1, (200, 180)).astype(np.float32)
+mask = np.ones(masked.shape, bool); mask[:, :37] = False; mask[150:, :] = False
+images = {
+    "Smooth": (smooth, None),
+    "Masked": (masked, mask),
+    "Constant": (np.full((64, 96), 0.25, np.float32), None),
+    "Tiny": (rng.uniform(0, 1, (30, 41)).astype(np.float32), None),
+}
+
+def measure(variant):
+    for k, fn in variant.items():
+        setattr(miq.MeasureImageQuality, k, fn)
+    ch.Haralick.__init__ = orig_init if variant is orig else patched_init
+    module = miq.MeasureImageQuality()
+    module.set_module_num(1)
+    module.images_choice.value = miq.O_ALL_LOADED
+    grp = module.image_groups[0]
+    grp.check_blur.value = True
+    grp.check_saturation.value = True
+    grp.check_intensity.value = True
+    for sg_scale, sg in zip((5, 10, 20, 50), [grp.scale_groups[0]] + [None] * 3):
+        if sg is None:
+            module.add_scale_group(grp)
+        grp.scale_groups[-1 if sg is None else 0].scale.value = sg_scale
+    pipeline = Pipeline()
+    pipeline.add_module(module)
+    isl = ImageSetList()
+    image_set = isl.get_image_set(0)
+    m = Measurements()
+    for name, (px, mk) in images.items():
+        image_set.add(name, CPImage(px, mask=mk) if mk is not None else CPImage(px))
+    module.images_to_process = lambda image_group, workspace, pipeline=None: list(images)
+    ws = Workspace(pipeline, module, image_set, ObjectSet(), m, isl)
+    module.run(ws)
+    return {f: m.get_current_image_measurement(f) for f in m.get_feature_names("Image") if f.startswith("ImageQuality_")}
+
+a = measure(orig)
+b = measure(patched)
+assert set(a) == set(b) and len(a) >= 4 * 12, (len(a), sorted(set(a) ^ set(b))[:5])
+diff = [f for f in a if not (a[f] == b[f] or (np.isnan(a[f]) and np.isnan(b[f])))]
+assert not diff, [(f, a[f], b[f]) for f in diff[:5]]
+assert any("Correlation_Smooth_5" in f for f in a) and any("LocalFocusScore_Masked_50" in f for f in a)
+
+feats = ["H%d" % i for i in range(1, 14)]
+n_cases = 0
+for px in (smooth, masked, np.full((40, 40), 0.7, np.float32)):
+    lab = np.ones(px.shape, int)
+    for si, sj in [(0, 1), (0, 5), (0, 50), (3, 0), (3, 3), (3, -3)]:
+        res = []
+        for init in (orig_init, patched_init):
+            ch.Haralick.__init__ = init
+            h = ch.Haralick(px, lab, si, sj)
+            res.append([np.asarray(getattr(h, f)()) for f in feats])
+        assert all(np.array_equal(x, y, equal_nan=True) and x.dtype == y.dtype for x, y in zip(*res)), (si, sj)
+        n_cases += 1
+print("MIQ_EXACT_OK", len(a), "measurements,", n_cases, "haralick cases")
+"""
+    cmd = [
+        "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
+        "-e", "HOME=/tmp",
+        "-e", "MPLCONFIGDIR=/tmp/mpl",
+        "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
+        "-e", "PYTHONHASHSEED=0",
+        "-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro",
+        "--entrypoint", "/opt/venv/bin/python3",
+        CP_DOCKER_IMAGE,
+        "-c", script,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "MIQ_EXACT_OK" in proc.stdout

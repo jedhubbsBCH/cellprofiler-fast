@@ -2039,6 +2039,147 @@ def _collect_shard_exported_files(shard_dirs: Sequence[Path], output_dir: Path) 
     return sorted(unique_moves.keys())
 
 
+_ALLOWED_ACCEL_ILLUM_MODULES = frozenset({"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages"})
+
+
+def _validate_accelerated_illum_pipeline(
+    cppipe_path: Path,
+    modules: Sequence[List[str]],
+    resolved_channels: Sequence[str],
+    ld_df: pd.DataFrame,
+) -> None:
+    """Strict single-source-of-truth allowlist validator for accelerated illumination map-reduce.
+
+    Rejects any module or setting outside the verified `LoadData -> Resize(factor, Bilinear) ->
+    CorrectIlluminationCalculate(Regular, All: Across cycles) -> Resize(factor, Bilinear) ->
+    SaveImages(Image, Single name, Last cycle)` contract before launching any container, directing
+    callers to `--stock` (`accelerated=False`).
+    """
+    parsed_mods: List[Tuple[str, Dict[str, str]]] = []
+    for mod in modules:
+        if "|enabled:False|" in mod[0]:
+            continue
+        hm = _MODULE_HEADER_RE.match(mod[0].rstrip("\r\n"))
+        if hm is None:
+            continue
+        mname = _CP428_RENAMED_MODULES.get(hm.group(1), hm.group(1))
+        kv: Dict[str, str] = {}
+        for ln in mod[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                kv[k.strip()] = decode_cp3_value(v.strip()).strip()
+        if mname not in _ALLOWED_ACCEL_ILLUM_MODULES:
+            raise ValueError(
+                f"Unsupported module {mname!r} in accelerated illumination pipeline {Path(cppipe_path).name}. "
+                "Accelerated illumination supports only LoadData -> Resize -> CorrectIlluminationCalculate -> "
+                "Resize -> SaveImages; pass `--stock` (`accelerated=False`) for custom pipelines."
+            )
+        if mname == "LoadData":
+            if kv.get("Process just a range of rows?", "No").lower() == "yes":
+                raise ValueError(
+                    f"LoadData row-range filtering is unsupported in accelerated illumination "
+                    f"({Path(cppipe_path).name}); pass `--stock` (`accelerated=False`)."
+                )
+            if kv.get("Rescale intensities?", "Yes").lower() != "yes":
+                raise ValueError(
+                    f"LoadData `Rescale intensities?: No` is unsupported in accelerated illumination "
+                    f"({Path(cppipe_path).name}); pass `--stock` (`accelerated=False`)."
+                )
+        elif mname == "Resize":
+            sz_m = kv.get("Resizing method", "Resize by a fraction or multiple of the original size")
+            if sz_m != "Resize by a fraction or multiple of the original size":
+                raise ValueError(
+                    f"Unsupported Resize method {sz_m!r} in accelerated illumination ({Path(cppipe_path).name}); "
+                    "only factor-based resizing is supported. Pass `--stock` (`accelerated=False`)."
+                )
+            interp = kv.get("Interpolation method", "Nearest Neighbor")
+            if interp != "Bilinear":
+                raise ValueError(
+                    f"Unsupported Resize interpolation {interp!r} in accelerated illumination "
+                    f"({Path(cppipe_path).name}); only 'Bilinear' is supported. Pass `--stock` (`accelerated=False`)."
+                )
+            add_cnt = kv.get("Additional image count", "0")
+            if add_cnt not in ("", "0"):
+                raise ValueError(
+                    f"Resize with Additional image count={add_cnt!r} is unsupported in accelerated illumination "
+                    f"({Path(cppipe_path).name}); pass `--stock` (`accelerated=False`)."
+                )
+        elif mname == "CorrectIlluminationCalculate":
+            ic = kv.get("Select how the illumination function is calculated", "Regular")
+            if ic != "Regular":
+                raise ValueError(
+                    f"Unsupported CorrectIlluminationCalculate method {ic!r} in accelerated illumination "
+                    f"({Path(cppipe_path).name}); only 'Regular' is supported. Pass `--stock` (`accelerated=False`)."
+                )
+            eoa = kv.get("Calculate function for each image individually, or based on all images?", "Each")
+            if eoa != "All: Across cycles":
+                raise ValueError(
+                    f"Unsupported CorrectIlluminationCalculate averaging {eoa!r} in accelerated illumination "
+                    f"({Path(cppipe_path).name}); only 'All: Across cycles' is supported. "
+                    "Pass `--stock` (`accelerated=False`)."
+                )
+        elif mname == "SaveImages":
+            save_type = kv.get("Select the type of image to save", "Image")
+            when_save = kv.get("When to save", "Every cycle")
+            method = kv.get("Select method for constructing file names", "Single name")
+            if save_type != "Image" or when_save != "Last cycle" or method != "Single name":
+                raise ValueError(
+                    f"Unsupported illumination SaveImages mode in {Path(cppipe_path).name} for accelerated "
+                    f"map-reduce (type={save_type!r}, when={when_save!r}, method={method!r}). "
+                    "Pass `--stock` (`accelerated=False`) for non-standard SaveImages modes."
+                )
+        parsed_mods.append((mname, kv))
+
+    # Verify every pipeline Resize(Orig*)->Calc->Resize chain and every resolved channel
+    pipeline_chain_up_outs: Set[str] = set()
+    all_orig_chs = list(
+        dict.fromkeys(
+            kv.get("Select the input image", "")[len("Orig") :]
+            for mname, kv in parsed_mods
+            if mname == "Resize" and kv.get("Select the input image", "").startswith("Orig")
+        )
+    )
+    resolved_set = set(resolved_channels)
+    for ch in list(dict.fromkeys(list(resolved_channels) + all_orig_chs)):
+        orig_name = f"Orig{ch}"
+        if ch in resolved_set and (
+            f"FileName_{orig_name}" not in ld_df.columns or f"PathName_{orig_name}" not in ld_df.columns
+        ):
+            raise ValueError(
+                f"Accelerated illumination channel {ch!r} requires FileName_{orig_name} and PathName_{orig_name} in LoadData."
+            )
+        down_out: Optional[str] = None
+        calc_out: Optional[str] = None
+        up_out: Optional[str] = None
+        for mname, kv in parsed_mods:
+            if mname == "Resize" and kv.get("Select the input image", "") == orig_name:
+                down_out = kv.get("Name the output image", "")
+            elif (
+                mname == "CorrectIlluminationCalculate"
+                and down_out
+                and kv.get("Select the input image", "") == down_out
+            ):
+                calc_out = kv.get("Name the output image", "")
+            elif mname == "Resize" and calc_out and kv.get("Select the input image", "") == calc_out:
+                up_out = kv.get("Name the output image", "")
+        if down_out and calc_out and up_out:
+            pipeline_chain_up_outs.add(up_out)
+        elif ch in resolved_set:
+            raise ValueError(
+                f"Accelerated illumination could not resolve Resize->CorrectIlluminationCalculate->Resize chain "
+                f"for channel {ch!r} in {Path(cppipe_path).name}; pass `--stock` (`accelerated=False`)."
+            )
+
+    for mname, kv in parsed_mods:
+        if mname == "SaveImages":
+            saved_img = kv.get("Select the image to save", "?")
+            if saved_img not in pipeline_chain_up_outs:
+                raise ValueError(
+                    f"SaveImages of {saved_img!r} in {Path(cppipe_path).name} is not bound to an accelerated "
+                    "Resize->CorrectIlluminationCalculate->Resize chain; pass `--stock` (`accelerated=False`)."
+                )
+
+
 def _inspect_illum_cppipe_contract(
     cppipe_path: Path,
     ld_df: pd.DataFrame,
@@ -2136,15 +2277,6 @@ def _inspect_illum_cppipe_contract(
             "or separate per-plate LoadData CSVs."
         )
 
-    if accelerated:
-        for ch, method, _sfn, _ext, _bd, _sub, when_save, save_type in save_specs:
-            if save_type == "Movie/Stack" or when_save != "Last cycle" or method != "Single name":
-                raise ValueError(
-                    f"Unsupported illumination SaveImages mode in {Path(cppipe_path).name} for accelerated "
-                    f"map-reduce (channel={ch or '?'}, type={save_type!r}, when={when_save!r}, method={method!r}). "
-                    "Pass `--stock` (`accelerated=False`) for non-standard SaveImages modes."
-                )
-
     illum_groups = _cp_group_rows(ld_df, group_tags, strict=True)
 
     if explicit_channels:
@@ -2163,6 +2295,9 @@ def _inspect_illum_cppipe_contract(
             ]
     if not resolved_channels:
         raise ValueError("Could not infer illumination channels from pipeline or LoadData.")
+
+    if accelerated:
+        _validate_accelerated_illum_pipeline(cppipe_path, modules, resolved_channels, ld_df)
 
     meta_cols = [c for c in ld_df.columns if c.startswith("Metadata_")]
     rendered_meta: Dict[str, List[str]] = {
@@ -2987,9 +3122,11 @@ def run_plate(
 
     generated_rel_set = set(illum_res.get("outputs", []))
     by_row = illum_res.get("outputs_by_row_channel", [])
-    by_plate = illum_res.get("outputs_by_plate_channel", {})
-    by_channel = dict(by_plate.get(resolved_plate, {}))
-    illum_files_by_role: Dict[str, Path] = {}
+    if len(by_row) != len(illum_df):
+        raise RuntimeError(
+            f"Illumination output row mapping length ({len(by_row)}) does not match frozen plate manifest "
+            f"({len(illum_df)} FOVs)."
+        )
     generated_abs_paths: Set[Path] = set()
     validated_cache: Dict[str, Path] = {}
 
@@ -3005,12 +3142,9 @@ def run_plate(
             generated_abs_paths.add(abs_fp)
         return validated_cache[rel_fn]
 
-    for ch, rel_fn in by_channel.items():
-        illum_files_by_role[ch] = _validate_rel(ch, rel_fn)
-    if by_row:
-        for row_map in by_row:
-            for ch, rel_fn in row_map.items():
-                _validate_rel(ch, rel_fn)
+    for row_map in by_row:
+        for ch, rel_fn in row_map.items():
+            _validate_rel(ch, rel_fn)
 
     if not generated_abs_paths:
         raise ValueError(
@@ -3018,39 +3152,40 @@ def run_plate(
             f"(outputs={illum_res.get('outputs', [])})."
         )
 
-    # Step 4: Write load_data_with_illum.csv referencing ONLY validated illumination files generated in this run
-    _, analysis_csv, _, _, _ = build_load_data_csvs(
-        input_dir=Path(input_dir),
-        out_csv_dir=csv_dir,
-        illum_dir=illum_dir,
-        plate_id=resolved_plate,
-        channel_map_spec=channel_map,
-        use_jump_wgphalloidin_alias=is_jump_preset,
-        allow_incomplete_fovs=allow_incomplete_fovs,
-        illum_files_by_role=illum_files_by_role,
-    )
-    assert analysis_csv is not None
-    analysis_df = _read_load_data_csv(analysis_csv)
-    if by_row and len(by_row) == len(analysis_df):
-        from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE
+    # Step 4: Build load_data_with_illum.csv strictly from the frozen Step-1 manifest (`illum_df`) and
+    # per-row validated illumination maps — never re-scan `input_dir`, so ongoing microscope writes cannot
+    # desynchronize illumination and analysis or misbind per-well illumination maps.
+    from .discovery import JUMP_ILLUM_TO_ANALYSIS_ROLE
 
-        per_row_updated = False
-        for r_idx, row_map in enumerate(by_row):
-            for ch, rel_fn in row_map.items():
+    analysis_rows: List[Dict[str, str]] = []
+    for r_idx in range(len(illum_df)):
+        src_row = illum_df.iloc[r_idx]
+        ar: Dict[str, str] = {
+            col: str(src_row[col])
+            for col in illum_df.columns
+            if col.startswith("Metadata_")
+        }
+        row_illum = by_row[r_idx]
+        for r in roles:
+            cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(r, r) if is_jump_preset else r
+            ar[f"PathName_Orig{cp_role}"] = str(src_row[f"PathName_Orig{r}"])
+            ar[f"FileName_Orig{cp_role}"] = str(src_row[f"FileName_Orig{r}"])
+            if r in row_illum:
+                abs_fp = validated_cache[row_illum[r]]
+                ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
+                ar[f"FileName_Illum{cp_role}"] = abs_fp.name
+        # Bind any additional channel saved by illumination (e.g. custom role names)
+        for ch, rel_fn in row_illum.items():
+            cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(ch, ch) if is_jump_preset else ch
+            if f"FileName_Illum{cp_role}" not in ar:
                 abs_fp = validated_cache[rel_fn]
-                cp_role = JUMP_ILLUM_TO_ANALYSIS_ROLE.get(ch, ch) if is_jump_preset else ch
-                pcol = f"PathName_Illum{cp_role}"
-                fcol = f"FileName_Illum{cp_role}"
-                if pcol not in analysis_df.columns:
-                    analysis_df[pcol] = ""
-                if fcol not in analysis_df.columns:
-                    analysis_df[fcol] = ""
-                if analysis_df.at[r_idx, pcol] != str(abs_fp.parent) or analysis_df.at[r_idx, fcol] != abs_fp.name:
-                    analysis_df.at[r_idx, pcol] = str(abs_fp.parent)
-                    analysis_df.at[r_idx, fcol] = abs_fp.name
-                    per_row_updated = True
-        if per_row_updated:
-            analysis_df.to_csv(analysis_csv, index=False)
+                ar[f"PathName_Illum{cp_role}"] = str(abs_fp.parent)
+                ar[f"FileName_Illum{cp_role}"] = abs_fp.name
+        analysis_rows.append(ar)
+
+    analysis_csv = csv_dir / "load_data_with_illum.csv"
+    analysis_df = pd.DataFrame(analysis_rows, dtype=str)
+    analysis_df.to_csv(analysis_csv, index=False)
     for col in analysis_df.columns:
         if col.startswith("FileName_Illum"):
             pcol = "PathName_" + col[len("FileName_") :]

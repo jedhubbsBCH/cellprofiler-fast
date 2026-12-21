@@ -126,6 +126,66 @@ def run_illumination_mapreduce(
     pipeline.load(str(cppipe_path))
     modules = list(pipeline.modules())
 
+    _ALLOWED_ACCEL_ILLUM_MODULES = {"LoadData", "Resize", "CorrectIlluminationCalculate", "SaveImages"}
+    for m in modules:
+        if not m.enabled:
+            continue
+        if m.module_name not in _ALLOWED_ACCEL_ILLUM_MODULES:
+            raise ValueError(
+                f"Unsupported module {m.module_name!r} in accelerated illumination pipeline {cppipe_path.name}; "
+                "pass `--stock` (`accelerated=False`) for non-standard illumination pipelines."
+            )
+        if m.module_name == "LoadData":
+            if bool(getattr(getattr(m, "wants_rows", None), "value", False)):
+                raise ValueError(
+                    f"LoadData row-range filtering is unsupported in accelerated illumination ({cppipe_path.name}); "
+                    "pass `--stock` (`accelerated=False`)."
+                )
+            if not bool(getattr(getattr(m, "rescale", None), "value", True)):
+                raise ValueError(
+                    f"LoadData `Rescale intensities?: No` is unsupported in accelerated illumination ({cppipe_path.name}); "
+                    "pass `--stock` (`accelerated=False`)."
+                )
+        elif m.module_name == "Resize":
+            sz_m = str(getattr(getattr(m, "size_method", None), "value", ""))
+            if sz_m != "Resize by a fraction or multiple of the original size":
+                raise ValueError(
+                    f"Unsupported Resize method {sz_m!r} in accelerated illumination ({cppipe_path.name}); "
+                    "pass `--stock` (`accelerated=False`)."
+                )
+            if m.spline_order() != 1:
+                raise ValueError(
+                    f"Unsupported Resize interpolation {getattr(getattr(m, 'interpolation', None), 'value', '')!r} "
+                    f"in accelerated illumination ({cppipe_path.name}); only Bilinear is supported (use `--stock`)."
+                )
+            if int(getattr(getattr(m, "additional_image_count", None), "value", 0)) != 0:
+                raise ValueError(
+                    f"Resize with additional images is unsupported in accelerated illumination ({cppipe_path.name}); "
+                    "pass `--stock` (`accelerated=False`)."
+                )
+        elif m.module_name == "CorrectIlluminationCalculate":
+            ic = str(getattr(getattr(m, "intensity_choice", None), "value", ""))
+            eoa = str(getattr(getattr(m, "each_or_all", None), "value", ""))
+            if ic != "Regular":
+                raise ValueError(
+                    f"Unsupported CorrectIlluminationCalculate method {ic!r} in accelerated illumination "
+                    f"({cppipe_path.name}); only 'Regular' is supported (use `--stock`)."
+                )
+            if eoa != "All: Across cycles":
+                raise ValueError(
+                    f"Unsupported CorrectIlluminationCalculate averaging {eoa!r} in accelerated illumination "
+                    f"({cppipe_path.name}); only 'All: Across cycles' is supported (use `--stock`)."
+                )
+        elif m.module_name == "SaveImages":
+            save_type = str(getattr(getattr(m, "save_image_or_figure", None), "value", "Image"))
+            when_save = str(getattr(getattr(m, "when_to_save", None), "value", "Last cycle"))
+            fn_method = str(getattr(getattr(m, "file_name_method", None), "value", "Single name"))
+            if save_type != "Image" or when_save != "Last cycle" or fn_method != "Single name":
+                raise ValueError(
+                    f"Unsupported illumination SaveImages mode in {cppipe_path.name} "
+                    f"(type={save_type!r}, when={when_save!r}, method={fn_method!r}); use `--stock`."
+                )
+
     # Exact CellProfiler 4.2.8 LoadData grouping (supports Plate, Plate+Well, arbitrary tags, or ungrouped)
     group_tags: List[str] = []
     for m in modules:
@@ -220,18 +280,25 @@ def run_illumination_mapreduce(
                 mod_save = m
         if mod_down is None or mod_calc is None or mod_up is None:
             raise ValueError(f"Could not resolve Resize->Calc->Resize chain for channel {ch} in {cppipe_path}")
-        if mod_calc.intensity_choice.value != "Regular" or mod_down.spline_order() != 1 or mod_up.spline_order() != 1:
-            raise ValueError(f"Unsupported illumination pipeline config for map-reduce on {ch}")
-        if mod_save is not None:
-            save_type = str(getattr(getattr(mod_save, "save_image_or_figure", None), "value", "Image"))
-            when_save = str(getattr(getattr(mod_save, "when_to_save", None), "value", "Last cycle"))
-            fn_method = str(getattr(getattr(mod_save, "file_name_method", None), "value", "Single name"))
-            if save_type == "Movie/Stack" or when_save != "Last cycle" or fn_method != "Single name":
-                raise ValueError(
-                    f"Unsupported illumination SaveImages mode for accelerated map-reduce on {ch} "
-                    f"(type={save_type!r}, when={when_save!r}, method={fn_method!r}); use --stock instead."
-                )
         chains[ch] = (mod_down, mod_calc, mod_up, mod_save)
+
+    # Verify every enabled SaveImages in the pipeline is bound to a valid Resize(Orig*)->Calc->Resize chain
+    valid_up_names = {str(mu.y_name.value) for (_, _, mu, _) in chains.values()}
+    for m in modules:
+        if m.enabled and m.module_name == "Resize" and str(m.x_name.value).startswith("Orig"):
+            down_nm = str(m.y_name.value)
+            calc_nm = None
+            for m2 in modules:
+                if m2.enabled and m2.module_name == "CorrectIlluminationCalculate" and str(m2.image_name.value) == down_nm:
+                    calc_nm = str(m2.illumination_image_name.value)
+                elif m2.enabled and m2.module_name == "Resize" and calc_nm is not None and str(m2.x_name.value) == calc_nm:
+                    valid_up_names.add(str(m2.y_name.value))
+    for m in modules:
+        if m.enabled and m.module_name == "SaveImages" and str(m.image_name.value) not in valid_up_names:
+            raise ValueError(
+                f"SaveImages of {getattr(getattr(m, 'image_name', None), 'value', '?')!r} in {cppipe_path.name} "
+                "is not bound to an accelerated Resize->CorrectIlluminationCalculate->Resize chain; use `--stock`."
+            )
 
     def _group_meta_for_last_row(row_idx: int) -> Dict[str, str]:
         gm: Dict[str, str] = {}

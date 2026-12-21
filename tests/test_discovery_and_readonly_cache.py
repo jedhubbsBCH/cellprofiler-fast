@@ -1627,7 +1627,10 @@ def test_nomerge_path_rewrites_and_zero_padded_site_parquet_preservation(tmp_pat
     assert csv_raw["Metadata_Site"].tolist() == ["01", "03"]
     assert csv_raw["Metadata_Plate"].tolist() == ["000123", "000123"]
     pq_tbl = pq.read_table(out_m / "Image.parquet")
-    assert pa.types.is_string(pq_tbl.schema.field("Metadata_Site").type)
+    site_t = pq_tbl.schema.field("Metadata_Site").type
+    assert pa.types.is_string(site_t) or pa.types.is_large_string(site_t) or (
+        hasattr(pa.types, "is_string_view") and pa.types.is_string_view(site_t)
+    ), f"Expected Arrow text type for Metadata_Site, got {site_t}"
     assert pq_tbl.column("Metadata_Site").to_pylist() == ["01", "03"]
     assert pq_tbl.column("Metadata_Plate").to_pylist() == ["000123", "000123"]
 
@@ -1653,5 +1656,212 @@ def test_nomerge_path_rewrites_and_zero_padded_site_parquet_preservation(tmp_pat
                 for uval in sdf[uc].tolist():
                     assert "cp_cuda_analysis_run_" not in uval and "_tmp_w" not in uval
                     assert sc.parent.name in uval
+
+
+def test_accelerated_illum_allowlist_validator_rejects_unsupported_settings(tmp_path: Path) -> None:
+    """Centralized accelerated illumination validator must fail fast at preflight on explicit pixel
+    Resize, per-image (`Each`) or `All: First cycle` / `Background` illumination, non-Bilinear
+    interpolation, `Rescale intensities?: No`, and extra enabled modules — while `--stock` allows them."""
+    from PIL import Image as PILImage
+
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    rng = np.random.default_rng(29)
+    channels = ["DNA", "ER", "RNA", "AGP", "Mito"]
+    row = {"Metadata_Plate": "000123", "Metadata_Well": "A01", "Metadata_Site": "1"}
+    for idx, ch in enumerate(channels, start=1):
+        arr = rng.integers(300 * idx, 2500 * idx, (64, 64), dtype=np.uint16)
+        fn = f"A01_s1_{ch}.tif"
+        PILImage.fromarray(arr).save(img_dir / fn)
+        row[f"FileName_Orig{ch}"] = fn
+        row[f"PathName_Orig{ch}"] = str(img_dir)
+    ld_csv = tmp_path / "ld.csv"
+    pd.DataFrame([row]).to_csv(ld_csv, index=False)
+
+    base = BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+
+    # 1. Explicit 100x100 Resize (`Resize by specifying desired final dimensions`)
+    p_explicit = tmp_path / "explicit_resize.cppipe"
+    p_explicit.write_text(
+        base.replace(
+            "Resizing method:Resize by a fraction or multiple of the original size",
+            "Resizing method:Resize by specifying desired final dimensions",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported Resize method.*--stock"):
+        run_illumination(p_explicit, ld_csv, tmp_path / "out_explicit", accelerated=True)
+
+    # 2. Per-image illumination (`Each`) and `All: First cycle` and `Background`
+    p_each = tmp_path / "each_illum.cppipe"
+    p_each.write_text(
+        base.replace(
+            "Calculate function for each image individually, or based on all images?:All: Across cycles",
+            "Calculate function for each image individually, or based on all images?:Each",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported CorrectIlluminationCalculate averaging.*Each"):
+        run_illumination(p_each, ld_csv, tmp_path / "out_each", accelerated=True)
+
+    p_bg = tmp_path / "bg_illum.cppipe"
+    p_bg.write_text(
+        base.replace(
+            "Select how the illumination function is calculated:Regular",
+            "Select how the illumination function is calculated:Background",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported CorrectIlluminationCalculate method.*Background"):
+        run_illumination(p_bg, ld_csv, tmp_path / "out_bg", accelerated=True)
+
+    # 3. Non-Bilinear Resize interpolation
+    p_nn = tmp_path / "nn_resize.cppipe"
+    p_nn.write_text(base.replace("Interpolation method:Bilinear", "Interpolation method:Nearest Neighbor", 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported Resize interpolation.*Nearest Neighbor"):
+        run_illumination(p_nn, ld_csv, tmp_path / "out_nn", accelerated=True)
+
+    # 4. LoadData Rescale intensities?: No
+    p_norescale = tmp_path / "no_rescale.cppipe"
+    p_norescale.write_text(base.replace("Rescale intensities?:Yes", "Rescale intensities?:No", 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="Rescale intensities\\?: No"):
+        run_illumination(p_norescale, ld_csv, tmp_path / "out_norescale", accelerated=True)
+
+    # 5. Extra enabled module inserted into illumination pipeline
+    p_extra = tmp_path / "extra_mod.cppipe"
+    p_extra.write_text(
+        base
+        + "\nGaussianFilter:[module_num:23|svn_version:'Unknown'|variable_revision_number:1|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the input image:OrigDNA\n"
+        "    Name the output image:GaussDNA\n"
+        "    Sigma:1.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported module 'GaussianFilter'"):
+        run_illumination(p_extra, ld_csv, tmp_path / "out_extra", accelerated=True)
+
+    # 6. Stock mode still runs explicit 100x100 Resize cleanly and produces 100x100 -> upsampled output
+    res_stock = run_illumination(p_explicit, ld_csv, tmp_path / "out_explicit_stock", workers=1, accelerated=False)
+    assert len(res_stock["outputs"]) == 5
+
+
+def test_run_plate_freezes_input_manifest_when_new_fov_arrives_mid_run(tmp_path: Path, monkeypatch) -> None:
+    """Simulating an ongoing microscope acquisition: a 3rd FOV written into `input_dir` while
+    illumination is running must NOT enter analysis or misbind per-well illumination maps."""
+    from PIL import Image as PILImage
+
+    raw_dir = tmp_path / "raw_plate"
+    raw_dir.mkdir()
+    rng = np.random.default_rng(31)
+
+    def _write_well_site(row_i: int, col_i: int, field_i: int, base_shift: int) -> None:
+        for ch_i in range(1, 6):
+            arr = rng.integers(300 * ch_i + base_shift, 2000 * ch_i + base_shift, (80, 80), dtype=np.uint16)
+            PILImage.fromarray(arr).save(raw_dir / f"r{row_i:02d}c{col_i:02d}f{field_i:02d}p01-ch{ch_i}sk1fk1fl1.tiff")
+
+    # Start with 2 fields: A01 f01 and P24 f01
+    _write_well_site(1, 1, 1, 0)
+    _write_well_site(16, 24, 1, 1500)
+
+    # Per-well illumination pipeline (`Plate,Well` -> 10 maps for 2 wells)
+    illum_pipe = tmp_path / "illum_per_well.cppipe"
+    illum_pipe.write_text(
+        BUNDLED_ILLUM_5CH.read_text(encoding="utf-8")
+        .replace("Select metadata tags for grouping:Plate\n", "Select metadata tags for grouping:Plate,Well\n")
+        .replace("Enter single file name:\\g<Plate>_Illum", "Enter single file name:\\g<Plate>_\\g<Well>_Illum"),
+        encoding="utf-8",
+    )
+
+    # Minimal analysis pipeline verifying every FOV receives its own well's illumination map
+    analysis_pipe = tmp_path / "analysis_check.cppipe"
+    analysis_pipe.write_text(
+        "CellProfiler Pipeline: http://www.cellprofiler.org\n"
+        "Version:5\n"
+        "DateRevision:428\n"
+        "GitHash:\n"
+        "ModuleCount:3\n"
+        "HasImagePlaneDetails:False\n\n"
+        "LoadData:[module_num:1|svn_version:'Unknown'|variable_revision_number:6|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Input data file location:Elsewhere|/tmp\n"
+        "    Name of the file:load_data_with_illum.csv\n"
+        "    Load images based on this data?:Yes\n"
+        "    Base image location:Default Input Folder|\n"
+        "    Process just a range of rows?:No\n"
+        "    Rows to process:1,100000\n"
+        "    Group images by metadata?:Yes\n"
+        "    Select metadata tags for grouping:Plate,Well,Site\n"
+        "    Rescale intensities?:Yes\n\n"
+        "CorrectIlluminationApply:[module_num:2|svn_version:'Unknown'|variable_revision_number:5|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the input image:OrigDNA\n"
+        "    Name the output image:DNA\n"
+        "    Select the illumination function:IllumDNA\n"
+        "    Select how the illumination function is applied:Divide\n"
+        "    Set output image values less than 0 equal to 0?:Yes\n"
+        "    Set output image values greater than 1 equal to 1?:Yes\n\n"
+        "ExportToSpreadsheet:[module_num:3|svn_version:'Unknown'|variable_revision_number:13|show_window:False|notes:[]|batch_state:array([], dtype=uint8)|enabled:True|wants_pause:False]\n"
+        "    Select the column delimiter:Comma (\",\")\n"
+        "    Add image metadata columns to your object data file?:No\n"
+        "    Add image file and folder names to your object data file?:No\n"
+        "    Select the measurements to export:No\n"
+        "    Calculate the per-image mean values for object measurements?:No\n"
+        "    Calculate the per-image median values for object measurements?:No\n"
+        "    Calculate the per-image standard deviation values for object measurements?:No\n"
+        "    Output file location:Default Output Folder|\n"
+        "    Create a GenePattern GCT file?:No\n"
+        "    Select source of sample row name:Metadata\n"
+        "    Select the image to use as the identifier:None\n"
+        "    Select the metadata to use as the identifier:None\n"
+        "    Export all measurement types?:Yes\n"
+        "    Press button to select measurements:\n"
+        "    Representation of Nan/Inf:NaN\n"
+        "    Add a prefix to file names?:No\n"
+        "    Filename prefix:\n"
+        "    Overwrite existing files without warning?:Yes\n"
+        "    Data to export:Do not use\n"
+        "    Combine these object measurements with those of the previous object?:No\n"
+        "    File name:DATA.csv\n"
+        "    Use the object name for the file name?:Yes\n",
+        encoding="utf-8",
+    )
+
+    # Inject a 3rd field (A01 f02) into raw_dir right as illumination finishes
+    real_run_illum = runner_mod.run_illumination
+
+    def _run_illum_then_drop_new_fov(*args, **kwargs):
+        res = real_run_illum(*args, **kwargs)
+        _write_well_site(1, 1, 2, 50)
+        return res
+
+    monkeypatch.setattr(runner_mod, "run_illumination", _run_illum_then_drop_new_fov)
+
+    out_dir = tmp_path / "plate_out"
+    res = runner_mod.run_plate(
+        input_dir=raw_dir,
+        output_dir=out_dir,
+        illum_cppipe=illum_pipe,
+        analysis_cppipe=analysis_pipe,
+        plate_id="000123",
+        workers=2,
+        gpu="cpu",
+        accelerated=True,
+        write_parquet=False,
+    )
+    assert res["n_fovs"] == 2
+    assert res["illumination"]["n_fovs"] == 2
+    assert res["analysis"]["n_fovs"] == 2
+    assert len(res["illumination"]["outputs"]) == 10
+
+    ld_with_illum = pd.read_csv(out_dir / "load_data" / "load_data_with_illum.csv", dtype=str)
+    assert len(ld_with_illum) == 2
+    by_well = dict(zip(ld_with_illum["Metadata_Well"], ld_with_illum["FileName_IllumDNA"]))
+    assert by_well == {"A01": "000123_A01_IllumDNA.npy", "P24": "000123_P24_IllumDNA.npy"}
+
+    img_df = pd.read_csv(out_dir / "Image.csv", dtype=str)
+    assert len(img_df) == 2
+    assert sorted(img_df["Metadata_Well"].tolist()) == ["A01", "P24"]
+
 
 

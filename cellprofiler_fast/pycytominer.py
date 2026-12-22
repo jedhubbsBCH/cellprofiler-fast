@@ -1,4 +1,4 @@
-"""Drop-in pure-Python / NumPy accelerated `pycytominer` operations (`from cellprofiler_cuda.pycytominer import correlation_threshold`)."""
+"""Drop-in pure-Python / NumPy accelerated `pycytominer` operations (`from cellprofiler_fast.pycytominer import correlation_threshold`)."""
 from __future__ import annotations
 
 from .pycytominer_fast import (

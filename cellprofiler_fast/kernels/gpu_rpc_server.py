@@ -148,8 +148,8 @@ def detect_nvcc_gencodes(nvcc_bin: str) -> List[str]:
 
 
 def _user_cache_dir(*, create: bool = True) -> Path:
-    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    d = base / "cellprofiler-cuda"
+    base = Path(os.environ.get("CP_FAST_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "cellprofiler-fast"
     if create:
         d.mkdir(parents=True, exist_ok=True)
     return d

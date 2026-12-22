@@ -124,7 +124,7 @@ def cross_platform_file_lock(
 
 def in_docker_container() -> bool:
     """Return True when running inside a Linux Docker/OCI container."""
-    env_flag = os.environ.get("CP_CUDA_IN_CONTAINER", "").strip().lower()
+    env_flag = os.environ.get("CP_FAST_IN_CONTAINER", "").strip().lower()
     if env_flag in ("1", "true", "yes"):
         return True
     if env_flag in ("0", "false", "no"):
@@ -584,7 +584,7 @@ def make_stage_dir(
         stage_dir = Path("/dev/shm") / folder_name
         mode = "shm"
     else:
-        env_stage = os.environ.get("CP_CUDA_STAGE_DIR", "").strip()
+        env_stage = os.environ.get("CP_FAST_STAGE_DIR", "").strip()
         if env_stage:
             base = Path(env_stage)
         elif in_docker_container():

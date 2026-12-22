@@ -1,4 +1,4 @@
-"""Command-line interface (`cp4-cuda` / `cellprofiler-cuda`) for CellProfiler 4.2.8 acceleration."""
+"""Command-line interface (`cp4-fast` / `cellprofiler-fast`) for CellProfiler 4.2.8 acceleration."""
 from __future__ import annotations
 
 import argparse
@@ -90,13 +90,13 @@ def _cmd_info() -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="cp4-cuda",
+        prog="cp4-fast",
         description="Drop-in CUDA + C99 + pure-RAM HDF5 accelerator for CellProfiler 4.2.8 (.cppipe pipelines).",
     )
-    parser.add_argument("--version", action="version", version=f"cellprofiler-cuda {__version__}")
+    parser.add_argument("--version", action="version", version=f"cellprofiler-fast {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    # 1. Zero-CSV 1-command plate pipeline (`cp4-cuda plate --input-dir ./Images --output-dir ./out`)
+    # 1. Zero-CSV 1-command plate pipeline (`cp4-fast plate --input-dir ./Images --output-dir ./out`)
     p_plt = sub.add_parser(
         "plate",
         help="One-command raw TIFF folder -> illumination .npy -> single-cell CSV/Parquet (no LoadData CSV needed).",
@@ -252,7 +252,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "illum_wall_seconds": res["illumination"]["wall_seconds"],
                     "analysis_wall_seconds": res["analysis"]["analysis_wall_seconds"],
                     "end_to_end_wall_seconds": res["end_to_end_wall_seconds"],
-                    "receipt_path": str(Path(args.output_dir).resolve() / "cp4_cuda_plate_receipt.json"),
+                    "receipt_path": str(Path(args.output_dir).resolve() / "cp4_fast_plate_receipt.json"),
                 },
                 indent=2,
             )
@@ -296,7 +296,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "analysis_wall_seconds": receipt["analysis_wall_seconds"],
                     "total_wall_seconds": receipt["total_wall_seconds"],
                     "fov_per_second": receipt["fov_per_second"],
-                    "receipt_path": str(Path(args.output_dir).resolve() / "cp4_cuda_receipt.json"),
+                    "receipt_path": str(Path(args.output_dir).resolve() / "cp4_fast_receipt.json"),
                 },
                 indent=2,
             )

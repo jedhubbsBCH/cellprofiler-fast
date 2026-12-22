@@ -3,9 +3,9 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cellprofiler-cuda"
-version = "0.1.0"
-description = "Drop-in CUDA + C99 + in-RAM HDF5 accelerator for CellProfiler 4.2.8 (.cppipe pipelines with bit-verified numerical parity)"
+name = "cellprofiler-fast"
+version = "0.2.0"
+description = "Run CellProfiler 4.2.8 17–19x faster on CPU (no GPU required) and up to 24x with optional CUDA, with bit-verified numerical parity"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -49,18 +49,18 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jedhubbsBCH/cellprofiler-cuda"
-Repository = "https://github.com/jedhubbsBCH/cellprofiler-cuda"
-Issues = "https://github.com/jedhubbsBCH/cellprofiler-cuda/issues"
+Homepage = "https://github.com/jedhubbsBCH/cellprofiler-fast"
+Repository = "https://github.com/jedhubbsBCH/cellprofiler-fast"
+Issues = "https://github.com/jedhubbsBCH/cellprofiler-fast/issues"
 
 [project.scripts]
-cp4-cuda = "cellprofiler_cuda.cli:main"
-cellprofiler-cuda = "cellprofiler_cuda.cli:main"
+cp4-fast = "cellprofiler_fast.cli:main"
+cellprofiler-fast = "cellprofiler_fast.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["cellprofiler_cuda*"]
+include = ["cellprofiler_fast*"]
 
 [tool.setuptools.package-data]
-"cellprofiler_cuda.kernels" = ["*.c", "*.cu"]
-"cellprofiler_cuda.kernels.prebuilt.linux_x86_64" = ["*.so"]
-"cellprofiler_cuda.pipelines" = ["*.cppipe"]
+"cellprofiler_fast.kernels" = ["*.c", "*.cu"]
+"cellprofiler_fast.kernels.prebuilt.linux_x86_64" = ["*.so"]
+"cellprofiler_fast.pipelines" = ["*.cppipe"]

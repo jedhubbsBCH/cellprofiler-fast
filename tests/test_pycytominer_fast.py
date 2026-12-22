@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cellprofiler_cuda.pycytominer_fast import (
+from cellprofiler_fast.pycytominer_fast import (
     fast_correlation_threshold,
     fast_correlation_threshold_exclude,
 )

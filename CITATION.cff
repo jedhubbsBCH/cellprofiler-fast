@@ -1,34 +1,32 @@
 cff-version: 1.2.0
-title: "cellprofiler-cuda: Drop-in C99 and CUDA Accelerator for CellProfiler 4.2.8"
-message: "If you use cellprofiler-cuda in your research, please cite CellProfiler and this software as below."
+title: "cellprofiler-fast: Drop-in C99 and Optional CUDA Accelerator for CellProfiler 4.2.8"
+message: "If you use cellprofiler-fast in your research, please cite CellProfiler and this software as below."
 type: software
 authors:
   - family-names: "Hubbs"
     given-names: "Jed"
     affiliation: "Boston Children's Hospital"
     orcid: "https://orcid.org/0000-0002-3923-3392"
-version: "0.1.0"
+version: "0.2.0"
 date-released: "2026-12-22"
 doi: "10.5281/zenodo.25525681"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.25525681"
     description: "Zenodo concept DOI (resolves to all versions)"
-  - type: doi
-    value: "10.5281/zenodo.25525682"
-    description: "Zenodo version DOI for v0.1.0"
 license: "MIT"
-repository-code: "https://github.com/jedhubbsBCH/cellprofiler-cuda"
-url: "https://github.com/jedhubbsBCH/cellprofiler-cuda"
+repository-code: "https://github.com/jedhubbsBCH/cellprofiler-fast"
+url: "https://github.com/jedhubbsBCH/cellprofiler-fast"
 abstract: >-
-  Drop-in C99, CUDA, and in-RAM HDF5 accelerator for CellProfiler 4.2.8
+  Drop-in C99, in-RAM HDF5, and optional CUDA accelerator for CellProfiler 4.2.8
   high-content imaging pipelines (.cppipe). Runs inside the official
   cellprofiler/cellprofiler:4.2.8 container with bit-verified numerical parity
   against stock CellProfiler across all 4,652 measurement columns on the public
-  JUMP-CP cpg0002 Cell Painting benchmark, delivering 17x CPU and 19.5x GPU
-  analysis speedups (19.2x CPU and 24.0x GPU on a 1,110-FOV full plate).
-  Includes automatic CPU fallback, prebuilt portable Linux x86_64 binaries,
-  and an in-process vectorized drop-in for pycytominer correlation_threshold.
+  JUMP-CP cpg0002 Cell Painting benchmark, delivering 17.3x analysis speedup on
+  CPU alone (no GPU required) and 19.5x with an NVIDIA GPU (19.2x CPU and 24.0x
+  GPU on a 1,110-FOV full plate). Includes prebuilt portable Linux x86_64
+  binaries and an in-process vectorized drop-in for pycytominer
+  correlation_threshold.
 keywords:
   - "CellProfiler"
   - "Cell Painting"

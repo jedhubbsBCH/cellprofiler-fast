@@ -1,13 +1,13 @@
-"""Drop-in CUDA + C99 + pure-RAM HDF5 accelerator for CellProfiler 4.2.8.
+"""Drop-in C99, in-RAM HDF5, and optional CUDA accelerator for CellProfiler 4.2.8.
 
-Uses PEP 562 lazy attribute loading so container-side imports of `cellprofiler_cuda.kernels.*`
+Uses PEP 562 lazy attribute loading so container-side imports of `cellprofiler_fast.kernels.*`
 inside `cellprofiler/cellprofiler:4.2.8` never import host-only packages (`pandas`, `pyarrow`).
 """
 from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",

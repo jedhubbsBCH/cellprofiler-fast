@@ -9,14 +9,14 @@ import pytest
 import scipy.ndimage
 import scipy.stats
 
-from cellprofiler_cuda.kernels.gpu_rpc_client import CudaRpcClient
-from cellprofiler_cuda.kernels.gpu_rpc_server import (
+from cellprofiler_fast.kernels.gpu_rpc_client import CudaRpcClient
+from cellprofiler_fast.kernels.gpu_rpc_server import (
     detect_nvcc_gencodes,
     ensure_cuda_so,
     find_nvcc,
     recommend_streams_for_vram,
 )
-from cellprofiler_cuda.runner import managed_cuda_rpc_server, resolve_gpu_device
+from cellprofiler_fast.runner import managed_cuda_rpc_server, resolve_gpu_device
 
 
 def test_vram_stream_autoscaling_covers_consumer_50_series_to_workstation() -> None:

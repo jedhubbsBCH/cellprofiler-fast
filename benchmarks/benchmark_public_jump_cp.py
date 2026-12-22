@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Reproducible 1-command public Broad JUMP-CP (`cpg0002-jump-scope`) parity & speedup benchmark.
 
-Thin wrapper around `cellprofiler_cuda.benchmark_suite` (`cp4-cuda benchmark`).
+Thin wrapper around `cellprofiler_fast.benchmark_suite` (`cp4-fast benchmark`).
 """
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-from cellprofiler_cuda.benchmark_suite import (
+from cellprofiler_fast.benchmark_suite import (
     BUNDLED_ANALYSIS_5CH as ANALYSIS_CPPIPE,
     BUNDLED_ILLUM_5CH as ILLUM_CPPIPE,
     run_public_jump_benchmark,

@@ -1,4 +1,4 @@
-# cellprofiler-cuda
+# cellprofiler-fast
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25525681.svg)](https://doi.org/10.5281/zenodo.25525681)
 
@@ -6,7 +6,7 @@ Run CellProfiler 4.2.8¹ pipelines about 17× faster than stock CellProfiler on 
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
 
-> Independent project. Not affiliated with or endorsed by the Broad Institute or the CellProfiler team. Version 0.1.0.
+> Independent project. Not affiliated with or endorsed by the Broad Institute or the CellProfiler team. Version 0.2.0.
 
 ---
 
@@ -15,7 +15,7 @@ If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 throug
 | Your pipeline | What happens |
 |---|---|
 | A CellProfiler 4.2.8 `.cppipe` that loads images with **LoadData** (a CSV listing the images) and exports results with **ExportToSpreadsheet**, processing each field of view on its own | Accelerated. This covers Cell Painting / JUMP-style analysis pipelines. |
-| The same, built in the GUI with **Images / Metadata / NamesAndTypes / Groups** instead of LoadData | Not yet. Generate a CSV with `cp4-cuda make-load-data` and replace those four input modules with a LoadData module. |
+| The same, built in the GUI with **Images / Metadata / NamesAndTypes / Groups** instead of LoadData | Not yet. Generate a CSV with `cp4-fast make-load-data` and replace those four input modules with a LoadData module. |
 | An illumination pipeline of the form `Resize → CorrectIlluminationCalculate (Regular, All: Across cycles) → Resize → SaveImages` | Accelerated; maps are bit-identical to stock. Other illumination designs are rejected up front with a message pointing to `--stock`. |
 | `SaveImages` that writes once per group (`First cycle`, `Last cycle`, `Movie/Stack`) on groups of more than one image | Rejected in accelerated mode; `--stock` runs it in parallel, split at group boundaries (or as one process if there is a single group). |
 | Modules that combine several image sets within a group (for example `TrackObjects`, `MakeProjection`, or `CorrectIlluminationCalculate` set to "All" inside an analysis pipeline) | Detected automatically using CellProfiler's own definition. Accelerated mode rejects them up front with a message pointing to `--stock`. `--stock` reproduces a single CellProfiler run, in parallel where that's safe. |
@@ -38,8 +38,8 @@ Requirements:
 - **Optional:** an NVIDIA GPU and driver. The CUDA kernels ship inside the package, so no CUDA Toolkit is needed. Without a GPU, everything runs in CPU mode, which already gives most of the speedup.
 
 ```bash
-pip install git+https://github.com/jedhubbsBCH/cellprofiler-cuda.git
-cp4-cuda info        # shows detected GPUs, container runtime, and worker count
+pip install git+https://github.com/jedhubbsBCH/cellprofiler-fast.git
+cp4-fast info        # shows detected GPUs, container runtime, and worker count
 ```
 
 The first run pulls the `cellprofiler/cellprofiler:4.2.8` image.
@@ -51,7 +51,7 @@ The first run pulls the `cellprofiler/cellprofiler:4.2.8` image.
 **A folder of microscope TIFFs, using the bundled JUMP Cell Painting pipelines:**
 
 ```bash
-cp4-cuda plate --input-dir /path/to/plate/Images --output-dir /path/to/results
+cp4-fast plate --input-dir /path/to/plate/Images --output-dir /path/to/results
 ```
 
 This finds the wells, sites and channels, computes the illumination maps, and runs the analysis. It writes merged `Image.csv`, `Cells.csv`, `Nuclei.csv` and `Cytoplasm.csv` files plus Parquet copies.
@@ -59,9 +59,9 @@ This finds the wells, sites and channels, computes the illumination maps, and ru
 **Your own pipelines:**
 
 ```bash
-cp4-cuda make-load-data --input-dir /path/to/plate/Images --output-dir csvs/   # if you don't have LoadData CSVs yet
-cp4-cuda illum --cppipe my_illum.cppipe    --load-data csvs/load_data_illum.csv      --output-dir illum/
-cp4-cuda run   --cppipe my_analysis.cppipe --load-data csvs/load_data_with_illum.csv --output-dir results/ --parquet
+cp4-fast make-load-data --input-dir /path/to/plate/Images --output-dir csvs/   # if you don't have LoadData CSVs yet
+cp4-fast illum --cppipe my_illum.cppipe    --load-data csvs/load_data_illum.csv      --output-dir illum/
+cp4-fast run   --cppipe my_analysis.cppipe --load-data csvs/load_data_with_illum.csv --output-dir results/ --parquet
 ```
 
 **Not supported, or you want a reference run:** add `--stock`. This runs standard CellProfiler 4.2.8 (with zero-padded metadata preserved as text), split across containers wherever that can't change the results.
@@ -69,15 +69,15 @@ cp4-cuda run   --cppipe my_analysis.cppipe --load-data csvs/load_data_with_illum
 **Check a run against stock yourself:**
 
 ```bash
-cp4-cuda verify-parity --ref-dir stock_results/ --test-dir results/
+cp4-fast verify-parity --ref-dir stock_results/ --test-dir results/
 ```
 
 **From Python or Jupyter:**
 
 ```python
-import cellprofiler_cuda
+import cellprofiler_fast
 
-result = cellprofiler_cuda.run(
+result = cellprofiler_fast.run(
     cppipe="my_analysis.cppipe",            # or the bundled "jump-5ch"
     load_data="load_data_with_illum.csv",   # or a pandas DataFrame
     output_dir="results/",
@@ -95,7 +95,7 @@ Same objects, and the same measurements to within floating-point rounding. Not b
 
 In a 24-field verification run on the public JUMP-CP dataset (`cpg0002-jump-scope`, plate `CPBroadPhenixC1PlaneP1`)²,³ through the bundled analysis pipeline (7,379 cells and 4,638 numeric measurement columns in total):
 
-- **Stock CellProfiler is fully reproducible.** Two stock runs agree bit for bit in every column, so any difference below comes from cellprofiler-cuda.
+- **Stock CellProfiler is fully reproducible.** Two stock runs agree bit for bit in every column, so any difference below comes from cellprofiler-fast.
 - **Segmentation is identical.** Every image has the same number of cells, nuclei and cytoplasm objects, and every object has exactly the same area, centroid and bounding box.
 - **Measurements agree to at least 5 significant digits.**
   - The largest relative difference in any value is 9.1 × 10⁻⁶ (an image-level granularity measurement). For single-cell values it is 3.3 × 10⁻⁶.
@@ -106,7 +106,7 @@ In a 24-field verification run on the public JUMP-CP dataset (`cpg0002-jump-scop
 - **GPU mode is bit-identical to CPU mode.** All 4,638 columns match exactly between CPU mode, the RTX 6000 Ada and the RTX PRO 6000 Blackwell, and repeated GPU runs match each other exactly.
 - **Illumination maps** are bit-identical to stock.
 
-The 48-field benchmark below shows the same pattern: 0 of 4,652 columns outside a tolerance of 10⁻⁴, 847 bit-identical columns, and a largest absolute difference of 2.8 × 10⁻⁵. `cp4-cuda verify-parity` reports a column as failing only when it differs by more than 10⁻⁴ both absolutely and relatively.
+The 48-field benchmark below shows the same pattern: 0 of 4,652 columns outside a tolerance of 10⁻⁴, 847 bit-identical columns, and a largest absolute difference of 2.8 × 10⁻⁵. `cp4-fast verify-parity` reports a column as failing only when it differs by more than 10⁻⁴ both absolutely and relatively.
 
 ---
 
@@ -144,19 +144,19 @@ On the large plate a GPU adds about 1.25× on the full pipeline and about 1.3× 
 To reproduce the public numbers on your own machine (downloads from the Cell Painting Gallery, no credentials needed):
 
 ```bash
-cp4-cuda benchmark --n-fovs 16
+cp4-fast benchmark --n-fovs 16
 ```
 
 ---
 
 ## Reproducibility and audit trail
 
-`cp4-cuda plate` is designed so that a result folder can be trusted or is left untouched:
+`cp4-fast plate` is designed so that a result folder can be trusted or is left untouched:
 
 - It records a SHA-256 hash of every input image when the run starts. It re-checks all of them after illumination and after analysis, and refuses to publish if any image changed or disappeared.
 - It lists the plate's images once and uses that frozen list for both illumination and analysis, so images still arriving from the microscope can't make the two steps disagree.
 - It writes all outputs to a hidden staging folder inside the output directory and moves them into place only after every check passes. If a run fails, previous results in the output folder are left as they were. If the move itself fails partway, it is rolled back (and if rollback itself cannot restore a file, the backup directory is preserved and reported for manual recovery).
-- It writes a JSON receipt (`cp4_cuda_receipt.json`, `cp4_cuda_plate_receipt.json`) recording the container image, backend, device, worker count, timings and tables.
+- It writes a JSON receipt (`cp4_fast_receipt.json`, `cp4_fast_plate_receipt.json`) recording the container image, backend, device, worker count, timings and tables.
 - It keeps zero-padded metadata such as plate `000123` or site `01` as text in CSV, Parquet and saved-image paths, in both accelerated and `--stock` modes.
 
 ---
@@ -187,7 +187,7 @@ The bundled CUDA library is built for compute capability 7.5–12.0:
 
 ## How it works (for developers)
 
-cellprofiler-cuda keeps the official CellProfiler 4.2.8 container image unchanged and patches CellProfiler at runtime:
+cellprofiler-fast keeps the official CellProfiler 4.2.8 container image unchanged and patches CellProfiler at runtime:
 
 - **Inside the container:**
   - CellProfiler is loaded once, then forked into one worker per core. Workers pull fields of view from a shared queue.
@@ -201,11 +201,11 @@ cellprofiler-cuda keeps the official CellProfiler 4.2.8 container image unchange
   - radial distribution.
 
   Each has a C fallback that is used when no GPU is present or the GPU is busy.
-- **Matching stock:** making the results agree with stock required reproducing several CellProfiler and SciPy details exactly. These include threshold bisection order in Costes colocalization, the rounding at the edge of the unit circle in Zernike moments, tie-breaking in sorts and in `maximum_position`, NumPy floor-division quantization in `MeasureImageQuality`, and the bilinear grid in granularity. The code comments in `cellprofiler_cuda/kernels/` document each one.
+- **Matching stock:** making the results agree with stock required reproducing several CellProfiler and SciPy details exactly. These include threshold bisection order in Costes colocalization, the rounding at the edge of the unit circle in Zernike moments, tie-breaking in sorts and in `maximum_position`, NumPy floor-division quantization in `MeasureImageQuality`, and the bilinear grid in granularity. The code comments in `cellprofiler_fast/kernels/` document each one.
 
 ### Bonus: faster `pycytominer` correlation filtering
 
-`cellprofiler_cuda.pycytominer.correlation_threshold` is a vectorized drop-in for `pycytominer.operations.correlation_threshold` (Pearson)⁴ that returns the same excluded features. It runs in-process; no container is needed.
+`cellprofiler_fast.pycytominer.correlation_threshold` is a vectorized drop-in for `pycytominer.operations.correlation_threshold` (Pearson)⁴ that returns the same excluded features. It runs in-process; no container is needed.
 
 ---
 
@@ -221,15 +221,15 @@ The suite runs stock and accelerated CellProfiler side by side on synthetic and 
 
 ## Citing and license
 
-If you use cellprofiler-cuda, please cite CellProfiler¹ and this software via Zenodo DOI (`10.5281/zenodo.25525681` for all versions; `10.5281/zenodo.25525682` for `v0.1.0`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
+If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Zenodo Concept DOI (`10.5281/zenodo.25525681`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
 
 ```bibtex
-@software{hubbs_2026_cellprofiler_cuda,
+@software{hubbs_2026_cellprofiler_fast,
   author       = {Hubbs, Jed},
-  title        = {{cellprofiler-cuda: Drop-in C99 and CUDA Accelerator for CellProfiler 4.2.8}},
+  title        = {{cellprofiler-fast: Drop-in C99 and Optional CUDA Accelerator for CellProfiler 4.2.8}},
   year         = {2026},
   month        = dec,
-  version      = {v0.1.0},
+  version      = {v0.2.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25525681},
   url          = {https://doi.org/10.5281/zenodo.25525681}

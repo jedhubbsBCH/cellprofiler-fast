@@ -557,7 +557,7 @@ def _preserve_leading_zero_loaddata_strings() -> None:
     from cellprofiler_core.constants.measurement import COLTYPE_VARCHAR
 
     orig_fn = _ld_util.get_loaddata_type
-    if getattr(orig_fn, "_cp4_cuda_zero_pad_safe", False):
+    if getattr(orig_fn, "_cp4_fast_zero_pad_safe", False):
         return
 
     def _safe_get_loaddata_type(x: object) -> str:
@@ -565,7 +565,7 @@ def _preserve_leading_zero_loaddata_strings() -> None:
             return COLTYPE_VARCHAR
         return orig_fn(x)
 
-    _safe_get_loaddata_type._cp4_cuda_zero_pad_safe = True  # type: ignore[attr-defined]
+    _safe_get_loaddata_type._cp4_fast_zero_pad_safe = True  # type: ignore[attr-defined]
     _ld_util.get_loaddata_type = _safe_get_loaddata_type
     _ld_mod.get_loaddata_type = _safe_get_loaddata_type
 
@@ -583,7 +583,7 @@ def _analysis_worker_loop(
     _preserve_leading_zero_loaddata_strings()
     import cellprofiler_core.pipeline as cppipe
     import cellprofiler_core.utilities.java as cpjava
-    from cellprofiler_cuda.kernels.cp_patch import (
+    from cellprofiler_fast.kernels.cp_patch import (
         apply_cp_accel_patches,
         clear_fallback_warnings,
         get_fallback_warnings,
@@ -599,7 +599,7 @@ def _analysis_worker_loop(
 
     gpu_client = None
     if _WORKER_GPU_SOCKET:
-        from cellprofiler_cuda.kernels.gpu_rpc_client import CudaRpcClient
+        from cellprofiler_fast.kernels.gpu_rpc_client import CudaRpcClient
         gpu_client = CudaRpcClient(_WORKER_GPU_SOCKET)
         set_gpu_backend(gpu_client)
 
@@ -884,7 +884,7 @@ def run_analysis_pool(
     import cellprofiler_core.modules  # noqa: F401
     import cellprofiler.modules  # noqa: F401
     if accelerated:
-        from cellprofiler_cuda.kernels.cp_patch import apply_cp_accel_patches
+        from cellprofiler_fast.kernels.cp_patch import apply_cp_accel_patches
         apply_cp_accel_patches(enable_fast_tiff=True)
 
     with open(load_data_csv, "r", encoding="utf-8", newline="") as fh:

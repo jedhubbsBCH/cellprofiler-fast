@@ -1,6 +1,6 @@
 {
-  "title": "cellprofiler-cuda: Drop-in C99 and CUDA Accelerator for CellProfiler 4.2.8",
-  "description": "Drop-in C99, CUDA, and in-RAM HDF5 accelerator for CellProfiler 4.2.8 high-content imaging pipelines (.cppipe). Runs inside the official cellprofiler/cellprofiler:4.2.8 container with bit-verified numerical parity against stock CellProfiler across all 4,652 measurement columns on the public JUMP-CP cpg0002 Cell Painting benchmark, delivering 17x CPU and 19.5x GPU analysis speedups (19.2x CPU and 24.0x GPU on a 1,110-FOV full plate). Includes automatic CPU fallback, prebuilt portable Linux x86_64 binaries, and an in-process vectorized drop-in for pycytominer correlation_threshold.",
+  "title": "cellprofiler-fast: Drop-in C99 and Optional CUDA Accelerator for CellProfiler 4.2.8",
+  "description": "Drop-in C99, in-RAM HDF5, and optional CUDA accelerator for CellProfiler 4.2.8 high-content imaging pipelines (.cppipe). Runs inside the official cellprofiler/cellprofiler:4.2.8 container with bit-verified numerical parity against stock CellProfiler across all 4,652 measurement columns on the public JUMP-CP cpg0002 Cell Painting benchmark, delivering 17.3x analysis speedup on CPU alone (no GPU required) and 19.5x with an NVIDIA GPU (19.2x CPU and 24.0x GPU on a 1,110-FOV full plate). Includes prebuilt portable Linux x86_64 binaries and an in-process vectorized drop-in for pycytominer correlation_threshold.",
   "upload_type": "software",
   "access_right": "open",
   "license": "MIT",

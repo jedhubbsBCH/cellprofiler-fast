@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from cellprofiler_cuda.runner import (
+from cellprofiler_fast.runner import (
     CONTAINER_PKG_MOUNT,
     CONTAINER_PKG_ROOT,
     CP_DOCKER_IMAGE,
@@ -13,7 +13,7 @@ from cellprofiler_cuda.runner import (
     c99_source_hash,
     ensure_cp_accel_so,
 )
-from cellprofiler_cuda.runtime_resources import docker_user_flags
+from cellprofiler_fast.runtime_resources import docker_user_flags
 
 
 def test_c99_kernels_traps_and_non_jump_fallbacks_in_container() -> None:
@@ -43,7 +43,7 @@ import cellprofiler.modules.measuretexture as mt
 import cellprofiler.modules.measuregranularity as mg
 import cellprofiler.modules.measureobjectintensitydistribution as moid
 
-from cellprofiler_cuda.kernels.cp_patch import (
+from cellprofiler_fast.kernels.cp_patch import (
     load_cp_kernels, apply_cp_accel_patches,
     _as_ptr_f32, _as_ptr_f64, _as_ptr_i32, _as_ptr_u8,
 )
@@ -210,7 +210,7 @@ from cellprofiler_core.pipeline import Pipeline
 from cellprofiler_core.workspace import Workspace
 import centrosome.haralick as ch
 import cellprofiler.modules.measureimagequality as miq
-from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_measure_image_quality
+from cellprofiler_fast.kernels.cp_patch import load_cp_kernels, _patch_measure_image_quality
 
 orig = {k: getattr(miq.MeasureImageQuality, k) for k in (
     "calculate_focus_scores", "calculate_correlation", "calculate_power_spectrum", "run_intensity_measurement")}
@@ -320,7 +320,7 @@ import skimage.segmentation._watershed as wsmod
 O = dict(h_ijv=cpo.Objects.histogram_from_ijv, h_lab=cpo.Objects.histogram_from_labels,
          com=cpo.Objects.center_of_mass, loc=idm.add_object_location_measurements)
 orig_cy = wsmod._watershed_cy
-from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_object_relations, _patch_skimage_watershed
+from cellprofiler_fast.kernels.cp_patch import load_cp_kernels, _patch_object_relations, _patch_skimage_watershed
 lib = load_cp_kernels()
 _patch_object_relations(lib)
 _patch_skimage_watershed(lib)
@@ -462,7 +462,7 @@ import numpy as np, warnings
 warnings.simplefilter("ignore")
 import centrosome.threshold as cth
 orig = cth.get_otsu_threshold
-from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_centrosome_otsu
+from cellprofiler_fast.kernels.cp_patch import load_cp_kernels, _patch_centrosome_otsu
 _patch_centrosome_otsu(load_cp_kernels())
 fast = cth.get_otsu_threshold
 assert fast is not orig and fast.args == orig.args
@@ -532,7 +532,7 @@ import scipy.ndimage._measurements as mea
 import centrosome.propagate
 import skimage.morphology
 S0, C0 = mea._select, flt.correlate1d
-from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_scipy_ndimage
+from cellprofiler_fast.kernels.cp_patch import load_cp_kernels, _patch_scipy_ndimage
 lib = load_cp_kernels()
 _patch_scipy_ndimage(lib)
 S1, C1 = mea._select, flt.correlate1d
@@ -657,7 +657,7 @@ for v in (rng.random(200000), 10 ** rng.uniform(-300, 300, 200000), rng.integers
 # --- MeasureImageQuality statistics vs NumPy (value and type), across NumPy's 8192-element reduction chunks
 import cellprofiler_core.preferences as cpprefs
 cpprefs.set_headless()
-from cellprofiler_cuda.kernels.cp_patch import _patch_measure_image_quality
+from cellprofiler_fast.kernels.cp_patch import _patch_measure_image_quality
 _patch_measure_image_quality(lib)
 import cellprofiler.modules.measureimagequality as miq
 cells = lambda f: {k: c.cell_contents for k, c in zip(f.__code__.co_freevars, f.__closure__ or ())}

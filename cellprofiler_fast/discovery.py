@@ -199,7 +199,7 @@ def discover_plate_images(
                 "Restore the missing channel TIFFs or pass `--allow-incomplete-fovs` to skip incomplete fields."
             )
         print(
-            f"[cp4-cuda] WARNING: Skipping {n_incomplete} incomplete FOV(s) missing channels (e.g. {detail})",
+            f"[cp4-fast] WARNING: Skipping {n_incomplete} incomplete FOV(s) missing channels (e.g. {detail})",
             flush=True,
         )
 

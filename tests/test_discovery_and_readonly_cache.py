@@ -16,19 +16,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import cellprofiler_cuda
-from cellprofiler_cuda.benchmark_suite import (
+import cellprofiler_fast
+from cellprofiler_fast.benchmark_suite import (
     BUNDLED_ANALYSIS_5CH,
     BUNDLED_ILLUM_5CH,
     format_benchmark_markdown_table,
     stage_public_jump_fovs,
 )
-from cellprofiler_cuda.discovery import build_load_data_csvs, discover_plate_images
-from cellprofiler_cuda.kernels import gpu_rpc_server
-from cellprofiler_cuda.parity import verify_csv_directories_parity
-from cellprofiler_cuda.pycytominer import correlation_threshold
-import cellprofiler_cuda.runner as runner_mod
-from cellprofiler_cuda.runner import (
+from cellprofiler_fast.discovery import build_load_data_csvs, discover_plate_images
+from cellprofiler_fast.kernels import gpu_rpc_server
+from cellprofiler_fast.parity import verify_csv_directories_parity
+from cellprofiler_fast.pycytominer import correlation_threshold
+import cellprofiler_fast.runner as runner_mod
+from cellprofiler_fast.runner import (
     CP_ACCEL_SO,
     KERNELS_DIR,
     HardwareTelemetryRecorder,
@@ -49,8 +49,8 @@ from cellprofiler_cuda.runner import (
     run_illumination,
     run_plate,
 )
-import cellprofiler_cuda.runtime_resources as rr_mod
-from cellprofiler_cuda.runtime_resources import (
+import cellprofiler_fast.runtime_resources as rr_mod
+from cellprofiler_fast.runtime_resources import (
     compute_worker_budget,
     cross_platform_file_lock,
     format_docker_host_path,
@@ -76,7 +76,7 @@ def test_readonly_existing_so_force_recompile_falls_back_to_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Regression test: `force=True` when `KERNELS_DIR` is read-only with an existing `.so` routes to cache."""
-    monkeypatch.setenv("CP_CUDA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("CP_FAST_CACHE_DIR", str(tmp_path / "cache"))
     real_access = os.access
     ro_set = {str(KERNELS_DIR), str(KERNELS_DIR.resolve()), str(CP_ACCEL_SO), str(CP_ACCEL_SO.resolve())}
 
@@ -86,7 +86,7 @@ def test_readonly_existing_so_force_recompile_falls_back_to_cache(
         return real_access(p, mode)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "access", _fake_access)
-    expected = tmp_path / "cache" / "cellprofiler-cuda" / f"_cp_kernels_cp428_{c99_source_hash()}.so"
+    expected = tmp_path / "cache" / "cellprofiler-fast" / f"_cp_kernels_cp428_{c99_source_hash()}.so"
     assert _resolve_c99_so_target(force=True) == expected
     so_out = ensure_cp_accel_so(force=True)
     assert so_out == expected
@@ -363,13 +363,13 @@ def test_cold_cache_multithreaded_compile_and_cross_version_hash_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Audit #3 & #4 regression: 4 concurrent threads hitting cold cache must not collide,
-    and a newer foreign-version `.so` in `~/.cache/cellprofiler-cuda` must never win over the hash-matched binary.
+    and a newer foreign-version `.so` in `~/.cache/cellprofiler-fast` must never win over the hash-matched binary.
     """
     cache_root = tmp_path / "shared_cache"
-    monkeypatch.setenv("CP_CUDA_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("CP_FAST_CACHE_DIR", str(cache_root))
 
     # Plant newer dummy binaries from "another version" in the shared cache directory
-    cdir = cache_root / "cellprofiler-cuda"
+    cdir = cache_root / "cellprofiler-fast"
     cdir.mkdir(parents=True)
     foreign_c99 = cdir / "_cp_kernels_cp428_deadbeef0000.so"
     legacy_c99 = cdir / "_cp_kernels_cp428.so"
@@ -431,7 +431,7 @@ def test_zero_nvcc_prebuilt_gpu_apptainer_backend_and_pycytominer_api(
 ) -> None:
     """Verify zero-nvcc GPU auto-selection via bundled prebuilt fatbinary, Apptainer backend, and pycytominer API."""
     # 1. Zero-nvcc GPU resolution when prebuilt Linux x86_64 fatbinary is present
-    monkeypatch.setenv("CP_CUDA_CACHE_DIR", str(tmp_path / "empty_cache"))
+    monkeypatch.setenv("CP_FAST_CACHE_DIR", str(tmp_path / "empty_cache"))
     monkeypatch.setattr(
         gpu_rpc_server,
         "find_nvcc",
@@ -466,8 +466,8 @@ def test_zero_nvcc_prebuilt_gpu_apptainer_backend_and_pycytominer_api(
     binds = _collect_apptainer_binds([tmp_path], [tmp_path / "empty_cache"])
     assert "-B" in binds
 
-    # 3. Clean `cellprofiler_cuda.pycytominer.correlation_threshold` & `cellprofiler_cuda.run` exports
-    assert callable(cellprofiler_cuda.run)
+    # 3. Clean `cellprofiler_fast.pycytominer.correlation_threshold` & `cellprofiler_fast.run` exports
+    assert callable(cellprofiler_fast.run)
     rng = np.random.default_rng(7)
     x = rng.normal(size=(12, 4))
     df_p = pd.DataFrame(
@@ -487,8 +487,8 @@ def test_win32_platform_simulation_locks_mounts_and_docker_gpus_detection(
     # 1. Subprocess import test with `fcntl` completely blocked (`sys.modules['fcntl'] = None`)
     code = (
         "import sys; sys.modules['fcntl'] = None; "
-        "import cellprofiler_cuda, cellprofiler_cuda.cli, cellprofiler_cuda.runner, "
-        "cellprofiler_cuda.runtime_resources, cellprofiler_cuda.kernels.gpu_rpc_server; "
+        "import cellprofiler_fast, cellprofiler_fast.cli, cellprofiler_fast.runner, "
+        "cellprofiler_fast.runtime_resources, cellprofiler_fast.kernels.gpu_rpc_server; "
         "print('NO_FCNTL_IMPORT_OK')"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -734,7 +734,7 @@ def test_plate_reconciles_tiff_illum_ignores_stale_npy_and_rejects_unsupported_f
     2. Reconciles `load_data_with_illum.csv` strictly to THIS run's generated 32-bit TIFF maps,
        ignoring poisoned stale `.npy` files in `illum/` and preserving exact cell counts + parity.
     """
-    cache_dir = Path(os.environ.get("CP_CUDA_JUMP_CACHE", str(tmp_path / "jump_cache")))
+    cache_dir = Path(os.environ.get("CP_FAST_JUMP_CACHE", str(tmp_path / "jump_cache")))
     illum_ld_csv, _, n_fovs = stage_public_jump_fovs(cache_dir, n_fovs=1, dl_workers=8)
     assert n_fovs == 1
     ld_row = _read_load_data_csv(illum_ld_csv).iloc[0]
@@ -2224,7 +2224,7 @@ def test_run_plate_atomic_publish_preserves_prior_results_on_during_analysis_mut
 
     before_snap = _snapshot(out_dir)
     assert "Image.csv" in before_snap and "Image.parquet" in before_snap
-    assert "cp4_cuda_receipt.json" in before_snap and "cp4_cuda_plate_receipt.json" in before_snap
+    assert "cp4_fast_receipt.json" in before_snap and "cp4_fast_plate_receipt.json" in before_snap
 
     # 2. Failed publication when existing `load_data/` is read-only -> zero illumination maps or tables replaced
     os.chmod(out_dir / "load_data", 0o555)
@@ -2323,8 +2323,8 @@ def test_publish_stage_preserves_backup_and_reports_errors_when_rollback_fails(
         "load_data/load_data_with_illum.csv": b"Metadata_Plate\n000123\n",
         "Cells.csv": b"ImageNumber,ObjectNumber\n1,1\n",
         "Cells.parquet": b"orig-parquet-bytes",
-        "cp4_cuda_receipt.json": b'{"n_fovs": 2}',
-        "cp4_cuda_plate_receipt.json": b'{"plate_id": "000123", "analysis": {"tables": [{"table": "Cells.csv"}], "exported_files": []}}',
+        "cp4_fast_receipt.json": b'{"n_fovs": 2}',
+        "cp4_fast_plate_receipt.json": b'{"plate_id": "000123", "analysis": {"tables": [{"table": "Cells.csv"}], "exported_files": []}}',
     }
     for rel, data in orig_files.items():
         (out_dir / rel).write_bytes(data)
@@ -2335,8 +2335,8 @@ def test_publish_stage_preserves_backup_and_reports_errors_when_rollback_fails(
     (run_stage / "illum" / "000123_IllumDNA.npy").write_bytes(b"new-illum-dna")
     (run_stage / "load_data" / "load_data_with_illum.csv").write_bytes(b"Metadata_Plate\n000123\n")
     (run_stage / "Cells.csv").write_bytes(b"ImageNumber,ObjectNumber\n1,1\n1,2\n")
-    (run_stage / "cp4_cuda_receipt.json").write_bytes(b'{"n_fovs": 1}')
-    (run_stage / "cp4_cuda_plate_receipt.json").write_bytes(b'{"plate_id": "000123"}')
+    (run_stage / "cp4_fast_receipt.json").write_bytes(b'{"n_fovs": 1}')
+    (run_stage / "cp4_fast_plate_receipt.json").write_bytes(b'{"plate_id": "000123"}')
 
     real_move = _shutil.move
     revoked = {"done": False}
@@ -2547,7 +2547,7 @@ def test_group_safe_modules_shard_on_whole_groups_matching_single_stock_run(tmp_
 def test_malloc_env_is_accepted_by_container_glibc_limits() -> None:
     """glibc ignores an mmap threshold above HEAP_MAX_SIZE / 2 (32 MiB on 64-bit), which silently sends every large
     NumPy temporary through mmap/munmap. Every launch path must use the shared, accepted value."""
-    from cellprofiler_cuda import runner
+    from cellprofiler_fast import runner
 
     assert int(runner._MALLOC_ENV["MALLOC_MMAP_THRESHOLD_"]) <= 32 * 1024 * 1024
     env = runner._apptainer_env()

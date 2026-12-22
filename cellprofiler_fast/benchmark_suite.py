@@ -1,4 +1,4 @@
-"""Built-in public Broad JUMP-CP (`cpg0002`) benchmark & parity suite (`cp4-cuda benchmark`).
+"""Built-in public Broad JUMP-CP (`cpg0002`) benchmark & parity suite (`cp4-fast benchmark`).
 
 Benchmarks BOTH the zero-GPU accelerated CPU fallback (`--gpu cpu`, C99 + in-RAM HDF5) and
 available NVIDIA CUDA GPUs (`--gpu cuda:N`)—plus optional unpatched Stock `cellprofiler:4.2.8`—on
@@ -57,7 +57,7 @@ def _download_one(task: Tuple[str, str]) -> Tuple[str, int]:
     tmp = dst.with_suffix(dst.suffix + f".part.{os.getpid()}")
     for attempt in range(4):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "cellprofiler-cuda-benchmark/0.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "cellprofiler-fast-benchmark/0.1"})
             with urllib.request.urlopen(req, timeout=45) as resp:
                 data = resp.read()
             tmp.write_bytes(data)
@@ -151,7 +151,7 @@ def format_benchmark_markdown_table(receipt: Dict[str, Any]) -> str:
 
     lines = [
         "",
-        f"=== cellprofiler-cuda Public JUMP-CP Benchmark ({receipt['n_fovs']} FOVs) ===",
+        f"=== cellprofiler-fast Public JUMP-CP Benchmark ({receipt['n_fovs']} FOVs) ===",
         f"{'Tier / Backend':<22} {'Analysis (s)':>13} {'Total E2E (s)':>14} {('Analysis ' + base_label):>18} {('Total E2E ' + base_label):>19} {'Parity (Failed Cols)':>22}",
         "-" * 114,
     ]
@@ -171,7 +171,7 @@ def format_benchmark_markdown_table(receipt: Dict[str, Any]) -> str:
         ill = receipt["illumination"]
         lines.append(
             f"Illumination (5-ch .npy): stock={ill['stock_wall_seconds']:.2f}s -> "
-            f"cp4-cuda={ill['accel_wall_seconds']:.2f}s ({ill['speedup_vs_stock']:.2f}x, "
+            f"cp4-fast={ill['accel_wall_seconds']:.2f}s ({ill['speedup_vs_stock']:.2f}x, "
             f"bit_exact={ill['all_bit_exact']})"
         )
     lines.append("")
@@ -193,7 +193,7 @@ def run_public_jump_benchmark(
     eff_cache = (
         Path(cache_dir).resolve()
         if cache_dir is not None
-        else Path(tempfile.gettempdir()) / "cp4_cuda_jump_cpg0002_cache"
+        else Path(tempfile.gettempdir()) / "cp4_fast_jump_cpg0002_cache"
     )
     illum_ld_csv, analysis_ld_csv, actual_fovs = stage_public_jump_fovs(eff_cache, n_fovs)
     work_root = eff_cache / f"runs_{actual_fovs}fov"

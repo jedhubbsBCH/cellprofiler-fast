@@ -45,7 +45,7 @@ from .runtime_resources import (
     use_local_cellprofiler,
 )
 
-CP_DOCKER_IMAGE = os.environ.get("CP_CUDA_DOCKER_IMAGE", "cellprofiler/cellprofiler:4.2.8")
+CP_DOCKER_IMAGE = os.environ.get("CP_FAST_DOCKER_IMAGE", "cellprofiler/cellprofiler:4.2.8")
 CP_LOCAL_PYTHON = Path(os.environ.get("CP_LOCAL_PYTHON", "/opt/venv/bin/python3"))
 
 PKG_DIR = Path(__file__).resolve().parent
@@ -57,10 +57,10 @@ CP_ACCEL_SO = KERNELS_DIR / "_cp_kernels_cp428.so"
 CP_WORKER_POOL_SCRIPT = KERNELS_DIR / "cp_worker_pool.py"
 CP_GPU_SERVER_SCRIPT = KERNELS_DIR / "gpu_rpc_server.py"
 
-CONTAINER_PKG_ROOT = "/opt/cp4_cuda"
-CONTAINER_PKG_MOUNT = f"{CONTAINER_PKG_ROOT}/cellprofiler_cuda"
+CONTAINER_PKG_ROOT = "/opt/cp4_fast"
+CONTAINER_PKG_MOUNT = f"{CONTAINER_PKG_ROOT}/cellprofiler_fast"
 CONTAINER_WORKER_POOL = f"{CONTAINER_PKG_MOUNT}/kernels/cp_worker_pool.py"
-CONTAINER_SO_CACHE_DIR = "/opt/cp4_cuda_so_cache"
+CONTAINER_SO_CACHE_DIR = "/opt/cp4_fast_so_cache"
 
 _DOCKER_IMAGE_VERIFIED = False
 _DOCKER_DAEMON_CHECKED: Optional[bool] = None
@@ -70,7 +70,7 @@ _C99_COMPILE_LOCK = threading.Lock()
 
 @dataclass
 class RunResult(Mapping[str, Any]):
-    """Structured result returned by `cellprofiler_cuda.run()` (supports both attribute and dict access)."""
+    """Structured result returned by `cellprofiler_fast.run()` (supports both attribute and dict access)."""
 
     wall_seconds: float
     analysis_wall_seconds: float
@@ -98,8 +98,8 @@ class RunResult(Mapping[str, Any]):
 
 
 def _user_cache_dir(*, create: bool = True) -> Path:
-    base = Path(os.environ.get("CP_CUDA_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    d = base / "cellprofiler-cuda"
+    base = Path(os.environ.get("CP_FAST_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    d = base / "cellprofiler-fast"
     if create:
         d.mkdir(parents=True, exist_ok=True)
     return d
@@ -183,7 +183,7 @@ def _docker_shm_flags(eff_workers: int, budget: WorkerBudget, rw_dirs: Sequence[
 
 def resolve_container_backend(backend: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """Resolve `'auto'`, `'docker'`, `'apptainer'`, `'singularity'`, or `'local'` to `(kind, binary_path)`."""
-    raw = (backend if backend is not None else os.environ.get("CP_CUDA_BACKEND", "auto")).strip().lower()
+    raw = (backend if backend is not None else os.environ.get("CP_FAST_BACKEND", "auto")).strip().lower()
     if raw == "local":
         return "local", None
     if raw == "docker":
@@ -218,11 +218,11 @@ def resolve_container_backend(backend: Optional[str] = None) -> Tuple[str, Optio
 
 def ensure_apptainer_sif(apptainer_bin: Optional[str] = None) -> Path:
     """Return cached Apptainer/Singularity `.sif` image for `cellprofiler/cellprofiler:4.2.8`, pulling if needed."""
-    env_sif = os.environ.get("CP_CUDA_APPTAINER_SIF", "").strip()
+    env_sif = os.environ.get("CP_FAST_APPTAINER_SIF", "").strip()
     if env_sif:
         p = Path(env_sif).resolve()
         if not p.is_file():
-            raise FileNotFoundError(f"CP_CUDA_APPTAINER_SIF does not exist: {p}")
+            raise FileNotFoundError(f"CP_FAST_APPTAINER_SIF does not exist: {p}")
         return p
     abin = apptainer_bin or shutil.which("apptainer") or shutil.which("singularity")
     if not abin:
@@ -235,9 +235,9 @@ def ensure_apptainer_sif(apptainer_bin: Optional[str] = None) -> Path:
     with _file_lock(cache_dir / f".pull_{safe_tag}.lock"):
         if sif_path.is_file() and sif_path.stat().st_size > 0:
             return sif_path
-        uri = os.environ.get("CP_CUDA_APPTAINER_URI", f"docker://{CP_DOCKER_IMAGE}")
+        uri = os.environ.get("CP_FAST_APPTAINER_URI", f"docker://{CP_DOCKER_IMAGE}")
         tmp_sif = cache_dir / f".{safe_tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}.sif"
-        print(f"[cp4-cuda] Pulling {uri} into Apptainer SIF {sif_path} (one-time setup)...", flush=True)
+        print(f"[cp4-fast] Pulling {uri} into Apptainer SIF {sif_path} (one-time setup)...", flush=True)
         proc = subprocess.run([abin, "pull", str(tmp_sif), uri], check=False)
         if proc.returncode != 0 or not tmp_sif.is_file():
             tmp_sif.unlink(missing_ok=True)
@@ -290,7 +290,7 @@ def ensure_docker_image() -> None:
         check=False,
     )
     if chk.returncode != 0:
-        print(f"[cp4-cuda] Pulling official {CP_DOCKER_IMAGE} Docker image (one-time setup)...", flush=True)
+        print(f"[cp4-fast] Pulling official {CP_DOCKER_IMAGE} Docker image (one-time setup)...", flush=True)
         pull = subprocess.run(["docker", "pull", CP_DOCKER_IMAGE], check=False)
         if pull.returncode != 0:
             raise RuntimeError(f"Failed to pull Docker image {CP_DOCKER_IMAGE}")
@@ -1052,7 +1052,7 @@ def _validate_load_data_against_cppipe(
             f"{', '.join(missing)} (expected FileName_<Image> or URL_<Image>)."
         )
         if has_unknown_plugin_module:
-            warnings.warn(f"[cp4-cuda] Custom plugin module detected; {msg}", RuntimeWarning, stacklevel=2)
+            warnings.warn(f"[cp4-fast] Custom plugin module detected; {msg}", RuntimeWarning, stacklevel=2)
             return
         raise ValueError(msg)
 
@@ -1131,7 +1131,7 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
     if sys.platform == "darwin":
         if raw == "auto":
             if verbose:
-                print("[cp4-cuda] macOS host detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                print("[cp4-fast] macOS host detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         raise RuntimeError(
             f"Requested CUDA GPU backend ({raw}) on macOS, where NVIDIA CUDA is unavailable. Use `--gpu cpu`."
@@ -1155,11 +1155,11 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
         smi_bin = find_nvidia_smi()
         if not smi_bin:
             if verbose:
-                print("[cp4-cuda] No NVIDIA GPU detected on Windows -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                print("[cp4-fast] No NVIDIA GPU detected on Windows -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         if not has_usable_prebuilt_cuda_so(for_container=True):
             if verbose:
-                print("[cp4-cuda] Windows host without x86_64 prebuilt CUDA fatbinary -> falling back to CPU backend (--gpu cpu)", flush=True)
+                print("[cp4-fast] Windows host without x86_64 prebuilt CUDA fatbinary -> falling back to CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         proc = subprocess.run(
             [smi_bin, "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
@@ -1176,7 +1176,7 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
         if b_kind != "docker" or not _docker_gpus_usable():
             if verbose:
                 print(
-                    "[cp4-cuda] Windows NVIDIA GPU detected, but Docker Desktop `--gpus all` is unavailable "
+                    "[cp4-fast] Windows NVIDIA GPU detected, but Docker Desktop `--gpus all` is unavailable "
                     "-> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)",
                     flush=True,
                 )
@@ -1184,7 +1184,7 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
         first_idx = proc.stdout.strip().splitlines()[0].split(",")[0].strip()
         if verbose:
             print(
-                f"[cp4-cuda] Windows NVIDIA GPU detected -> enabling zero-WSL Docker `--gpus all` CUDA backend (cuda:{first_idx})",
+                f"[cp4-fast] Windows NVIDIA GPU detected -> enabling zero-WSL Docker `--gpus all` CUDA backend (cuda:{first_idx})",
                 flush=True,
             )
         return f"cuda:{first_idx}"
@@ -1193,14 +1193,14 @@ def resolve_gpu_device(gpu: Optional[str] = None, *, verbose: bool = False) -> s
         smi_bin = find_nvidia_smi()
         if not smi_bin:
             if verbose:
-                print("[cp4-cuda] No NVIDIA GPU detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                print("[cp4-fast] No NVIDIA GPU detected -> using accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
             return "cpu"
         if not (has_usable_prebuilt_cuda_so() or resolve_cuda_so_target(force=False).is_file()):
             try:
                 find_nvcc()
             except FileNotFoundError:
                 if verbose:
-                    print("[cp4-cuda] No prebuilt CUDA fatbinary and `nvcc` not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
+                    print("[cp4-fast] No prebuilt CUDA fatbinary and `nvcc` not found -> falling back to accelerated C99 + in-RAM HDF5 CPU backend (--gpu cpu)", flush=True)
                 return "cpu"
         proc = subprocess.run(
             [smi_bin, "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
@@ -1452,7 +1452,7 @@ def _run_streaming(cmd: Sequence[str], label: str, env: Optional[Dict[str, str]]
             tail.append(ln)
             if len(tail) > 120:
                 tail = tail[-120:]
-            if ln.startswith("[cp_accel]") or ln.startswith("[cp4-cuda]") or "ERROR" in ln or "Traceback" in ln:
+            if ln.startswith("[cp_accel]") or ln.startswith("[cp4-fast]") or "ERROR" in ln or "Traceback" in ln:
                 print(ln, flush=True)
     rc = proc.wait()
     if rc != 0:
@@ -2831,7 +2831,7 @@ def run_analysis(
         if len(group_order) == n_fovs and group_order != list(range(n_fovs)):
             ld_df = ld_df.iloc[group_order].reset_index(drop=True)
             print(
-                f"[cp4-cuda] Ordered LoadData rows by metadata group ({','.join(analysis_group_tags)}) to match "
+                f"[cp4-fast] Ordered LoadData rows by metadata group ({','.join(analysis_group_tags)}) to match "
                 "CellProfiler's ImageNumber order",
                 flush=True,
             )
@@ -2844,7 +2844,7 @@ def run_analysis(
         raise ValueError(
             f"Pipeline {cppipe.name} has group-scoped SaveImages module(s) incompatible with per-FOV "
             f"accelerated analysis (max group size={max_group_len}): {detail}. "
-            "Use `cp4-cuda illum` for illumination pipelines, pass `--stock` (`accelerated=False`), "
+            "Use `cp4-fast illum` for illumination pipelines, pass `--stock` (`accelerated=False`), "
             "or switch `When to save` to `Every cycle` with unique per-FOV metadata filenames."
         )
     if accelerated and max_group_len > 1 and group_agg_modules:
@@ -2867,12 +2867,12 @@ def run_analysis(
 
     if was_clamped:
         print(
-            f"[cp4-cuda] Auto-clamped workers {req_workers} -> {eff_workers} for {w_px}x{h_px} ({budget.budget_note})",
+            f"[cp4-fast] Auto-clamped workers {req_workers} -> {eff_workers} for {w_px}x{h_px} ({budget.budget_note})",
             flush=True,
         )
     else:
         print(
-            f"[cp4-cuda] Running {n_fovs} FOVs · {eff_workers} workers · backend={'stock-cp428' if not accelerated else eff_gpu} · runtime={kind} ({budget.staging_mode} staging)",
+            f"[cp4-fast] Running {n_fovs} FOVs · {eff_workers} workers · backend={'stock-cp428' if not accelerated else eff_gpu} · runtime={kind} ({budget.staging_mode} staging)",
             flush=True,
         )
 
@@ -2896,7 +2896,7 @@ def run_analysis(
             c99_so_path = ensure_cp_accel_so(backend=kind)
             full_csv = stage_dir / "load_data_full.csv"
             _write_container_load_data_csv(ld_df, full_csv)
-            in_container_gpu_env = os.environ.get("CP_CUDA_IN_CONTAINER_GPU", "").strip().lower() in (
+            in_container_gpu_env = os.environ.get("CP_FAST_IN_CONTAINER_GPU", "").strip().lower() in (
                 "1",
                 "true",
                 "yes",
@@ -3075,7 +3075,7 @@ def run_analysis(
             n_shards = min(max(1, eff_workers), n_fovs)
             if n_shards > 1 and _has_sequential_save_images(runtime_pipe):
                 print(
-                    "[cp4-cuda] Stock pipeline uses `Sequential numbers` SaveImages -> running 1 stock shard "
+                    "[cp4-fast] Stock pipeline uses `Sequential numbers` SaveImages -> running 1 stock shard "
                     "to preserve global 1..N export numbering without overwrites",
                     flush=True,
                 )
@@ -3088,7 +3088,7 @@ def run_analysis(
                 unsafe = [f"{mn} ({why})" for mn, why, safe in group_agg_modules if not safe]
                 if unsafe:
                     print(
-                        f"[cp4-cuda] Stock pipeline has module(s) whose results depend on which groups share a "
+                        f"[cp4-fast] Stock pipeline has module(s) whose results depend on which groups share a "
                         f"CellProfiler run ({'; '.join(unsafe)}) -> running 1 stock shard to reproduce a single run",
                         flush=True,
                     )
@@ -3097,7 +3097,7 @@ def run_analysis(
                     stock_groups = [rows for _key, rows in _cp_group_rows(ld_df, analysis_group_tags, strict=False)]
                     shard_indices = _partition_groups_for_shards(stock_groups, n_shards)
                     print(
-                        f"[cp4-cuda] Stock pipeline combines image sets within groups ({'; '.join(group_dependent)}); "
+                        f"[cp4-fast] Stock pipeline combines image sets within groups ({'; '.join(group_dependent)}); "
                         f"max group size={max_group_len} -> {len(shard_indices)} stock shard(s) holding whole groups",
                         flush=True,
                     )
@@ -3198,7 +3198,7 @@ def run_analysis(
             "gpu_rpc": gpu_rpc_stats,
             "telemetry": telemetry,
         }
-        (output_dir / "cp4_cuda_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        (output_dir / "cp4_fast_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         return receipt
     finally:
         recorder.stop_and_summarize()
@@ -3440,13 +3440,13 @@ def _publish_plate_stage(run_stage: Path, output_dir: Path) -> None:
 
     # Identify all previously managed files to clean up on rerun (never touching unrelated user files)
     managed_rel_files: Set[Path] = set(staged_rel_files)
-    managed_rel_files.add(Path("cp4_cuda_receipt.json"))
-    managed_rel_files.add(Path("cp4_cuda_plate_receipt.json"))
+    managed_rel_files.add(Path("cp4_fast_receipt.json"))
+    managed_rel_files.add(Path("cp4_fast_plate_receipt.json"))
     for rel in staged_rel_files:
         if len(rel.parts) == 1 and rel.suffix.lower() == ".csv":
             managed_rel_files.add(Path(f"{rel.stem}.parquet"))
 
-    prior_plate_rcpt = output_dir / "cp4_cuda_plate_receipt.json"
+    prior_plate_rcpt = output_dir / "cp4_fast_plate_receipt.json"
     if prior_plate_rcpt.is_file():
         try:
             prev = json.loads(prior_plate_rcpt.read_text(encoding="utf-8"))
@@ -3624,7 +3624,7 @@ def run_plate(
             allow_incomplete_fovs=allow_incomplete_fovs,
         )
         print(
-            f"[cp4-cuda] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
+            f"[cp4-fast] Auto-discovered plate={resolved_plate} · {n_fovs} FOVs · channels={','.join(roles)}",
             flush=True,
         )
 
@@ -3759,7 +3759,7 @@ def run_plate(
             "analysis": analysis_res,
             "end_to_end_wall_seconds": round(time.perf_counter() - t0, 3),
         }
-        (run_stage / "cp4_cuda_plate_receipt.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
+        (run_stage / "cp4_fast_plate_receipt.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
         _publish_plate_stage(run_stage, output_dir)
         return combined
     finally:

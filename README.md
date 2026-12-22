@@ -43,7 +43,7 @@ pip install cellprofiler-fast
 cp4-fast info        # shows detected CPUs, GPUs, container runtime, and worker count
 ```
 
-The first run pulls the `cellprofiler/cellprofiler:4.2.8` image.
+The first run pulls the `cellprofiler/cellprofiler:4.2.8` image (default). CellProfiler `4.2.9` is also verified (46/46 tests pass): set `CP_FAST_DOCKER_IMAGE=cellprofiler/cellprofiler:4.2.9`.
 
 ---
 

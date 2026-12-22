@@ -4762,6 +4762,99 @@ int64_t extract_ijv_2d_i32(
     return nnz;
 }
 
+/* snprintf(out, 40, "%.17g", v) for finite v, same bytes. The 17 digits are round(|v| * 10^(16 - e)) computed in
+ * 80-bit extended precision: two roundings of at most 2^-64 relative, i.e. an absolute error below 0.011 for a value
+ * under 1e17. If the fraction is within 0.02 of one half (or the scaled value within 1 of a power of ten), or v is
+ * subnormal, or long double is not the x87 format, snprintf decides. */
+static int format_g17(double v, char *out) {
+#if defined(__x86_64__) && defined(__LDBL_MANT_DIG__) && (__LDBL_MANT_DIG__ == 64)
+    static long double p10[640]; /* 10^(k - 310) */
+    static int ready = 0;
+    if (!ready) {
+        for (int k = 0; k < 640; ++k) {
+            char t[16];
+            snprintf(t, sizeof(t), "1e%d", k - 310);
+            p10[k] = strtold(t, NULL);
+        }
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    int be = (int)((bits >> 52) & 0x7FF);
+    if (be == 0) {
+        if (!(bits << 1)) { int n = 0; if (bits >> 63) out[n++] = '-'; out[n++] = '0'; return n; }
+        return snprintf(out, 40, "%.17g", v);
+    }
+    long double x = (long double)fabs(v);
+    int e = (int)floor((be - 1023) * 0.30102999566398120); /* floor(log10 |v|) or one less */
+    long double y = x * p10[16 - e + 310];
+    if (y >= 1e17L) { ++e; y = x * p10[16 - e + 310]; }
+    if (!(y > 1e16L + 1.0L && y < 1e17L - 1.0L)) {
+        /* exact powers of ten in the range where 10^k is exact need no fallback */
+        if (!(y == 1e16L && 16 - e >= 0 && 16 - e <= 27)) return snprintf(out, 40, "%.17g", v);
+    }
+    uint64_t q = (uint64_t)y;
+    double f = (double)(y - (long double)q);
+    if (f > 0.48 && f < 0.52) return snprintf(out, 40, "%.17g", v);
+    if (f > 0.5) ++q;
+
+    static const char D2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354"
+        "5556575859606162636465666768697071727374757677787980818283848586878889909192939495969798990";
+    char d[17];
+    uint32_t hi = (uint32_t)(q / 100000000u), lo = (uint32_t)(q % 100000000u); /* 9 + 8 digits */
+    for (int k = 15; k >= 9; k -= 2) { memcpy(d + k, D2 + 2 * (lo % 100u), 2); lo /= 100u; }
+    for (int k = 7; k >= 1; k -= 2) { memcpy(d + k, D2 + 2 * (hi % 100u), 2); hi /= 100u; }
+    d[0] = (char)('0' + hi);
+    int nd = 17;
+    while (nd > 1 && d[nd - 1] == '0') --nd;
+    int n = 0;
+    if (bits >> 63) out[n++] = '-';
+    if (e < -4 || e >= 17) {
+        out[n++] = d[0];
+        if (nd > 1) { out[n++] = '.'; memcpy(out + n, d + 1, (size_t)(nd - 1)); n += nd - 1; }
+        out[n++] = 'e';
+        out[n++] = e < 0 ? '-' : '+';
+        int ae = e < 0 ? -e : e;
+        if (ae >= 100) { out[n++] = (char)('0' + ae / 100); ae %= 100; }
+        memcpy(out + n, D2 + 2 * ae, 2);
+        n += 2;
+    } else if (e >= 0) {
+        if (nd <= e + 1) {
+            memcpy(out + n, d, (size_t)nd);
+            memset(out + n + nd, '0', (size_t)(e + 1 - nd));
+            n += e + 1;
+        } else {
+            memcpy(out + n, d, (size_t)(e + 1));
+            n += e + 1;
+            out[n++] = '.';
+            memcpy(out + n, d + e + 1, (size_t)(nd - e - 1));
+            n += nd - e - 1;
+        }
+    } else {
+        out[n++] = '0';
+        out[n++] = '.';
+        for (int k = -1; k > e; --k) out[n++] = '0';
+        memcpy(out + n, d, (size_t)nd);
+        n += nd;
+    }
+    return n;
+#else
+    return snprintf(out, 40, "%.17g", v);
+#endif
+}
+
+/* Test hook: formats n doubles with format_g17 and snprintf; returns the number that differ. */
+int64_t format_g17_selftest(const double *v, int64_t n) {
+    int64_t bad = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        char a[48], b[48];
+        int la = format_g17(v[i], a), lb = snprintf(b, sizeof(b), "%.17g", v[i]);
+        bad += (la != lb) || memcmp(a, b, (size_t)la) != 0;
+    }
+    return bad;
+}
+
 /* Fast buffered C99 CSV formatter for ExportToSpreadsheet.make_object_file (0-ULP %.17g round-trip)
  * col_types[j]:
  *   0 = float64 column at f64_cols[col_slots[j] * n_rows + r]
@@ -4832,7 +4925,7 @@ int write_object_csv_f64_i64(
                 if (isfinite(v)) {
                     /* Normalize -0.0 -> 0.0 */
                     if (v == 0.0) v = 0.0;
-                    int n = snprintf(buf + pos, 40, "%.17g", v);
+                    int n = format_g17(v, buf + pos);
                     if (n > 0) {
                         int has_dot_or_exp = 0;
                         for (int k = 0; k < n; ++k) {
@@ -4933,9 +5026,26 @@ static inline double npy_floor_divide_f64(double a, double b) {
 int haralick_quantize_single_f32(const float *img, int64_t n, int32_t nlevels, int8_t *out_q) {
     if (n <= 0 || nlevels <= 0 || nlevels > 127) return -1;
     float lmin = img[0], lmax = img[0];
+    int bad = 0;
+    for (int64_t i = 0; i < n; ++i) bad |= !(fabsf(img[i]) <= 3.4028234663852886e38f);
+    if (bad) return -1;
+#ifdef __AVX2__
+    if (n >= 8) {
+        __m256 l = _mm256_loadu_ps(img), m = l;
+        for (int64_t i = 8; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_loadu_ps(img + i);
+            l = _mm256_min_ps(l, v);
+            m = _mm256_max_ps(m, v);
+        }
+        float t[16];
+        _mm256_storeu_ps(t, l);
+        _mm256_storeu_ps(t + 8, m);
+        for (int k = 0; k < 16; ++k) { if (t[k] < lmin) lmin = t[k]; if (t[k] > lmax) lmax = t[k]; }
+        for (int64_t i = n - n % 8; i < n; ++i) { if (img[i] < lmin) lmin = img[i]; if (img[i] > lmax) lmax = img[i]; }
+    } else
+#endif
     for (int64_t i = 0; i < n; ++i) {
         float v = img[i];
-        if (!isfinite(v)) return -1;
         if (v < lmin) lmin = v;
         if (v > lmax) lmax = v;
     }
@@ -4951,7 +5061,22 @@ int haralick_quantize_single_f32(const float *img, int64_t n, int32_t nlevels, i
      * power of two is exact. Other nlevels use the operation-for-operation replica. */
     if ((nlevels & (nlevels - 1)) == 0) {
         const double scale = (double)nlevels;
-        for (int64_t i = 0; i < n; ++i) {
+        int64_t i = 0;
+#ifdef __AVX2__
+        /* normalized >= 0, so truncation is floor */
+        const __m128 vmin = _mm_set1_ps(lmin);
+        const __m256d vdiv = _mm256_set1_pd(divisor), vsc = _mm256_set1_pd(scale);
+        const __m128i top = _mm_set1_epi32(nlevels - 1);
+        for (; i + 8 <= n; i += 8) {
+            __m256d a = _mm256_cvtps_pd(_mm_sub_ps(_mm_loadu_ps(img + i), vmin));
+            __m256d b = _mm256_cvtps_pd(_mm_sub_ps(_mm_loadu_ps(img + i + 4), vmin));
+            __m128i qa = _mm_min_epi32(_mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_div_pd(a, vdiv), vsc)), top);
+            __m128i qb = _mm_min_epi32(_mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_div_pd(b, vdiv), vsc)), top);
+            __m128i w = _mm_packs_epi32(qa, qb);
+            _mm_storel_epi64((__m128i *)(out_q + i), _mm_packs_epi16(w, w));
+        }
+#endif
+        for (; i < n; ++i) {
             float diff = img[i] - lmin;
             double normalized = (double)diff / divisor;
             int32_t qi = (int32_t)floor(normalized * scale);
@@ -5454,12 +5579,96 @@ static int watershed_raveled_exact16(
     return 0;
 }
 
+/* Integer-key item for images whose values are all exact float32 values (camera images and their corrections):
+ * key = order-preserving value bits << 32 | age, so (value, age) is one unsigned comparison. */
+typedef struct {
+    uint64_t key;
+    int64_t index;
+} wsk_item;
+
+/* Same final heap as ws16_pop. The hole always moves to the smaller child (the left one on ties) and `last` stops at
+ * the first path element that is not smaller than it. Walking the hole to a leaf first and moving `last` back up
+ * finds the same place with a branch-free descent. */
+static inline wsk_item wsk_pop(wsk_item *d, int64_t *items) {
+    const wsk_item top = d[0];
+    const int64_t n = --(*items);
+    if (n == 0) return top;
+    const wsk_item last = d[n];
+    int64_t i = 0, c = 1;
+    while (c + 1 < n) {
+        __builtin_prefetch(&d[4 * c + 3]);
+        __builtin_prefetch(&d[4 * c + 7]);
+        c += (d[c + 1].key < d[c].key);
+        d[i] = d[c];
+        i = c;
+        c = 2 * i + 1;
+    }
+    if (c < n) { d[i] = d[c]; i = c; }
+    while (i > 0) {
+        int64_t p = (i - 1) >> 1;
+        if (d[p].key < last.key) break;
+        d[i] = d[p];
+        i = p;
+    }
+    d[i] = last;
+    return top;
+}
+
+/* Returns 1 if the inputs do not qualify (nothing written), -1 on allocation failure, 0 when done. */
+static int watershed_raveled_exact_f32keys(
+    const double *image, const int64_t *marker_locations, int64_t n_markers,
+    const int64_t *structure, int64_t nneighbors, const uint8_t *mask, int32_t *output, int64_t npix
+) {
+    uint32_t *vk = (uint32_t *)malloc((size_t)npix * sizeof(uint32_t));
+    if (!vk) return -1;
+    int bad = 0;
+    int64_t cap = n_markers + 1;
+    for (int64_t i = 0; i < npix; ++i) {
+        float f = (float)image[i];
+        bad |= ((double)f != image[i]); /* also catches NaN */
+        vk[i] = f32_to_sortable_u32(f);
+        cap += (mask[i] != 0);
+    }
+    wsk_item *d = bad ? NULL : (wsk_item *)malloc((size_t)cap * sizeof(wsk_item));
+    if (!d) { free(vk); return bad ? 1 : -1; }
+    int64_t n = 0;
+#define WSK_PUSH(k_, x_) do { \
+        uint64_t key_ = (k_); int64_t ch_ = n++; \
+        while (ch_ > 0) { \
+            int64_t p_ = (ch_ - 1) >> 1; \
+            if (!(key_ < d[p_].key)) break; \
+            d[ch_] = d[p_]; ch_ = p_; \
+        } \
+        d[ch_].key = key_; d[ch_].index = (x_); \
+    } while (0)
+    for (int64_t k = 0; k < n_markers; ++k) WSK_PUSH((uint64_t)vk[marker_locations[k]] << 32, marker_locations[k]);
+    uint64_t age = 1;
+    while (n > 0) {
+        const wsk_item top = wsk_pop(d, &n);
+        const int32_t lab = output[top.index];
+        for (int64_t k = 0; k < nneighbors; ++k) {
+            const int64_t x = structure[k] + top.index;
+            if (!mask[x] || output[x]) continue;
+            age += 1;
+            output[x] = lab;
+            WSK_PUSH(((uint64_t)vk[x] << 32) | age, x);
+        }
+    }
+#undef WSK_PUSH
+    free(d);
+    free(vk);
+    return 0;
+}
+
 int watershed_raveled_exact(
     const double *image, const int64_t *marker_locations, int64_t n_markers,
     const int64_t *structure, int64_t nneighbors, const uint8_t *mask, int32_t *output, int64_t npix
 ) {
-    if (npix > 0 && npix < ((int64_t)1 << 31) && n_markers < ((int64_t)1 << 31))
+    if (npix > 0 && npix < ((int64_t)1 << 31) && n_markers < ((int64_t)1 << 31)) {
+        int rc = watershed_raveled_exact_f32keys(image, marker_locations, n_markers, structure, nneighbors, mask, output, npix);
+        if (rc <= 0) return rc;
         return watershed_raveled_exact16(image, marker_locations, n_markers, structure, nneighbors, mask, output);
+    }
     ws_heap h;
     h.space = 1000;
     h.items = 0;
@@ -5963,4 +6172,250 @@ int correlate1d_sym_2d(const void *in, int in_f32, int64_t H, int64_t W, int axi
 #undef CORR_GET
 #undef CORR_PUT
     return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 18. MeasureImageQuality whole-image statistics on float32 pixels, replicating NumPy 1.24:
+ *     np.sum uses pairwise summation (8 accumulators per block of at most 128 values, halves rounded down to a
+ *     multiple of 8) within 8192-element chunks; medians are order statistics. Terms are computed on the fly instead of through temporaries.
+ * -------------------------------------------------------------------------- */
+enum { TERM_X = 0, TERM_SQDEV = 1, TERM_QUOT = 2 };
+
+static inline float stat_term(float x, int kind, float c) {
+    if (kind == TERM_SQDEV) { float d = x - c; return d * d; }
+    if (kind == TERM_QUOT) return x / c;
+    return x;
+}
+
+static inline __attribute__((always_inline)) float pairwise_term_f32(const float *a, int64_t n, int kind, float c) {
+    /* iterative form of NumPy's recursion: an explicit stack of (offset, length) with partial sums */
+    struct { int64_t off, n; int state; float left; } st[64];
+    int sp = 0;
+    st[0].off = 0; st[0].n = n; st[0].state = 0; st[0].left = 0.0f;
+    float ret = 0.0f;
+    for (;;) {
+        if (st[sp].state == 0) {
+            const int64_t m = st[sp].n;
+            const float *p = a + st[sp].off;
+            if (m > 128) {
+                int64_t h = m / 2;
+                h -= h % 8;
+                st[sp].state = 1;
+                st[sp + 1].off = st[sp].off; st[sp + 1].n = h; st[sp + 1].state = 0;
+                ++sp;
+                continue;
+            }
+            if (m < 8) {
+                ret = 0.0f;
+                for (int64_t i = 0; i < m; ++i) ret += stat_term(p[i], kind, c);
+            } else {
+                float r[8];
+                int64_t i = 8;
+#ifdef __AVX2__
+                const __m256 vc = _mm256_set1_ps(c);
+#define VTERM(v) (kind == TERM_SQDEV ? _mm256_mul_ps(_mm256_sub_ps(v, vc), _mm256_sub_ps(v, vc)) \
+                  : kind == TERM_QUOT ? _mm256_div_ps(v, vc) : (v))
+                __m256 v0 = _mm256_loadu_ps(p), acc = VTERM(v0);
+                for (; i < m - (m % 8); i += 8) {
+                    __m256 v = _mm256_loadu_ps(p + i);
+                    acc = _mm256_add_ps(acc, VTERM(v));
+                }
+#undef VTERM
+                _mm256_storeu_ps(r, acc);
+#else
+                for (int k = 0; k < 8; ++k) r[k] = stat_term(p[k], kind, c);
+                for (; i < m - (m % 8); i += 8)
+                    for (int k = 0; k < 8; ++k) r[k] += stat_term(p[i + k], kind, c);
+#endif
+                ret = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+                for (; i < m; ++i) ret += stat_term(p[i], kind, c);
+            }
+        } else if (st[sp].state == 1) {
+            int64_t h = st[sp].n / 2;
+            h -= h % 8;
+            st[sp].left = ret;
+            st[sp].state = 2;
+            st[sp + 1].off = st[sp].off + h; st[sp + 1].n = st[sp].n - h; st[sp + 1].state = 0;
+            ++sp;
+            continue;
+        } else {
+            ret = st[sp].left + ret;
+        }
+        if (sp == 0) return ret;
+        --sp;
+    }
+}
+
+/* np.sum of x (kind 0), (x - c) * (x - c) (kind 1) or x / c (kind 2), all in float32. NumPy's reduction feeds the
+ * pairwise loop one 8192-element iterator buffer at a time and adds the chunk sums in sequence. */
+float pairwise_sum_f32(const float *x, int64_t n, int kind, float c) {
+    float acc = 0.0f;
+    for (int64_t s = 0; s < n; s += 8192) {
+        int64_t m = (n - s < 8192) ? n - s : 8192;
+        if (kind == TERM_SQDEV) acc += pairwise_term_f32(x + s, m, TERM_SQDEV, c);
+        else if (kind == TERM_QUOT) acc += pairwise_term_f32(x + s, m, TERM_QUOT, c);
+        else acc += pairwise_term_f32(x + s, m, TERM_X, c);
+    }
+    return acc;
+}
+
+/* out[0], out[1] = min, max. Returns 1 if x holds NaN, Inf or -0.0 (order statistics are then left to NumPy). */
+int minmax_f32(const float *x, int64_t n, float *out) {
+    if (n <= 0) return 1;
+    float lo = x[0], hi = x[0];
+    int bad = 0;
+    int64_t i = 0;
+#ifdef __AVX2__
+    if (n >= 8) {
+        __m256 l = _mm256_loadu_ps(x), h = l;
+        const __m256 amask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)), fmax = _mm256_set1_ps(3.4028234663852886e38f);
+        const __m256i nz = _mm256_set1_epi32((int)0x80000000u);
+        __m256i b = _mm256_setzero_si256();
+        for (; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_loadu_ps(x + i);
+            l = _mm256_min_ps(l, v);
+            h = _mm256_max_ps(h, v);
+            b = _mm256_or_si256(b, _mm256_castps_si256(_mm256_cmp_ps(_mm256_and_ps(v, amask), fmax, _CMP_NLE_UQ)));
+            b = _mm256_or_si256(b, _mm256_cmpeq_epi32(_mm256_castps_si256(v), nz));
+        }
+        bad = !_mm256_testz_si256(b, b);
+        float t[8];
+        _mm256_storeu_ps(t, l);
+        for (int k = 0; k < 8; ++k) lo = t[k] < lo ? t[k] : lo;
+        _mm256_storeu_ps(t, h);
+        for (int k = 0; k < 8; ++k) hi = t[k] > hi ? t[k] : hi;
+    }
+#endif
+    for (; i < n; ++i) {
+        float v = x[i];
+        bad |= !isfinite(v) || (v == 0.0f && signbit(v));
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    out[0] = lo;
+    out[1] = hi;
+    return bad;
+}
+
+void count_equal2_f32(const float *x, int64_t n, float a, float b, int64_t *out) {
+    int64_t ca = 0, cb = 0;
+    for (int64_t s = 0; s < n; s += 1 << 20) {
+        int64_t e = (n - s > (1 << 20)) ? s + (1 << 20) : n;
+        int32_t u = 0, v = 0;
+        for (int64_t i = s; i < e; ++i) { u += (x[i] == a); v += (x[i] == b); }
+        ca += u;
+        cb += v;
+    }
+    out[0] = ca;
+    out[1] = cb;
+}
+
+/* out = x / q - m in float32 */
+void quot_minus_f32(const float *restrict x, int64_t n, float q, float m, float *restrict out) {
+    for (int64_t i = 0; i < n; ++i) { float t = x[i] / q; out[i] = t - m; }
+}
+
+static void sort_f32_small(float *v, int32_t n) { /* finite, no -0.0; n <= 8192 */
+    uint32_t a[8192], b[8192];
+    uint32_t h[3][2048];
+    memset(h, 0, sizeof(h));
+    for (int32_t i = 0; i < n; ++i) {
+        uint32_t k = f32_to_sortable_u32(v[i]);
+        a[i] = k;
+        h[0][k & 2047u]++; h[1][(k >> 11) & 2047u]++; h[2][k >> 22]++;
+    }
+    uint32_t *s = a, *d = b;
+    for (int q = 0; q < 3; ++q) {
+        uint32_t acc = 0;
+        for (int k = 0; k < 2048; ++k) { uint32_t c = h[q][k]; h[q][k] = acc; acc += c; }
+        for (int32_t i = 0; i < n; ++i) d[h[q][(s[i] >> (11 * q)) & 2047u]++] = s[i];
+        uint32_t *t = s; s = d; d = t;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        uint32_t u = (s[i] & 0x80000000u) ? (s[i] ^ 0x80000000u) : ~s[i];
+        memcpy(&v[i], &u, sizeof(float));
+    }
+}
+
+/* Values y = x (absdev 0) or |x - c| (absdev 1). Writes those in [lo, hi] to out and returns their number;
+ * *n_less = count of y < lo. out needs n + 8 elements and may equal x. */
+static int64_t bracket_f32(const float *x, int64_t n, int absdev, float c, float lo, float hi, float *out, int64_t *n_less) {
+    int64_t m = 0, less = 0, i = 0;
+#ifdef __AVX2__
+    int32_t lut[256][8];
+    for (int q = 0; q < 256; ++q) {
+        int w = 0;
+        for (int k = 0; k < 8; ++k) if ((q >> k) & 1) lut[q][w++] = k;
+        while (w < 8) lut[q][w++] = 0;
+    }
+    const __m256 vl = _mm256_set1_ps(lo), vh = _mm256_set1_ps(hi), vc = _mm256_set1_ps(c);
+    const __m256 amask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        if (absdev) v = _mm256_and_ps(_mm256_sub_ps(v, vc), amask);
+        int lt = _mm256_movemask_ps(_mm256_cmp_ps(v, vl, _CMP_LT_OQ));
+        int in = _mm256_movemask_ps(_mm256_cmp_ps(v, vh, _CMP_LE_OQ)) & ~lt;
+        less += __builtin_popcount((unsigned)lt);
+        _mm256_storeu_ps(out + m, _mm256_permutevar8x32_ps(v, _mm256_loadu_si256((const __m256i *)lut[in])));
+        m += __builtin_popcount((unsigned)in);
+    }
+#endif
+    for (; i < n; ++i) {
+        float v = absdev ? fabsf(x[i] - c) : x[i];
+        int lt = v < lo;
+        less += lt;
+        out[m] = v;
+        m += (!lt && v <= hi);
+    }
+    *n_less = less;
+    return m;
+}
+
+/* np.median of y = x (absdev 0) or |x - c| (absdev 1) for finite float32 x without -0.0.
+ * A sorted sample brackets the middle ranks; one pass keeps the values inside the bracket and counts those below,
+ * which proves whether the wanted ranks are inside. Returns 0, or -1 to let NumPy do it. */
+int median_term_f32(const float *x, int64_t n, int absdev, float c, float *result) {
+    if (n <= 0) return -1;
+    float *buf = (float *)malloc(((size_t)n + 8) * sizeof(float));
+    if (!buf) return -1;
+    int64_t k0 = (n % 2) ? n / 2 : n / 2 - 1, k1 = n / 2; /* wanted ranks among the current values */
+    const float *cur = x;
+    int64_t m = n;
+    int rc = -1;
+    float samp[4096];
+    while (m > 8192) {
+        const int64_t S = 4096;
+        for (int64_t i = 0; i < S; ++i) {
+            float v = cur[(int64_t)(((double)i + 0.5) * (double)m / (double)S)];
+            samp[i] = absdev ? fabsf(v - c) : v;
+        }
+        sort_f32_small(samp, (int32_t)S);
+        double pos = (double)k0 / (double)m * (double)S;
+        int64_t a = (int64_t)pos - 130, b = (int64_t)pos + 132; /* about 4 standard deviations of the sample rank */
+        float lo = a < 0 ? -INFINITY : samp[a], hi = b >= S ? INFINITY : samp[b];
+        int64_t less, kept = bracket_f32(cur, m, absdev, c, lo, hi, buf, &less);
+        if (k0 < less || k1 >= less + kept) goto done; /* sample was misleading */
+        k0 -= less;
+        k1 -= less;
+        if (lo == hi) { buf[0] = lo; m = 1; k0 = k1 = 0; absdev = 0; cur = buf; break; }
+        if (kept > m - m / 4) goto done; /* dominated by a few repeated values */
+        cur = buf;
+        m = kept;
+        absdev = 0;
+    }
+    if (cur == x) {
+        for (int64_t i = 0; i < m; ++i) buf[i] = absdev ? fabsf(x[i] - c) : x[i];
+    }
+    if (m > 1) sort_f32_small(buf, (int32_t)m);
+    if (n % 2) {
+        *result = buf[k1];
+    } else {
+        volatile float s = buf[k0] + buf[k1];
+        volatile float h = s / 2.0f;
+        *result = h;
+    }
+    rc = 0;
+done:
+    free(buf);
+    return rc;
 }

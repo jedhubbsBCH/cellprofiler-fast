@@ -2542,3 +2542,16 @@ def test_group_safe_modules_shard_on_whole_groups_matching_single_stock_run(tmp_
     nuc = pd.read_csv(tmp_path / "out_w3" / "Nuclei.csv")
     parents = sorted(set(int(v) for v in nuc["TrackObjects_ParentImageNumber_10"].dropna()) - {0})
     assert parents == [1, 2, 4, 5, 7, 8]  # global ImageNumbers of each well's sites 1 and 2
+
+
+def test_malloc_env_is_accepted_by_container_glibc_limits() -> None:
+    """glibc ignores an mmap threshold above HEAP_MAX_SIZE / 2 (32 MiB on 64-bit), which silently sends every large
+    NumPy temporary through mmap/munmap. Every launch path must use the shared, accepted value."""
+    from cellprofiler_cuda import runner
+
+    assert int(runner._MALLOC_ENV["MALLOC_MMAP_THRESHOLD_"]) <= 32 * 1024 * 1024
+    env = runner._apptainer_env()
+    for k, v in runner._MALLOC_ENV.items():
+        assert f"{k}={v}" in runner._MALLOC_DOCKER_FLAGS
+        assert env[f"APPTAINERENV_{k}"] == v
+        assert runner._local_cp_env()[k] == v

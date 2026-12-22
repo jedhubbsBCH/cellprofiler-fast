@@ -1282,6 +1282,13 @@ def managed_cuda_rpc_server(
         socket_path.unlink(missing_ok=True)
 
 
+# Keep freed image-sized arrays in the heap instead of returning them to the OS after every NumPy temporary.
+# glibc rejects an mmap threshold above HEAP_MAX_SIZE / 2 = 32 MiB (and setting only the trim threshold would switch
+# off its adaptive threshold, leaving 128 KiB), so 32 MiB is the largest value that works.
+_MALLOC_ENV = {"MALLOC_MMAP_THRESHOLD_": "33554432", "MALLOC_TRIM_THRESHOLD_": "134217728"}
+_MALLOC_DOCKER_FLAGS = [x for k, v in _MALLOC_ENV.items() for x in ("-e", f"{k}={v}")]
+
+
 def _local_cp_env() -> Dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = "/tmp"
@@ -1292,6 +1299,7 @@ def _local_cp_env() -> Dict[str, str]:
     env["NUMEXPR_NUM_THREADS"] = "1"
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONUNBUFFERED"] = "1"
+    env.update(_MALLOC_ENV)
     pkg_parent = str(PKG_DIR.parent.resolve())
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{pkg_parent}:{existing_pp}" if existing_pp else pkg_parent
@@ -1311,8 +1319,7 @@ def _apptainer_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         "NUMEXPR_NUM_THREADS": "1",
         "PYTHONHASHSEED": "0",
         "PYTHONUNBUFFERED": "1",
-        "MALLOC_MMAP_THRESHOLD_": "67108864",
-        "MALLOC_TRIM_THRESHOLD_": "134217728",
+        **_MALLOC_ENV,
     }
     if extra:
         defaults.update(extra)
@@ -2718,7 +2725,7 @@ def run_illumination(
                 "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
                 "-e", "MKL_NUM_THREADS=1", "-e", "NUMEXPR_NUM_THREADS=1",
                 "-e", "PYTHONHASHSEED=0", "-e", "PYTHONUNBUFFERED=1",
-                "-e", "MALLOC_MMAP_THRESHOLD_=67108864", "-e", "MALLOC_TRIM_THRESHOLD_=134217728",
+                *_MALLOC_DOCKER_FLAGS,
                 *mount_flags,
                 "--entrypoint", "/opt/venv/bin/python3",
                 CP_DOCKER_IMAGE,
@@ -3014,7 +3021,7 @@ def run_analysis(
                     "-e", "OMP_NUM_THREADS=1", "-e", "OPENBLAS_NUM_THREADS=1",
                     "-e", "MKL_NUM_THREADS=1", "-e", "NUMEXPR_NUM_THREADS=1",
                     "-e", "PYTHONHASHSEED=0", "-e", "PYTHONUNBUFFERED=1",
-                    "-e", "MALLOC_MMAP_THRESHOLD_=67108864", "-e", "MALLOC_TRIM_THRESHOLD_=134217728",
+                    *_MALLOC_DOCKER_FLAGS,
                     *mount_flags,
                     "--entrypoint", "/opt/venv/bin/python3",
                     CP_DOCKER_IMAGE,

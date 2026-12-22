@@ -202,6 +202,16 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_double, c_vp, ctypes.c_int,
     ]
     lib.correlate1d_sym_2d.restype = ctypes.c_int
+    lib.pairwise_sum_f32.argtypes = [c_vp, ctypes.c_int64, ctypes.c_int, ctypes.c_float]
+    lib.pairwise_sum_f32.restype = ctypes.c_float
+    lib.minmax_f32.argtypes = [c_vp, ctypes.c_int64, c_vp]
+    lib.minmax_f32.restype = ctypes.c_int
+    lib.count_equal2_f32.argtypes = [c_vp, ctypes.c_int64, ctypes.c_float, ctypes.c_float, c_vp]
+    lib.count_equal2_f32.restype = None
+    lib.quot_minus_f32.argtypes = [c_vp, ctypes.c_int64, ctypes.c_float, ctypes.c_float, c_vp]
+    lib.quot_minus_f32.restype = None
+    lib.median_term_f32.argtypes = [c_vp, ctypes.c_int64, ctypes.c_int, ctypes.c_float, c_vp]
+    lib.median_term_f32.restype = ctypes.c_int
     lib.otsu_sorted_runs_f32.argtypes = [c_vp, ctypes.c_int64, c_vp, c_vp, c_vp]
     lib.otsu_sorted_runs_f32.restype = ctypes.c_int64
     lib.otsu_runs_f64.argtypes = [c_vp, c_vp, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, c_vp]
@@ -3457,6 +3467,93 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
 
     miq.MeasureImageQuality.calculate_correlation = fast_calculate_correlation
 
+    class _F32Stats:
+        """NumPy 1.24 statistics of one float32 pixel array (scalars as numpy.float32), each computed once.
+
+        Every method follows the matching NumPy routine's arithmetic: sums are pairwise in float32, _mean divides the
+        sum as float64 and rounds, _var divides a float32 array. `ok` is False for data left to NumPy."""
+
+        def __init__(self, pixels):
+            self.src = pixels
+            self.c = np.ascontiguousarray(pixels)
+            self.n = int(self.c.size)
+            mm = np.zeros(2, np.float32)
+            self.ok = self.n > 0 and lib.minmax_f32(self.c.ctypes.data, self.n, mm.ctypes.data) == 0
+            self.min, self.max = mm[0], mm[1]
+            self._sq, self._med, self._mean = {}, {}, None
+            if self.ok:
+                self.sum = np.float32(lib.pairwise_sum_f32(self.c.ctypes.data, self.n, 0, 0.0))
+
+        def mean(self):
+            if self._mean is None:
+                self._mean = np.float32(self.sum / np.intp(self.n))
+            return self._mean
+
+        def sum_sq_dev(self, center):
+            """numpy.sum((x - center) ** 2)"""
+            k = float(center)
+            if k not in self._sq:
+                self._sq[k] = np.float32(lib.pairwise_sum_f32(self.c.ctypes.data, self.n, 1, k))
+            return self._sq[k]
+
+        def std(self):
+            m = np.full((1, 1), self.sum, np.float32)
+            np.true_divide(m, np.intp(self.n), out=m, casting="unsafe")
+            var = np.float32(self.sum_sq_dev(m[0, 0]) / np.intp(self.n))
+            return np.float32(np.sqrt(var))
+
+        def median(self, center=None):
+            """numpy.median(x), or numpy.median(abs(x - center))"""
+            k = None if center is None else float(center)
+            if k not in self._med:
+                out = np.zeros(1, np.float32)
+                if lib.median_term_f32(self.c.ctypes.data, self.n, int(k is not None), k or 0.0, out.ctypes.data) == 0:
+                    self._med[k] = out[0]
+                else:
+                    self._med[k] = _median(self.c if k is None else np.abs(self.c - center))
+            return self._med[k]
+
+        def count_extremes(self):
+            out = np.zeros(2, np.int64)
+            lib.count_equal2_f32(self.c.ctypes.data, self.n, self.max, self.min, out.ctypes.data)
+            return out[0], out[1]
+
+    def _image_stats(image):
+        """_F32Stats of an unmasked float32 image, kept on the Image object while its pixel array is the same."""
+        px = image.pixel_data
+        if image.has_mask or type(px) is not np.ndarray or px.dtype != np.float32 or not px.flags.c_contiguous or px.size == 0:
+            return None
+        st = getattr(image, "_cp_cuda_f32_stats", None)
+        if st is None or st.src is not px:
+            st = _F32Stats(px)
+            image._cp_cuda_f32_stats = st
+        return st if st.ok else None
+
+    orig_saturation = miq.MeasureImageQuality.calculate_saturation
+
+    def fast_calculate_saturation(self, image_group, workspace):
+        """CellProfiler's calculate_saturation with the extremes and their counts from the shared statistics."""
+        names = list(self.images_to_process(image_group, workspace))
+        stats = [_image_stats(workspace.image_set.get_image(nm, must_be_grayscale=True)) for nm in names]
+        if any(st is None for st in stats):
+            return orig_saturation(self, image_group, workspace)
+        result = []
+        for image_name, st in zip(names, stats):
+            n_max, n_min = st.count_extremes()
+            percent_maximal = 100.0 * float(n_max) / float(st.n)
+            percent_minimal = 100.0 * float(n_min) / float(st.n)
+            for feature, value in ((miq.F_PERCENT_MAXIMAL, percent_maximal), (miq.F_PERCENT_MINIMAL, percent_minimal)):
+                workspace.add_measurement(
+                    "Image", "{}_{}_{}".format(miq.C_IMAGE_QUALITY, feature, image_name), value
+                )
+            result += [
+                ["{} maximal".format(image_name), "{:.1f} %".format(percent_maximal)],
+                ["{} minimal".format(image_name), "{:.1f} %".format(percent_minimal)],
+            ]
+        return result
+
+    miq.MeasureImageQuality.calculate_saturation = fast_calculate_saturation
+
     orig_focus = miq.MeasureImageQuality.calculate_focus_scores
     fix = centrosome.cpmorphology.fixup_scipy_ndimage_result
 
@@ -3479,7 +3576,12 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
 
             # Image-wide focus score: identical for every scale, computed exactly as CellProfiler does
             focus_score = 0
-            if len(pixel_data):
+            st = _image_stats(image)
+            if st is not None:
+                mean_image_value = st.mean()
+                if mean_image_value > 0:
+                    focus_score = st.sum_sq_dev(mean_image_value) / (np.product(pixel_data.shape) * mean_image_value)
+            elif len(pixel_data):
                 mean_image_value = np.mean(pixel_data)
                 squared_normalized_image = (pixel_data - mean_image_value) ** 2
                 if mean_image_value > 0:
@@ -3597,14 +3699,22 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
             _rps_cache[shape] = hit
         return hit
 
-    def fast_rps(img):
+    def fast_rps(img, st=None):
         """centrosome.radial_power_spectrum.rps. Only pixels in the summed radius labels are binned; np.bincount
         adds each label's values in ravel order either way, so the sums are identical."""
         assert img.ndim == 2
         labels, sel, rsel, minlength = _rps_selection(tuple(img.shape))
-        if img.ptp() > 0:
-            img = img / _median(abs(img - img.mean()))  # intensity invariant
-        f = rps_mod.fft2(img - np.mean(img))
+        scale = st.median(st.mean()) if st is not None and st.max > st.min else 0
+        if scale > 0:
+            # (img / scale) - mean(img / scale) without the two intermediate images
+            m = np.float32(np.float32(lib.pairwise_sum_f32(st.c.ctypes.data, st.n, 2, scale)) / np.intp(st.n))
+            centered = np.empty(img.shape, np.float32)
+            lib.quot_minus_f32(st.c.ctypes.data, st.n, scale, m, centered.ctypes.data)
+            f = rps_mod.fft2(centered)
+        else:
+            if img.ptp() > 0:
+                img = img / _median(abs(img - img.mean()))  # intensity invariant
+            f = rps_mod.fft2(img - np.mean(img))
         if len(labels) > 0:
             mag = abs(f.ravel()[sel])
             power = mag ** 2
@@ -3635,8 +3745,9 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
                 else:
                     pixel_data[~image.mask] = 0
 
-            radii, magnitude, power = fast_rps(pixel_data)
-            if sum(magnitude) > 0 and _more_than_one_unique(pixel_data):
+            st = _image_stats(image)
+            radii, magnitude, power = fast_rps(pixel_data, st)
+            if sum(magnitude) > 0 and (st.max != st.min if st is not None else _more_than_one_unique(pixel_data)):
                 valid = magnitude > 0
                 radii = radii[valid].reshape((-1, 1))
                 power = power[valid].reshape((-1, 1))
@@ -3687,6 +3798,15 @@ def _patch_measure_image_quality(lib: ctypes.CDLL) -> None:
             pixel_median = 0
             pixel_min = 0
             pixel_max = 0
+        elif _image_stats(image) is not None:
+            st = _image_stats(image)
+            pixel_sum = st.sum
+            pixel_mean = pixel_sum / float(pixel_count)
+            pixel_std = st.std()
+            pixel_median = st.median()
+            pixel_mad = st.median(pixel_median)
+            pixel_min = st.min
+            pixel_max = st.max
         else:
             pixel_sum = np.sum(pixels)
             pixel_mean = pixel_sum / float(pixel_count)

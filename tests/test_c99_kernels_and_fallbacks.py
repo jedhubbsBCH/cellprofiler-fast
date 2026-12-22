@@ -394,6 +394,8 @@ nw = 0
 for s in range(40):
     h, w = [(64, 64), (97, 131), (300, 300), (16, 400)][s % 4]
     img = rng.integers(0, [2, 4, 16, 65536][s % 4], (h, w)) / 7.0
+    if s % 8 >= 4:  # exact float32 values take the integer-key heap, others the double-key heap
+        img = img.astype(np.float32).astype(np.float64) - (0.25 if s % 3 else 0.0)
     if s % 5 == 0:
         img[:] = 0.5
     markers = np.zeros((h, w), np.int32)
@@ -642,6 +644,37 @@ for s in range(8):
         acc = np.cumsum(rec.ravel().astype(np.float64))[-1] * (1.0 / rec.size)
         assert acc == im_m[step, 0], ("granularity", s, step, acc, im_m[step, 0])
         n += 1
+# --- CSV numbers: same text as snprintf("%.17g")
+lib.format_g17_selftest.restype = ctypes.c_int64
+lib.format_g17_selftest.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+p10 = [float("1e%d" % e) for e in range(-307, 309)]
+for v in (rng.random(200000), 10 ** rng.uniform(-300, 300, 200000), rng.integers(0, 2 ** 63, 200000, dtype=np.uint64).view(np.float64),
+          rng.integers(-(10 ** 7), 10 ** 7, 200000) / 8.0, np.array(p10 + [np.nextafter(x, 0) for x in p10]),
+          np.array([0.0, -0.0, 5e-324, 1.7976931348623157e308, 1e16, 1e17, 1e-4, 1e-5, 1 / 3])):
+    v = v[np.isfinite(v)].copy()
+    assert lib.format_g17_selftest(v.ctypes.data, v.size) == 0
+    n += 1
+# --- MeasureImageQuality statistics vs NumPy (value and type), across NumPy's 8192-element reduction chunks
+import cellprofiler_core.preferences as cpprefs
+cpprefs.set_headless()
+from cellprofiler_cuda.kernels.cp_patch import _patch_measure_image_quality
+_patch_measure_image_quality(lib)
+import cellprofiler.modules.measureimagequality as miq
+cells = lambda f: {k: c.cell_contents for k, c in zip(f.__code__.co_freevars, f.__closure__ or ())}
+Stats = cells(cells(miq.MeasureImageQuality.calculate_saturation)["_image_stats"])["_F32Stats"]
+for sz in [1, 2, 7, 8, 9, 127, 128, 129, 137, 1000, 8191, 8192, 8193, 20000, (300, 257)]:
+    for x in (rng.random(sz), rng.standard_normal(sz), rng.integers(0, 3, sz) * 1.0, np.full(sz, 0.3), np.exp(rng.standard_normal(sz) * 6)):
+        x = x.astype(np.float32)
+        st = Stats(x)
+        assert st.ok
+        med, m = np.median(x), np.mean(x)
+        ref = [np.sum(x), m, np.std(x), np.min(x), np.max(x), med, np.median(np.abs(x - med)), np.sum((x - m) ** 2),
+               np.sum(x == np.max(x)), np.sum(x == np.min(x))]
+        got = [st.sum, st.mean(), st.std(), st.min, st.max, st.median(), st.median(st.median()), st.sum_sq_dev(st.mean()),
+               *st.count_extremes()]
+        assert all(same(np.asarray(a), np.asarray(b)) for a, b in zip(ref, got)), (sz, ref, got)
+        n += 1
+assert not Stats(np.array([1.0, np.nan], np.float32)).ok and not Stats(np.array([1.0, -0.0], np.float32)).ok
 print("FAST_KERNELS_EXACT_OK", n)
 """
     cmd = [

@@ -1,6 +1,6 @@
 # cellprofiler-cuda
 
-Run CellProfiler 4.2.8¹ pipelines about 10× faster than stock CellProfiler on the same computer, or about 12× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
+Run CellProfiler 4.2.8¹ pipelines about 17× faster than stock CellProfiler on the same computer, or about 20× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
 
@@ -118,18 +118,18 @@ Both datasets use the bundled JUMP-style 5-channel analysis pipeline, including 
 
 | | Stock (48 containers) | CPU mode | + GPU |
 |---|---:|---:|---:|
-| Analysis | 207 s | 20.2 s (10.3×) | 17.1 s (12.1×) |
-| Analysis + CSV merge | 217 s | 29.4 s (7.4×) | 26.4 s (8.2×) |
-| Illumination (5 channels) | 42.9 s | 2.8 s (15×) | |
+| Analysis | 201 s | 11.7 s (17.3×) | 10.3 s (19.5×) |
+| Analysis + CSV merge | 203 s | 13.4 s (15.2×) | 12.0 s (16.9×) |
+| Illumination (5 channels) | 42.2 s | 2.6 s (16×) | |
 
 All 4,652 columns pass parity against stock (847 bit-identical, largest absolute difference 2.8 × 10⁻⁵); CPU and GPU mode give identical output.
 
-**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view.** This dataset is not public. Measured at commit `44da541`, before the latest `MeasureImageQuality` speedup, which cut that module from 4.9 to 2.8 s per field of view under full load on the public set:
+**Internal neuronal Cell Painting plate (Opera Phenix), 1,110 fields of view.** This dataset is not public.
 
 | | Stock (48 containers) | CPU mode | + GPU |
 |---|---:|---:|---:|
-| Full pipeline | 2,594 s (43 min) | 286 s (9.1×) | 226 s (11.5×) |
-| Same, `MeasureImageQuality` removed | 1,843 s | 164 s (11.2×) | 110 s (16.8×) |
+| Full pipeline | 2,594 s (43 min) | 135 s (19.2×) | 108 s (24.0×) |
+| Same, `MeasureImageQuality` removed | 1,843 s | 109 s (17.0×) | 82 s (22.4×) |
 
 Most of the gain comes from CPU-side changes and needs no GPU:
 
@@ -137,7 +137,7 @@ Most of the gain comes from CPU-side changes and needs no GPU:
 - in-memory measurement storage, instead of a temporary HDF5 file per image;
 - exact C implementations of the heaviest measurements, including `MeasureImageQuality`.
 
-A GPU adds about 1.25× on the full pipeline and about 1.5× without `MeasureImageQuality`, which still runs on the CPU in both modes. The Ada and Blackwell cards perform the same, because the CPU becomes the limit.
+On the large plate a GPU adds about 1.25× on the full pipeline and about 1.3× without `MeasureImageQuality`, which runs on the CPU in both modes. The CPU is the limit in GPU mode too, so an earlier version ran equally fast on the Ada and Blackwell cards.
 
 To reproduce the public numbers on your own machine (downloads from the Cell Painting Gallery, no credentials needed):
 

@@ -4,9 +4,9 @@
   "n_fovs": 48,
   "disable_image_quality": false,
   "illumination": {
-    "stock_wall_seconds": 42.882,
-    "accel_wall_seconds": 2.824,
-    "speedup_vs_stock": 15.18,
+    "stock_wall_seconds": 42.166,
+    "accel_wall_seconds": 2.581,
+    "speedup_vs_stock": 16.34,
     "max_abs_diff_by_channel": {
       "CPBroadPhenixC1PlaneP1_IllumAGP.npy": 0.0,
       "CPBroadPhenixC1PlaneP1_IllumDNA.npy": 0.0,
@@ -18,13 +18,13 @@
   },
   "speedup_vs_stock_analysis": {
     "stock_cp428": 1.0,
-    "cpu_c99": 9.31,
-    "gpu_cuda_0": 10.64
+    "cpu_c99": 17.26,
+    "gpu_cuda_0": 19.47
   },
   "speedup_vs_stock_total_e2e": {
     "stock_cp428": 1.0,
-    "cpu_c99": 6.78,
-    "gpu_cuda_0": 7.42
+    "cpu_c99": 15.16,
+    "gpu_cuda_0": 16.86
   },
   "runs": {
     "stock_cp428": {
@@ -39,11 +39,11 @@
         1080
       ],
       "staging_mode": "shm",
-      "analysis_wall_seconds": 207.401,
+      "analysis_wall_seconds": 201.081,
       "in_container_pool_wall_seconds": null,
-      "merge_wall_seconds": 9.134,
-      "total_wall_seconds": 216.542,
-      "fov_per_second": 0.231,
+      "merge_wall_seconds": 1.725,
+      "total_wall_seconds": 202.813,
+      "fov_per_second": 0.239,
       "tables": [
         {
           "table": "Cells.csv",
@@ -73,16 +73,16 @@
       "telemetry": {
         "logical_cpu_cores": 48,
         "cpu_busy_pct": {
-          "samples": 144,
-          "mean": 83.44,
-          "p90": 99.96,
+          "samples": 135,
+          "mean": 85.02,
+          "p90": 99.94,
           "max": 99.99
         },
         "loadavg_1m": {
-          "samples": 144,
-          "mean": 36.41,
-          "p90": 43.65,
-          "max": 44.59
+          "samples": 135,
+          "mean": 34.54,
+          "p90": 42.95,
+          "max": 43.47
         }
       }
     },
@@ -98,11 +98,11 @@
         1080
       ],
       "staging_mode": "shm",
-      "analysis_wall_seconds": 22.269,
-      "in_container_pool_wall_seconds": 20.543,
-      "merge_wall_seconds": 9.624,
-      "total_wall_seconds": 31.938,
-      "fov_per_second": 2.155,
+      "analysis_wall_seconds": 11.651,
+      "in_container_pool_wall_seconds": 10.142,
+      "merge_wall_seconds": 1.682,
+      "total_wall_seconds": 13.378,
+      "fov_per_second": 4.12,
       "tables": [
         {
           "table": "Cells.csv",
@@ -132,16 +132,16 @@
       "telemetry": {
         "logical_cpu_cores": 48,
         "cpu_busy_pct": {
-          "samples": 21,
-          "mean": 69.68,
-          "p90": 99.82,
-          "max": 99.86
+          "samples": 8,
+          "mean": 73.2,
+          "p90": 99.89,
+          "max": 99.9
         },
         "loadavg_1m": {
-          "samples": 21,
-          "mean": 30.41,
-          "p90": 32.85,
-          "max": 32.85
+          "samples": 8,
+          "mean": 31.18,
+          "p90": 31.88,
+          "max": 31.88
         }
       }
     },
@@ -157,11 +157,11 @@
         1080
       ],
       "staging_mode": "shm",
-      "analysis_wall_seconds": 19.495,
-      "in_container_pool_wall_seconds": 17.253,
-      "merge_wall_seconds": 9.694,
-      "total_wall_seconds": 29.196,
-      "fov_per_second": 2.462,
+      "analysis_wall_seconds": 10.329,
+      "in_container_pool_wall_seconds": 8.257,
+      "merge_wall_seconds": 1.697,
+      "total_wall_seconds": 12.032,
+      "fov_per_second": 4.647,
       "tables": [
         {
           "table": "Cells.csv",
@@ -205,47 +205,47 @@
           "haralick_image_u8": 240
         },
         "op_seconds": {
-          "illum_bg_gauss_f64": 2.2196,
-          "rwc_ranks_f32": 1.5306,
-          "granularity_full_batch_f32": 5.6633,
-          "edt_2d_colors_f64": 0.9281,
-          "zernike_2d": 1.234,
-          "haralick_image_u8": 0.2966
+          "illum_bg_gauss_f64": 3.6441,
+          "rwc_ranks_f32": 5.0117,
+          "granularity_full_batch_f32": 7.9244,
+          "edt_2d_colors_f64": 2.1514,
+          "zernike_2d": 2.2186,
+          "haralick_image_u8": 0.7831
         },
         "costes_scipy_fallbacks": 0
       },
       "telemetry": {
         "logical_cpu_cores": 48,
         "cpu_busy_pct": {
-          "samples": 18,
-          "mean": 66.3,
-          "p90": 99.23,
-          "max": 99.51
+          "samples": 7,
+          "mean": 66.1,
+          "p90": 94.55,
+          "max": 96.4
         },
         "loadavg_1m": {
-          "samples": 18,
-          "mean": 29.37,
-          "p90": 30.97,
-          "max": 30.97
+          "samples": 7,
+          "mean": 30.08,
+          "p90": 30.58,
+          "max": 30.58
         },
         "gpu_id": "0",
         "gpu_sm_util_pct": {
-          "samples": 18,
-          "mean": 15.89,
-          "p90": 57.0,
-          "max": 80.0
+          "samples": 7,
+          "mean": 16.0,
+          "p90": 46.0,
+          "max": 94.0
         },
         "gpu_vram_used_mib": {
-          "samples": 18,
-          "mean": 3765.22,
-          "p90": 10940.0,
-          "max": 11080.0
+          "samples": 7,
+          "mean": 5007.0,
+          "p90": 10712.0,
+          "max": 11084.0
         },
         "gpu_power_watts": {
-          "samples": 18,
-          "mean": 83.71,
-          "p90": 126.39,
-          "max": 157.22
+          "samples": 7,
+          "mean": 113.88,
+          "p90": 165.52,
+          "max": 210.33
         }
       }
     }
@@ -255,8 +255,8 @@
       "passed": true,
       "abs_tol": 0.0001,
       "rel_tol": 0.0001,
-      "ref_dir": "/tmp/claude-1000/s/782633859611/scratchpad/jump48/runs_48fov/analysis_stock",
-      "test_dir": "/tmp/claude-1000/s/782633859611/scratchpad/jump48/runs_48fov/analysis_cpu_c99",
+      "ref_dir": "runs_48fov/analysis_stock",
+      "test_dir": "runs_48fov/analysis_cpu_c99",
       "total_numeric_columns": 4652,
       "total_exact_zero_ulp_columns": 847,
       "total_failed_columns": 0,
@@ -316,8 +316,8 @@
       "passed": true,
       "abs_tol": 0.0001,
       "rel_tol": 0.0001,
-      "ref_dir": "/tmp/claude-1000/s/782633859611/scratchpad/jump48/runs_48fov/analysis_stock",
-      "test_dir": "/tmp/claude-1000/s/782633859611/scratchpad/jump48/runs_48fov/analysis_gpu_cuda_0",
+      "ref_dir": "runs_48fov/analysis_stock",
+      "test_dir": "runs_48fov/analysis_gpu_cuda_0",
       "total_numeric_columns": 4652,
       "total_exact_zero_ulp_columns": 847,
       "total_failed_columns": 0,
@@ -373,5 +373,6 @@
         }
       ]
     }
-  }
+  },
+  "commit": "8b7e3f6"
 }

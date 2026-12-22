@@ -1,7 +1,7 @@
 {
  "dataset": "5-channel 1080x1080 uint16 Opera Phenix neuronal Cell Painting plate (1,110 FOVs); internal, not public",
  "pipeline": "benchmarks/pipelines/jump_cpg0002_analysis_5ch.cppipe",
- "commit": "44da541",
+ "commit": "8b7e3f6",
  "measured": "2026-12-21",
  "host": "Intel Xeon w7-2495X (24 cores / 48 threads), 503 GB RAM",
  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition (cuda:0, idle before each run)",
@@ -10,23 +10,35 @@
  "analysis_wall_seconds": {
   "full_pipeline": {
    "stock_cp428_48_containers": 2594.019,
-   "cpu_mode": 285.497,
-   "gpu_mode": 226.097,
+   "cpu_mode": 134.852,
+   "gpu_mode": 107.961,
    "speedup_vs_stock": {
-    "cpu_mode": 9.09,
-    "gpu_mode": 11.47
+    "cpu_mode": 19.24,
+    "gpu_mode": 24.03
    },
-   "gpu_vs_cpu_mode": 1.26
+   "gpu_vs_cpu_mode": 1.25,
+   "cpu_busy_pct_mean": {
+    "cpu_mode": 94.58,
+    "gpu_mode": 91.75
+   },
+   "gpu_sm_util_pct_mean": 52.42
   },
   "measure_image_quality_disabled": {
    "stock_cp428_48_containers": 1843.146,
-   "cpu_mode": 164.398,
-   "gpu_mode": 110.022,
+   "cpu_mode": 108.736,
+   "gpu_mode": 82.118,
    "speedup_vs_stock": {
-    "cpu_mode": 11.21,
-    "gpu_mode": 16.75
+    "cpu_mode": 16.95,
+    "gpu_mode": 22.45
    },
-   "gpu_vs_cpu_mode": 1.49
+   "gpu_vs_cpu_mode": 1.32,
+   "cpu_busy_pct_mean": {
+    "cpu_mode": 93.33,
+    "gpu_mode": 88.97
+   },
+   "gpu_sm_util_pct_mean": 52.2
   }
- }
+ },
+ "stock_baseline": "measured 2026-12-21 on the same machine and data; stock runs do not use the accelerated code",
+ "output_check": "96 of the 1,110 FOVs run with main (31197ed) and 8b7e3f6: identical in every non-timing column, CPU and GPU mode"
 }

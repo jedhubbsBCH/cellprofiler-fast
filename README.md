@@ -1,5 +1,7 @@
 # cellprofiler-cuda
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25525681.svg)](https://doi.org/10.5281/zenodo.25525681)
+
 Run CellProfiler 4.2.8¹ pipelines about 17× faster than stock CellProfiler on the same computer, or about 20× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
@@ -219,7 +221,20 @@ The suite runs stock and accelerated CellProfiler side by side on synthetic and 
 
 ## Citing and license
 
-If you use cellprofiler-cuda, please cite CellProfiler¹ and this repository using GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), noting the version used.
+If you use cellprofiler-cuda, please cite CellProfiler¹ and this software via Zenodo DOI (`10.5281/zenodo.25525681` for all versions; `10.5281/zenodo.25525682` for `v0.1.0`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
+
+```bibtex
+@software{hubbs_2026_cellprofiler_cuda,
+  author       = {Hubbs, Jed},
+  title        = {{cellprofiler-cuda: Drop-in C99 and CUDA Accelerator for CellProfiler 4.2.8}},
+  year         = {2026},
+  month        = dec,
+  version      = {v0.1.0},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25525681},
+  url          = {https://doi.org/10.5281/zenodo.25525681}
+}
+```
 
 Released under the [MIT License](LICENSE) (Copyright © 2026 Jed Hubbs). CellProfiler is developed by the Broad Institute under the BSD-3-Clause license¹. The benchmark pipelines in [`benchmarks/pipelines/`](benchmarks/pipelines/) come from the public JUMP-CP `cpg0002-jump-scope` resource²,³.
 

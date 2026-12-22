@@ -9,6 +9,14 @@ authors:
     orcid: "https://orcid.org/0000-0002-3923-3392"
 version: "0.1.0"
 date-released: "2026-12-22"
+doi: "10.5281/zenodo.25525681"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25525681"
+    description: "Zenodo concept DOI (resolves to all versions)"
+  - type: doi
+    value: "10.5281/zenodo.25525682"
+    description: "Zenodo version DOI for v0.1.0"
 license: "MIT"
 repository-code: "https://github.com/jedhubbsBCH/cellprofiler-cuda"
 url: "https://github.com/jedhubbsBCH/cellprofiler-cuda"

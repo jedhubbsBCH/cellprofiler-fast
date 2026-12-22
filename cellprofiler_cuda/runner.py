@@ -1848,6 +1848,37 @@ def _cp_group_measurements(load_data_df: pd.DataFrame, group_tags: Sequence[str]
     return out
 
 
+_MERGE_IO_THREADS = max(1, min(12, (os.cpu_count() or 1) // 4))
+
+
+def _write_csv_parallel(pa_tbl: "pa.Table", out_csv: Path, min_rows_per_chunk: int = 1024) -> None:
+    """`pyarrow.csv.write_csv(pa_tbl, out_csv)`, with row slices encoded on threads and written in order.
+
+    Each row is formatted on its own and only the first slice carries the header, so the file is
+    byte-identical to a single write_csv call."""
+    n_rows = int(pa_tbl.num_rows)
+    n_chunks = min(_MERGE_IO_THREADS, n_rows // max(1, min_rows_per_chunk))
+    if n_chunks <= 1:
+        pacsv.write_csv(pa_tbl, str(out_csv))
+        return
+    bounds = [n_rows * i // n_chunks for i in range(n_chunks + 1)]
+
+    def _encode(i: int) -> "pa.Buffer":
+        sink = pa.BufferOutputStream()
+        pacsv.write_csv(
+            pa_tbl.slice(bounds[i], bounds[i + 1] - bounds[i]),
+            sink,
+            write_options=pacsv.WriteOptions(include_header=(i == 0)),
+        )
+        return sink.getvalue()
+
+    with cf.ThreadPoolExecutor(max_workers=n_chunks) as tpool:
+        parts = list(tpool.map(_encode, range(n_chunks)))
+    with open(out_csv, "wb") as fh:
+        for part in parts:
+            fh.write(memoryview(part))
+
+
 def _merge_single_table_worker(
     args: Tuple[
         str,
@@ -1874,12 +1905,27 @@ def _merge_single_table_worker(
     csv_conv = pacsv.ConvertOptions(
         column_types={c: pa.string() for c in string_meta_cols}
     )
+    present = [
+        (shard_csv_s, local_to_global)
+        for shard_csv_s, local_to_global in shard_entries
+        if Path(shard_csv_s).is_file() and Path(shard_csv_s).stat().st_size > 0
+    ]
+    # pyarrow parses outside the GIL: read the shard files concurrently, then process them in shard order.
+    n_read_threads = max(1, min(len(present), _MERGE_IO_THREADS))
+    # One single-threaded parse per file on our own threads: many small files parse far faster this way than
+    # through pyarrow's shared pool. Block size (and so per-block type inference) is pyarrow's default.
+    read_opts = pacsv.ReadOptions(use_threads=n_read_threads <= 1)
+
+    def _read(entry: Tuple[str, Dict[int, int]]) -> pd.DataFrame:
+        return pacsv.read_csv(entry[0], read_options=read_opts, convert_options=csv_conv).to_pandas()
+
+    if n_read_threads > 1:
+        with cf.ThreadPoolExecutor(max_workers=n_read_threads) as tpool:
+            read_dfs = list(tpool.map(_read, present))
+    else:
+        read_dfs = [_read(e) for e in present]
     dfs: List[pd.DataFrame] = []
-    for shard_csv_s, local_to_global in shard_entries:
-        p = Path(shard_csv_s)
-        if not p.is_file() or p.stat().st_size == 0:
-            continue
-        df = pacsv.read_csv(str(p), convert_options=csv_conv).to_pandas()
+    for (shard_csv_s, local_to_global), df in zip(present, read_dfs):
         if df.empty:
             dfs.append(df)
             continue
@@ -1936,7 +1982,7 @@ def _merge_single_table_worker(
 
     out_csv = out_dir / table_name
     pa_tbl = pa.Table.from_pandas(merged, preserve_index=False)
-    pacsv.write_csv(pa_tbl, str(out_csv))
+    _write_csv_parallel(pa_tbl, out_csv)
     if write_parquet:
         pq.write_table(pa_tbl, str(out_dir / (Path(table_name).stem + ".parquet")), compression="zstd")
     return {"table": table_name, "rows": int(len(merged)), "columns": int(len(merged.columns))}

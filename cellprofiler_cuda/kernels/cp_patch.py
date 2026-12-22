@@ -193,8 +193,12 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
     lib.miq_grid_stats_multi_f32.restype = ctypes.c_int
     lib.median_f32_exact.argtypes = [c_vp, ctypes.c_int64, c_vp]
     lib.median_f32_exact.restype = ctypes.c_int
-    lib.watershed_raveled_exact.argtypes = [c_vp, c_vp, ctypes.c_int64, c_vp, ctypes.c_int64, c_vp, c_vp]
+    lib.watershed_raveled_exact.argtypes = [c_vp, c_vp, ctypes.c_int64, c_vp, ctypes.c_int64, c_vp, c_vp, ctypes.c_int64]
     lib.watershed_raveled_exact.restype = ctypes.c_int
+    lib.otsu_sorted_runs_f32.argtypes = [c_vp, ctypes.c_int64, c_vp, c_vp, c_vp]
+    lib.otsu_sorted_runs_f32.restype = ctypes.c_int64
+    lib.otsu_runs_f64.argtypes = [c_vp, c_vp, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, c_vp]
+    lib.otsu_runs_f64.restype = ctypes.c_int
     for _nm in ("label_com_2d_i32", "label_com_2d_i64"):
         getattr(lib, _nm).argtypes = [c_vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, c_vp, c_vp, c_vp]
         getattr(lib, _nm).restype = ctypes.c_int
@@ -3763,7 +3767,7 @@ def _patch_object_relations(lib: ctypes.CDLL) -> None:
     def fast_histogram_from_labels(parent_labels, child_labels):
         if parent_labels.ndim != 2 or child_labels.ndim != 2 or not (
             np.issubdtype(parent_labels.dtype, np.integer) and np.issubdtype(child_labels.dtype, np.integer)
-        ):
+        ) or np.uint64 in (parent_labels.dtype, child_labels.dtype):
             return orig_hist_labels(parent_labels, child_labels)
         parent_count = np.max(parent_labels)
         child_count = np.max(child_labels)
@@ -3779,9 +3783,16 @@ def _patch_object_relations(lib: ctypes.CDLL) -> None:
 
     def _label_sums(labels):
         """(count, sum_i, sum_j) per label value 0..max, or None to use SciPy."""
-        if labels.ndim != 2 or labels.size == 0 or labels.dtype not in (np.int32, np.int64):
+        if labels.ndim != 2 or labels.size == 0 or labels.dtype.kind not in "iu":
             return None
-        lab = np.ascontiguousarray(labels)
+        if labels.dtype in (np.int32, np.int64):
+            lab = np.ascontiguousarray(labels)
+        elif labels.dtype.itemsize < 4 or (labels.dtype == np.uint32 and int(labels.max()) < 2 ** 31):
+            lab = labels.astype(np.int32)
+        elif labels.dtype.kind == "u" and int(labels.max()) >= 2 ** 63:
+            return None
+        else:
+            lab = labels.astype(np.int64)
         nlab = int(lab.max()) + 1
         if nlab > 4 * lab.size + 1024:
             return None
@@ -3846,6 +3857,65 @@ def _patch_object_relations(lib: ctypes.CDLL) -> None:
             m.add_object_location_measurements = fast_add_object_location_measurements
 
 
+def _patch_centrosome_otsu(lib: ctypes.CDLL) -> None:
+    """Exact replacement for centrosome.threshold.get_otsu_threshold (weighted variance).
+
+    Stock sorts every pixel after log-transforming it. Here the float32 pixels are radix-sorted and
+    collapsed into runs of equal values first; centrosome's own log_transform runs on the distinct
+    values (it is elementwise apart from min/max, so this gives the same numbers), and the C kernel
+    replays otsu/otsu3 (running variance, cumulative sums, score grid, first argmin) over the runs
+    in the same order and precision. If the transformed values are not non-decreasing, or anything
+    is not finite, the stock function runs instead.
+    """
+    try:
+        import centrosome.threshold as cth
+    except Exception:
+        return
+    orig = cth.get_otsu_threshold
+    if getattr(orig, "_cp_cuda_exact", False):
+        return
+    bufs: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+
+    def fast_get_otsu_threshold(
+        image, mask=None, two_class_otsu=True, use_weighted_variance=True, assign_middle_to_foreground=True
+    ):
+        if use_weighted_variance and isinstance(image, np.ndarray) and image.dtype == np.float32:
+            data = image[mask] if mask is not None else image.ravel()
+            data = np.ascontiguousarray(data, dtype=np.float32)
+            n_in = int(data.size)
+            b = bufs.get(n_in)
+            if b is None:
+                if len(bufs) >= 4:
+                    bufs.clear()
+                b = (np.empty(max(n_in, 1), np.float32), np.empty(max(n_in, 1), np.int64))
+                bufs[n_in] = b
+            uniq, counts = b
+            nu = ctypes.c_int64(0)
+            n = int(lib.otsu_sorted_runs_f32(data.ctypes.data, n_in, uniq.ctypes.data, counts.ctypes.data,
+                                             ctypes.byref(nu)))
+            if n == 0:
+                return 1
+            if n >= 2:
+                k = int(nu.value)
+                y, d = cth.log_transform(uniq[:k].copy())
+                y = np.ascontiguousarray(y, dtype=np.float64)
+                out = np.zeros(2, np.float64)
+                if lib.otsu_runs_f64(y.ctypes.data, counts.ctypes.data, k, n, 0 if two_class_otsu else 1,
+                                     out.ctypes.data) == 0:
+                    if two_class_otsu or assign_middle_to_foreground:
+                        threshold = out[0]
+                    else:
+                        threshold = out[1]
+                    return cth.inverse_log_transform(threshold, d)
+        return orig(image, mask, two_class_otsu=two_class_otsu, use_weighted_variance=use_weighted_variance,
+                    assign_middle_to_foreground=assign_middle_to_foreground)
+
+    fast_get_otsu_threshold.args = orig.args
+    fast_get_otsu_threshold._cp_cuda_exact = True
+    fast_get_otsu_threshold._cp_cuda_orig = orig
+    cth.get_otsu_threshold = fast_get_otsu_threshold
+
+
 def _patch_skimage_watershed(lib: ctypes.CDLL) -> None:
     """Replace scikit-image 0.18's Cython watershed_raveled with an exact C replica (same binary heap and
     (value, age) ordering, so identical labels including ties between equal-valued markers). Only the plain
@@ -3873,7 +3943,7 @@ def _patch_skimage_watershed(lib: ctypes.CDLL) -> None:
         st = np.ascontiguousarray(structure, dtype=np.int64)
         mk = np.ascontiguousarray(mask, dtype=np.bool_).view(np.uint8)
         if lib.watershed_raveled_exact(im.ctypes.data, ml.ctypes.data, int(ml.size), st.ctypes.data, int(st.size),
-                                       mk.ctypes.data, out.ctypes.data) != 0:
+                                       mk.ctypes.data, out.ctypes.data, int(im.size)) != 0:
             raise MemoryError("watershed heap allocation failed")
 
     wsmod._watershed_cy = types.SimpleNamespace(watershed_raveled=watershed_raveled, _cp_cuda_exact=True)
@@ -3911,5 +3981,6 @@ def apply_cp_accel_patches(
     _patch_measure_image_quality(lib)
     _patch_object_relations(lib)
     _patch_skimage_watershed(lib)
+    _patch_centrosome_otsu(lib)
     _PATCHED = True
     return lib

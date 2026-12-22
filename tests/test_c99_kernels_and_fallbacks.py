@@ -351,21 +351,37 @@ for s in range(15):
     cases.append((par, chi))
 cases.append((np.ones((50, 50), np.int32), blobs(50, 50, 0.5, np.int32, 7)))
 cases.append((blobs(100, 120, 0.52, np.uint16, 9), blobs(100, 120, 0.5, np.uint16, 10)))
+for i, dt in enumerate((np.int16, np.int8, np.uint8, np.uint32, np.uint64)):
+    cases.append((blobs(160, 150, 0.53, dt, 20 + i), blobs(160, 150, 0.5, dt, 30 + i)))
+
+def call(f, *a):
+    try:
+        return f(*a)
+    except Exception as e:  # stock raises on some label dtypes (uint64): the fast path must raise the same
+        return e
+
+def same_or_same_error(a, b):
+    if isinstance(a, Exception) or isinstance(b, Exception):
+        return type(a) is type(b)
+    return same(a, b)
+
 for par, chi in cases:
     po, co = cpo.Objects(), cpo.Objects()
     po.segmented = par
     co.segmented = chi
     for k, args in (("h_ijv", (po.ijv, co.ijv)), ("h_lab", (par, chi)), ("h_lab", (par, chi[:-2, 1:]))):
-        assert same(O[k](*args), F[k](*args)), (k, par.shape, par.dtype)
+        assert same_or_same_error(call(O[k], *args), call(F[k], *args)), (k, par.shape, par.dtype)
         n += 1
     for obj in (po, co):
         if obj.segmented.max():
-            assert same(O["com"](obj), F["com"](obj)), ("com", par.shape)
+            assert same_or_same_error(call(O["com"], obj), call(F["com"], obj)), ("com", par.shape, par.dtype)
             n += 1
     for oc in (None, int(par.max()), int(par.max()) + 3):
         m1, m2 = Measurements(), Measurements()
-        O["loc"](m1, "X", par, oc)
-        F["loc"](m2, "X", par, oc)
+        e1, e2 = call(O["loc"], m1, "X", par, oc), call(F["loc"], m2, "X", par, oc)
+        if isinstance(e1, Exception) or isinstance(e2, Exception):
+            assert type(e1) is type(e2), ("loc", par.dtype, e1, e2)
+            continue
         f1, f2 = sorted(m1.get_feature_names("X")), sorted(m2.get_feature_names("X"))
         assert f1 == f2 and all(same(m1.get_measurement("X", f, 1), m2.get_measurement("X", f, 1)) for f in f1)
         n += 1
@@ -393,6 +409,28 @@ for s in range(40):
         r2 = wsmod.watershed(img, markers, connectivity=conn, mask=mask if s % 2 else None)
         assert r1.dtype == r2.dtype and np.array_equal(r1, r2), (s, conn)
         nw += 1
+# the 32-byte heap (images of 2**31 pixels or more) must match the 16-byte one
+import ctypes
+for s in range(12):
+    h, w = 120, 90
+    im = (rng.integers(0, [2, 4, 65536][s % 3], (h, w)) / 7.0).ravel()
+    mk = np.ones(h * w, np.uint8)
+    mk[:w] = mk[-w:] = 0
+    mk[::w] = mk[w - 1 :: w] = 0
+    lab0 = np.zeros(h * w, np.int32)
+    locs = np.flatnonzero(mk)[rng.integers(0, int(mk.sum()), 60)]
+    locs = np.unique(locs)
+    lab0[locs] = rng.integers(1, 9, locs.size)
+    locs = locs.astype(np.int64)
+    st = np.array([-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1], np.int64)
+    outs = []
+    for npix in (h * w, 0):
+        out = lab0.copy()
+        assert lib.watershed_raveled_exact(im.ctypes.data, locs.ctypes.data, locs.size, st.ctypes.data, st.size,
+                                           mk.ctypes.data, out.ctypes.data, npix) == 0
+        outs.append(out)
+    assert np.array_equal(outs[0], outs[1]), s
+    nw += 1
 print("OBJ_WS_EXACT_OK", n, "object cases,", nw, "watershed cases")
 """
     cmd = [
@@ -409,3 +447,68 @@ print("OBJ_WS_EXACT_OK", n, "object cases,", nw, "watershed cases")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OBJ_WS_EXACT_OK" in proc.stdout
+
+
+def test_centrosome_otsu_exact_in_container() -> None:
+    """centrosome.threshold.get_otsu_threshold (MeasureImageQuality thresholds): the radix-sort + run-length C path
+    must return the same value and type as stock for two- and three-class Otsu, with and without masks, on
+    quantized and continuous images, tiny inputs, -0.0/NaN/Inf, and constant images."""
+    so_path = ensure_cp_accel_so()
+    assert so_path.is_file() and c99_source_hash() in so_path.name
+    script = r"""
+import numpy as np, warnings
+warnings.simplefilter("ignore")
+import centrosome.threshold as cth
+orig = cth.get_otsu_threshold
+from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_centrosome_otsu
+_patch_centrosome_otsu(load_cp_kernels())
+fast = cth.get_otsu_threshold
+assert fast is not orig and fast.args == orig.args
+
+def run(f, *a, **k):
+    try:
+        r = f(*a, **k)
+        return ("ok", type(r).__name__, np.asarray(r).dtype.str, np.asarray(r).tobytes())
+    except Exception as e:
+        return ("err", type(e).__name__)
+
+rng = np.random.default_rng(1)
+imgs = []
+for s in range(6):
+    raw = (rng.integers(0, 4096, (300, 280)) + (np.arange(280) * 7)).astype(np.float32) / 65535
+    imgs.append(raw)
+    imgs.append(raw / (0.5 + rng.random((1, 280))).astype(np.float32))
+for size in [2, 3, 5, 128, 129, 255, 256, 257, 513, 4097, 40001]:
+    imgs += [rng.random(size).astype(np.float32), (rng.integers(0, 4, size) / 3).astype(np.float32),
+             rng.standard_normal(size).astype(np.float32), np.full(size, 0.3, np.float32),
+             np.full(size, 2.5, np.float32), np.zeros(size, np.float32), (rng.random(size) * 1e4).astype(np.float32)]
+    a = rng.random(size).astype(np.float32); a[::3] = -0.0; imgs.append(a)
+    a = rng.random(size).astype(np.float32); a[::5] = np.nan; imgs.append(a)
+    a = rng.random(size).astype(np.float32); a[size // 2] = np.inf; imgs.append(a)
+imgs += [np.zeros(0, np.float32), np.array([-1.0], np.float32), np.array([0.5], np.float32),
+         rng.random((40, 40))]
+n = 0
+for im in imgs:
+    for mask in ([None, rng.random(im.shape) > 0.3] if im.ndim == 2 else [None]):
+        for kw in (dict(two_class_otsu=True), dict(two_class_otsu=False, assign_middle_to_foreground=True),
+                   dict(two_class_otsu=False, assign_middle_to_foreground=False),
+                   dict(two_class_otsu=True, use_weighted_variance=False)):
+            a, b = run(orig, im, mask, **kw), run(fast, im, mask, **kw)
+            assert a == b, (im.shape, im.dtype, kw, a, b)
+            n += 1
+print("OTSU_EXACT_OK", n)
+"""
+    cmd = [
+        "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
+        "-e", "HOME=/tmp",
+        "-e", "MPLCONFIGDIR=/tmp/mpl",
+        "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
+        "-e", "PYTHONHASHSEED=0",
+        "-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro",
+        "--entrypoint", "/opt/venv/bin/python3",
+        CP_DOCKER_IMAGE,
+        "-c", script,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OTSU_EXACT_OK" in proc.stdout

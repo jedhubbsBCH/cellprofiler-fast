@@ -4823,10 +4823,111 @@ static void ws_pop(ws_heap *h, ws_item *dest) {
     d[i] = last;
 }
 
-int watershed_raveled_exact(
+/* 16-byte item for images with fewer than 2^32 pixels: key = age << 32 | index. Comparisons use only
+ * (value, age), exactly as above, so every push/pop moves the same items to the same positions. */
+typedef struct {
+    double value;
+    uint64_t key;
+} ws16_item;
+
+static inline int ws16_smaller(const ws16_item *a, const ws16_item *b) {
+    if (a->value != b->value) return a->value < b->value;
+    return (a->key >> 32) < (b->key >> 32);
+}
+
+typedef struct {
+    ws16_item *data;
+    int64_t items, space;
+} ws16_heap;
+
+static int ws16_push(ws16_heap *h, ws16_item e) {
+    if (h->items == h->space) {
+        int64_t ns = h->space * 2;
+        ws16_item *nd = (ws16_item *)realloc(h->data, (size_t)ns * sizeof(ws16_item));
+        if (!nd) return -1;
+        h->data = nd;
+        h->space = ns;
+    }
+    int64_t child = h->items++;
+    ws16_item *d = h->data;
+    while (child > 0) {
+        int64_t parent = (child + 1) / 2 - 1;
+        if (ws16_smaller(&e, &d[parent])) {
+            d[child] = d[parent];
+            child = parent;
+        } else {
+            break;
+        }
+    }
+    d[child] = e;
+    return 0;
+}
+
+static ws16_item ws16_pop(ws16_heap *h) {
+    ws16_item *d = h->data;
+    ws16_item top = d[0];
+    h->items -= 1;
+    if (h->items == 0) return top;
+    const ws16_item last = d[h->items];
+    const int64_t n = h->items;
+    int64_t i = 0;
+    for (;;) {
+        int64_t l = 2 * i + 1, r = 2 * i + 2;
+        if (l >= n) break;
+        const ws16_item *smallest = &last;
+        int64_t si = i;
+        if (ws16_smaller(&d[l], smallest)) { smallest = &d[l]; si = l; }
+        if (r < n && ws16_smaller(&d[r], smallest)) { smallest = &d[r]; si = r; }
+        if (si == i) break;
+        d[i] = d[si];
+        i = si;
+    }
+    d[i] = last;
+    return top;
+}
+
+static int watershed_raveled_exact16(
     const double *image, const int64_t *marker_locations, int64_t n_markers,
     const int64_t *structure, int64_t nneighbors, const uint8_t *mask, int32_t *output
 ) {
+    ws16_heap h;
+    h.space = 1000;
+    h.items = 0;
+    h.data = (ws16_item *)malloc((size_t)h.space * sizeof(ws16_item));
+    if (!h.data) return -1;
+    ws16_item e;
+    for (int64_t k = 0; k < n_markers; ++k) {
+        uint64_t index = (uint64_t)marker_locations[k];
+        e.value = image[index];
+        e.key = index;
+        if (ws16_push(&h, e) != 0) { free(h.data); return -1; }
+    }
+    uint64_t age = 1;
+    while (h.items > 0) {
+        ws16_item top = ws16_pop(&h);
+        int64_t cidx = (int64_t)(top.key & 0xffffffffu);
+        int32_t lab = output[cidx];
+        for (int64_t k = 0; k < nneighbors; ++k) {
+            int64_t nidx = structure[k] + cidx;
+            if (!mask[nidx]) continue;
+            if (output[nidx]) continue;
+            age += 1;
+            output[nidx] = lab;
+            e.value = image[nidx];
+            e.key = (age << 32) | (uint64_t)nidx;
+            if (ws16_push(&h, e) != 0) { free(h.data); return -1; }
+        }
+    }
+    free(h.data);
+    return 0;
+}
+
+int watershed_raveled_exact(
+    const double *image, const int64_t *marker_locations, int64_t n_markers,
+    const int64_t *structure, int64_t nneighbors, const uint8_t *mask, int32_t *output, int64_t npix
+) {
+    if (npix > 0 && npix < ((int64_t)1 << 31) && n_markers < ((int64_t)1 << 31))
+        return watershed_raveled_exact16(image, marker_locations, n_markers, structure, nneighbors, mask, output);
     ws_heap h;
     h.space = 1000;
     h.items = 0;
@@ -4859,4 +4960,208 @@ int watershed_raveled_exact(
     }
     free(h.data);
     return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * 15. centrosome.threshold.get_otsu_threshold (weighted variance, two- and three-class),
+ *     replicated exactly. The caller keeps NumPy's own log_transform/inverse_log_transform;
+ *     these kernels only replace the sort and centrosome.otsu.otsu/otsu3 arithmetic.
+ * -------------------------------------------------------------------------- */
+
+/* Keep the values >= 0 (NaN dropped; -0.0 stored as +0.0, which log_transform clamps to the
+ * same noise floor), sort them with an LSD radix sort on their bit patterns and collapse equal
+ * values into runs. Returns the number of kept values, or -1 for +Inf or allocation failure. */
+int64_t otsu_sorted_runs_f32(const float *in, int64_t n, float *uniq, int64_t *counts, int64_t *n_uniq) {
+    *n_uniq = 0;
+    if (n <= 0) return 0;
+    uint32_t *a = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    uint32_t *b = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!a || !b) { free(a); free(b); return -1; }
+    int64_t m = 0;
+    static const int shift[3] = {0, 11, 22};
+    int64_t hist[3][2048];
+    memset(hist, 0, sizeof(hist));
+    for (int64_t k = 0; k < n; ++k) {
+        float v = in[k];
+        if (v >= 0.0f) {
+            uint32_t u;
+            memcpy(&u, &v, 4);
+            u &= 0x7fffffffu;
+            if (u >= 0x7f800000u) { free(a); free(b); return -1; }
+            a[m++] = u;
+            hist[0][u & 2047u]++;
+            hist[1][(u >> 11) & 2047u]++;
+            hist[2][u >> 22]++;
+        }
+    }
+    uint32_t *src = a, *dst = b;
+    for (int p = 0; p < 3; ++p) {
+        int64_t *h = hist[p];
+        int skip = 0;
+        for (int d = 0; d < 2048; ++d) {
+            if (h[d] == m) { skip = 1; break; }
+            if (h[d]) break;
+        }
+        if (skip) continue;
+        int64_t off = 0;
+        for (int d = 0; d < 2048; ++d) { int64_t c = h[d]; h[d] = off; off += c; }
+        int s = shift[p];
+        for (int64_t k = 0; k < m; ++k) {
+            uint32_t u = src[k];
+            dst[h[(u >> s) & 2047u]++] = u;
+        }
+        uint32_t *t = src; src = dst; dst = t;
+    }
+    int64_t nu = 0;
+    for (int64_t k = 0; k < m;) {
+        uint32_t u = src[k];
+        int64_t j = k + 1;
+        while (j < m && src[j] == u) ++j;
+        float f;
+        memcpy(&f, &u, 4);
+        uniq[nu] = f;
+        counts[nu] = j - k;
+        ++nu;
+        k = j;
+    }
+    *n_uniq = nu;
+    free(a);
+    free(b);
+    return m;
+}
+
+/* centrosome.otsu.running_variance over the run-length expanded sequence, sampled.
+ * Forward (reverse == 0): var[i] for i = first, first + step, ... (i < n).
+ * Reverse (reverse == 1): running_variance(flipud(x))[i] at those i.
+ * Also fills cs/cs2 (cumsum of x and x**2 at the sampled i) and xs (x at the sampled i)
+ * when non-NULL. */
+static void otsu_running_var_sampled(const double *y, const int64_t *cnt, int64_t k, int64_t n, int reverse,
+                                     int64_t first, int64_t step, double *var_out, double *cs_out,
+                                     double *cs2_out, double *xs_out) {
+    int64_t i = 0, next = first, a = 0;
+    double cs = 0.0, cs2 = 0.0, mprev = 0.0, s = 0.0;
+    for (int64_t rr = 0; rr < k; ++rr) {
+        int64_t r = reverse ? (k - 1 - rr) : rr;
+        double x = y[r];
+        double x2 = x * x;
+        for (int64_t c = cnt[r]; c > 0; --c, ++i) {
+            if (i == 0) {
+                cs = x;
+                cs2 = x2;
+                mprev = cs / 1.0;
+            } else {
+                cs = cs + x;
+                cs2 = cs2 + x2;
+                double mi = cs / (double)(i + 1);
+                double prod = (x - mprev) * (x - mi);
+                s = (i == 1) ? prod : s + prod;
+                mprev = mi;
+            }
+            if (i == next) {
+                var_out[a] = (i == 0) ? 0.0 : s / (double)i;
+                if (cs_out) cs_out[a] = cs;
+                if (cs2_out) cs2_out[a] = cs2;
+                if (xs_out) xs_out[a] = x;
+                ++a;
+                next += step;
+            }
+        }
+    }
+}
+
+/* y: stretched log values of the sorted runs (must be non-decreasing), cnt: run lengths, n: total.
+ * three_class == 0: centrosome.otsu.otsu(bins=256) -> out[0].
+ * three_class == 1: centrosome.otsu.otsu3(bins=128) -> out[0], out[1].
+ * Returns 0, or 1 when the caller must fall back to the stock code. */
+int otsu_runs_f64(const double *y, const int64_t *cnt, int64_t k, int64_t n, int three_class, double *out) {
+    if (k < 1 || n < 2) return 1;
+    if (!(y[0] == y[0])) return 1;
+    for (int64_t r = 1; r < k; ++r)
+        if (!(y[r] >= y[r - 1])) return 1;
+    if (!three_class) {
+        int64_t bins = 256;
+        if (bins > n) bins = n;
+        int64_t step = n / bins;
+        int64_t L = (n - 1 + step - 1) / step;
+        double *buf = (double *)malloc((size_t)(3 * L + 3) * sizeof(double));
+        if (!buf) return 1;
+        double *var = buf, *rv = buf + L + 1, *th = buf + 2 * L + 2;
+        /* var at 0, step, ...; thresholds = data[1::step] */
+        otsu_running_var_sampled(y, cnt, k, n, 0, 0, step, var, NULL, NULL, NULL);
+        {
+            int64_t pos = 0, next = 1, a = 0;
+            for (int64_t r = 0; r < k && a < L; ++r) {
+                int64_t end = pos + cnt[r];
+                while (next < end && a < L) { th[a++] = y[r]; next += step; }
+                pos = end;
+            }
+        }
+        /* rvar[q] = running_variance(flip)[n-1-q] for q = 1 + a*step; reverse index i = n-2-a*step */
+        int64_t qlast = 1 + (L - 1) * step;
+        int64_t ifirst = n - 1 - qlast;
+        otsu_running_var_sampled(y, cnt, k, n, 1, ifirst, step, rv, NULL, NULL, NULL);
+        double best = 0.0;
+        int64_t bi = -1;
+        int has_nan = 0;
+        for (int64_t a = 0; a < L; ++a) {
+            double lo = var[a] * (double)(a * step);
+            double hi = rv[L - 1 - a] * (double)(n - (1 + a * step));
+            double sc = lo + hi;
+            if (sc != sc) { has_nan = 1; break; }
+            if (bi < 0 || sc < best) { best = sc; bi = a; }
+        }
+        double t;
+        if (has_nan) {
+            t = th[0];
+        } else {
+            int64_t il = bi == 0 ? 0 : bi - 1;
+            int64_t ih = bi == L - 1 ? L - 1 : bi + 1;
+            t = (th[il] + th[ih]) / 2.0;
+        }
+        out[0] = t;
+        free(buf);
+        return 0;
+    } else {
+        int64_t bins = 128;
+        if (bins > n) bins = n;
+        int64_t bl = n / bins;
+        int64_t L = (n - 1) / bl + 1;
+        double *buf = (double *)malloc((size_t)(7 * L) * sizeof(double));
+        if (!buf) return 1;
+        double *var = buf, *rv = buf + L, *cs = buf + 2 * L, *cs2 = buf + 3 * L, *th = buf + 4 * L;
+        double *slo = buf + 5 * L, *shi = buf + 6 * L;
+        otsu_running_var_sampled(y, cnt, k, n, 0, 0, bl, var, cs, cs2, th);
+        int64_t ifirst = n - 1 - (L - 1) * bl;
+        otsu_running_var_sampled(y, cnt, k, n, 1, ifirst, bl, rv, NULL, NULL, NULL);
+        for (int64_t a = 0; a < L; ++a) {
+            int64_t p = a * bl;
+            slo[a] = var[a] * (double)p;
+            shi[a] = rv[L - 1 - a] * (double)(n - p);
+        }
+        double best = 0.0;
+        int64_t ba = -1, bb = -1;
+        for (int64_t a = 0; a < L; ++a) {
+            int64_t pa = a * bl;
+            double lo = slo[(pa * bins) / n];
+            for (int64_t b = 0; b < L; ++b) {
+                int64_t pb = b * bl;
+                double sm;
+                if (a >= b) {
+                    sm = INFINITY;
+                } else {
+                    double diff = (double)(pb - pa);
+                    double mean = (cs[b] - cs[a]) / diff;
+                    double mean2 = (cs2[b] - cs2[a]) / diff;
+                    sm = diff * (mean2 - mean * mean);
+                }
+                double sc = (lo + sm) + shi[(pb * bins) / n];
+                if (sc != sc) { free(buf); return 1; }
+                if (ba < 0 || sc < best) { best = sc; ba = a; bb = b; }
+            }
+        }
+        out[0] = th[ba];
+        out[1] = th[bb];
+        free(buf);
+        return 0;
+    }
 }

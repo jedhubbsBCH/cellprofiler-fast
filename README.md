@@ -1,5 +1,6 @@
 # cellprofiler-fast
 
+[![PyPI](https://img.shields.io/pypi/v/cellprofiler-fast)](https://pypi.org/project/cellprofiler-fast/)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25525681.svg)](https://doi.org/10.5281/zenodo.25525681)
 
 Run CellProfiler 4.2.8¹ pipelines about 17× faster than stock CellProfiler on the same computer, or about 20× with an NVIDIA GPU (full Cell Painting pipeline, see [Speed](#speed)). The pipeline runs inside the official `cellprofiler/cellprofiler:4.2.8` container. It finds the same cells and objects as stock CellProfiler, and every measurement agrees to within 1 part in 100,000 (details under [Do I get the same results?](#do-i-get-the-same-results-as-stock-cellprofiler)).
@@ -38,8 +39,8 @@ Requirements:
 - **Optional:** an NVIDIA GPU and driver. The CUDA kernels ship inside the package, so no CUDA Toolkit is needed. Without a GPU, everything runs in CPU mode, which already gives most of the speedup.
 
 ```bash
-pip install git+https://github.com/jedhubbsBCH/cellprofiler-fast.git
-cp4-fast info        # shows detected GPUs, container runtime, and worker count
+pip install cellprofiler-fast
+cp4-fast info        # shows detected CPUs, GPUs, container runtime, and worker count
 ```
 
 The first run pulls the `cellprofiler/cellprofiler:4.2.8` image.

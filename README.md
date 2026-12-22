@@ -221,7 +221,7 @@ The suite runs stock and accelerated CellProfiler side by side on synthetic and 
 
 ## Citing and license
 
-If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Zenodo Concept DOI (`10.5281/zenodo.25525681`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
+If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Zenodo DOI (`10.5281/zenodo.25525681` for all versions; `10.5281/zenodo.25526660` for `v0.2.0`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
 
 ```bibtex
 @software{hubbs_2026_cellprofiler_fast,

@@ -48,6 +48,11 @@ dev = [
   "pycytominer>=1.0"
 ]
 
+[project.urls]
+Homepage = "https://github.com/jedhubbsBCH/cellprofiler-cuda"
+Repository = "https://github.com/jedhubbsBCH/cellprofiler-cuda"
+Issues = "https://github.com/jedhubbsBCH/cellprofiler-cuda/issues"
+
 [project.scripts]
 cp4-cuda = "cellprofiler_cuda.cli:main"
 cellprofiler-cuda = "cellprofiler_cuda.cli:main"

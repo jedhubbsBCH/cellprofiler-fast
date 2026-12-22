@@ -36,7 +36,7 @@ Requirements:
 - **Optional:** an NVIDIA GPU and driver. The CUDA kernels ship inside the package, so no CUDA Toolkit is needed. Without a GPU, everything runs in CPU mode, which already gives most of the speedup.
 
 ```bash
-pip install git+https://github.com/jedhubbs/cellprofiler-cuda.git
+pip install git+https://github.com/jedhubbsBCH/cellprofiler-cuda.git
 cp4-cuda info        # shows detected GPUs, container runtime, and worker count
 ```
 
@@ -219,7 +219,7 @@ The suite runs stock and accelerated CellProfiler side by side on synthetic and 
 
 ## Citing and license
 
-If you use cellprofiler-cuda, please cite CellProfiler¹ and give the cellprofiler-cuda version you used.
+If you use cellprofiler-cuda, please cite CellProfiler¹ and this repository using GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), noting the version used.
 
 Released under the [MIT License](LICENSE) (Copyright © 2026 Jed Hubbs). CellProfiler is developed by the Broad Institute under the BSD-3-Clause license¹. The benchmark pipelines in [`benchmarks/pipelines/`](benchmarks/pipelines/) come from the public JUMP-CP `cpg0002-jump-scope` resource²,³.
 

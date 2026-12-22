@@ -512,3 +512,149 @@ print("OTSU_EXACT_OK", n)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OTSU_EXACT_OK" in proc.stdout
+
+
+def test_scipy_select_gaussian_and_fast_kernels_exact_in_container() -> None:
+    """The per-label extrema replay (including introsort tie order), the vectorized Gaussian, and the reworked
+    propagation, texture, object-intensity and granularity kernels must match SciPy, centrosome, scikit-image or an
+    independent kernel bit for bit."""
+    so_path = ensure_cp_accel_so()
+    assert so_path.is_file() and c99_source_hash() in so_path.name
+    script = r"""
+import ctypes, warnings
+import numpy as np
+warnings.simplefilter("ignore")
+import scipy.ndimage as ndi
+import scipy.ndimage._filters as flt
+import scipy.ndimage._measurements as mea
+import centrosome.propagate
+import skimage.morphology
+S0, C0 = mea._select, flt.correlate1d
+from cellprofiler_cuda.kernels.cp_patch import load_cp_kernels, _patch_scipy_ndimage
+lib = load_cp_kernels()
+_patch_scipy_ndimage(lib)
+S1, C1 = mea._select, flt.correlate1d
+assert S1 is not S0 and C1 is not C0
+rng = np.random.default_rng(5)
+P = lambda a, t: a.ctypes.data_as(ctypes.POINTER(t))
+i32, f32, f64, u8 = ctypes.c_int32, ctypes.c_float, ctypes.c_double, ctypes.c_uint8
+
+def same(a, b):
+    return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
+
+# --- scipy _select: tied extremes follow NumPy's introsort
+kws = [dict(find_max_positions=True), dict(find_min_positions=True), dict(find_min=True), dict(find_max=True),
+       dict(find_min=True, find_max=True, find_min_positions=True, find_max_positions=True)]
+n = 0
+for s in range(18):
+    h, w = [(600, 500), (300, 257), (64, 64), (17, 300), (3, 5), (1, 17)][s % 6]
+    lab, k = ndi.label(ndi.gaussian_filter(rng.random((h, w)), [3, 8, 1][s % 3]) > [0.5, 0.52][s % 2])
+    edt = ndi.distance_transform_edt(lab)
+    for v in (edt, edt.astype(np.float32), rng.integers(0, [2, 5, 300][s % 3], (h, w)) / 7.0, rng.random((h, w)),
+              np.where(rng.random((h, w)) > 0.99, np.nan, edt), -edt):
+        for dt in (np.int32, np.int16):
+            idx = [np.arange(1, k + 1), np.arange(0, k + 4), rng.permutation(k + 1)][s % 3]
+            for kw in kws:
+                a, b = S0(v, lab.astype(dt), idx, **kw), S1(v, lab.astype(dt), idx, **kw)
+                assert len(a) == len(b) and all(same(x, y) for x, y in zip(a, b)), (h, w, v.dtype, dt, kw)
+                n += 1
+# --- correlate1d through gaussian_filter
+for s in range(12):
+    h, w = [(257, 300), (40, 33), (7, 90), (2, 3)][s % 4]
+    im = rng.random((h, w)) * 10 ** rng.uniform(-6, 3)
+    for sig in (0.4, 1.3, 5.0, 30.0):
+        for mode in ("reflect", "constant", "nearest", "mirror"):
+            for a in (im, im.astype(np.float32)):
+                flt.correlate1d = C0
+                r0 = ndi.gaussian_filter(a, sig, mode=mode, cval=0.7)
+                flt.correlate1d = C1
+                assert same(r0, ndi.gaussian_filter(a, sig, mode=mode, cval=0.7)), (h, w, sig, mode, a.dtype)
+                n += 1
+
+for s in range(8):
+    h, w = [(260, 240), (90, 131), (33, 40), (12, 200)][s % 4]
+    lab, k = ndi.label(ndi.gaussian_filter(rng.random((h, w)), [3, 6][s % 2]) > 0.5)
+    lab = lab.astype(np.int32)
+    if k == 0:
+        continue
+    # --- shortest-path propagation within labels vs centrosome, one label at a time
+    seeds = np.where(rng.random((h, w)) > 0.97, lab, 0).astype(np.int32)
+    cl, d = np.empty((h, w), np.int32), np.empty((h, w))
+    assert lib.propagate_zero_within_labels_2d(P(lab, i32), P(seeds, i32), h, w, P(cl, i32), P(d, f64)) == 0
+    for l in range(1, min(k, 12) + 1):
+        m = lab == l
+        rl, rd = centrosome.propagate.propagate(np.zeros((h, w)), np.where(m, seeds, 0), m, 1)
+        assert np.array_equal(rl[m], cl[m]) and np.array_equal(rd[m], d[m]), ("propagate", s, l)
+        n += 1
+    # --- texture: CSR kernel vs the label-image kernel
+    gray = [4, 30, 256][s % 3]
+    im8 = rng.integers(0, gray, (h, w)).astype(np.uint8)
+    if s % 2:
+        im8 = np.ascontiguousarray(ndi.uniform_filter(im8, 5))
+    uq = np.unique(lab[lab > 0]).astype(np.int32)
+    off = np.zeros(uq.size + 1, np.int32)
+    nf = int((lab > 0).sum())
+    pr, pc = np.empty(nf, np.int32), np.empty(nf, np.int32)
+    for q in (None, 1):
+        lib.haralick_build_obj_csr_2d(P(lab, i32), h, w, k, P(uq, i32), uq.size, P(off, i32),
+                                      P(pr, i32) if q else None, P(pc, i32) if q else None)
+    sc = np.array([1, 3, 10], np.int32)
+    o1, o2 = np.empty((3, 4, 13, uq.size)), np.empty((3, 4, 13, uq.size))
+    assert lib.haralick_objects_2d_u8(P(im8, u8), P(lab, i32), h, w, k, P(uq, i32), uq.size, P(sc, i32), 3, P(o1, f64)) == 0
+    assert lib.haralick_objects_csr_2d_u8(P(im8, u8), P(lab, i32), h, w, P(uq, i32), uq.size, P(off, i32), P(pr, i32),
+                                          P(pc, i32), P(sc, i32), 3, P(o2, f64)) == 0
+    assert same(o1, o2), ("haralick", s)
+    n += 1
+    # --- object intensity: radix-sorted float32 kernel vs the quickselect float64 kernel on the same values
+    im = [rng.random((h, w)), rng.integers(0, 6, (h, w)) / 5.0, rng.standard_normal((h, w))][s % 3].astype(np.float32)
+    im[im == 0] = 0.0
+    if s % 4 == 3:
+        im[rng.random((h, w)) > 0.95] = np.nan
+    oi, ei, tot = np.empty(k + 1, np.int32), np.empty(k + 1, np.int32), np.empty(2, np.int64)
+    P64 = P(tot, ctypes.c_int64)
+    assert lib.build_object_pixel_csr(P(lab, i32), h, w, k, P(oi, i32), None, P(ei, i32), None, P64) == 0
+    op, ep = np.empty(int(tot[0]), np.int32), np.empty(int(tot[1]), np.int32)
+    assert lib.build_object_pixel_csr(P(lab, i32), h, w, k, P(oi, i32), P(op, i32), P(ei, i32), P(ep, i32), P64) == 0
+    m1, m2, im64 = np.empty((19, k)), np.empty((19, k)), im.astype(np.float64)
+    r1 = lib.measure_object_intensity_2d_f32(P(im, f32), w, k, P(oi, i32), P(op, i32), P(ei, i32), P(ep, i32), P(m1, f64))
+    r2 = lib.measure_object_intensity_2d_f64(P(im64, f64), w, k, P(oi, i32), P(op, i32), P(ei, i32), P(ep, i32), P(m2, f64))
+    assert r1 == r2 and np.array_equal(m1, m2, equal_nan=True), ("intensity", s)
+    n += 1
+    # --- granularity: max-tree reconstruction vs scikit-image, no subsampling
+    g = np.abs(im64).astype(np.float32)
+    g[~np.isfinite(g)] = 0
+    dx = np.zeros(3, np.int32)
+    dx[1] = 1
+    ng = 6
+    st, im_m, obj = np.empty(1), np.empty((ng, 1)), np.empty((ng, 1, 0))
+    z = np.zeros(1, np.int32)
+    zf = np.zeros(1)
+    assert lib.c99_granularity_full_batch_f32(P(g, f32), 1, h, w, 1.0, 1.0, 1, P(dx, i32), ng, 0, P(z, i32), P(z, i32),
+                                              P(zf, f64), P(z, i32), P(st, f64), P(im_m, f64), P(zf, f64)) == 0
+    cross = skimage.morphology.disk(1)
+    bg = ndi.grey_dilation(ndi.grey_erosion(g, footprint=cross, mode="constant", cval=np.inf), footprint=cross,
+                           mode="constant", cval=-np.inf)
+    mask = np.maximum(g - bg, 0).astype(np.float32)
+    ero = mask
+    for step in range(ng):
+        ero = ndi.grey_erosion(ero, footprint=cross, mode="constant", cval=np.inf)
+        rec = skimage.morphology.reconstruction(ero, mask, selem=cross)
+        acc = np.cumsum(rec.ravel().astype(np.float64))[-1] * (1.0 / rec.size)
+        assert acc == im_m[step, 0], ("granularity", s, step, acc, im_m[step, 0])
+        n += 1
+print("FAST_KERNELS_EXACT_OK", n)
+"""
+    cmd = [
+        "docker", "run", "--rm", "--cpus=2", *docker_user_flags(),
+        "-e", "HOME=/tmp",
+        "-e", "MPLCONFIGDIR=/tmp/mpl",
+        "-e", f"PYTHONPATH={CONTAINER_PKG_ROOT}",
+        "-e", "PYTHONHASHSEED=0",
+        "-v", f"{PKG_DIR.resolve()}:{CONTAINER_PKG_MOUNT}:ro",
+        "--entrypoint", "/opt/venv/bin/python3",
+        CP_DOCKER_IMAGE,
+        "-c", script,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Container test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "FAST_KERNELS_EXACT_OK" in proc.stdout

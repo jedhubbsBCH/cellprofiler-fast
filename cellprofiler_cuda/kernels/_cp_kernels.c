@@ -17,6 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -250,82 +253,44 @@ int rwc_dense_ranks_f32(
         *out_max_rank = 0;
         return 0;
     }
-    uint32_t *keys_a = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-    uint32_t *keys_b = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-    int32_t *idx_a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    int32_t *idx_b = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    if (!keys_a || !keys_b || !idx_a || !idx_b) {
-        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
-        return -2;
-    }
-    int has_nan = 0;
-    for (int64_t i = 0; i < n; ++i) {
-        float v = vals[i];
-        if (isnan(v)) {
-            has_nan = 1;
-            break;
-        }
-        keys_a[i] = f32_to_sortable_u32(v);
-        idx_a[i] = (int32_t)i;
-    }
-    if (has_nan) {
-        free(keys_a); free(keys_b); free(idx_a); free(idx_b);
-        return -1;
-    }
-
-    uint32_t hist[4][256];
+    /* (key << 32 | index), three stable 11-bit passes; ranks depend only on the key order */
+    uint64_t *a = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    uint64_t *b = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+    if (!a || !b) { free(a); free(b); return -2; }
+    uint32_t hist[3][2048];
     memset(hist, 0, sizeof(hist));
     for (int64_t i = 0; i < n; ++i) {
-        uint32_t k = keys_a[i];
-        hist[0][k & 0xFFu]++;
-        hist[1][(k >> 8) & 0xFFu]++;
-        hist[2][(k >> 16) & 0xFFu]++;
-        hist[3][(k >> 24) & 0xFFu]++;
+        float v = vals[i];
+        if (isnan(v)) { free(a); free(b); return -1; }
+        uint32_t k = f32_to_sortable_u32(v);
+        a[i] = ((uint64_t)k << 32) | (uint32_t)i;
+        hist[0][k & 2047u]++;
+        hist[1][(k >> 11) & 2047u]++;
+        hist[2][k >> 22]++;
     }
-
-    uint32_t *src_k = keys_a, *dst_k = keys_b;
-    int32_t *src_i = idx_a, *dst_i = idx_b;
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = pass * 8;
-        int skip = 0;
-        for (int b = 0; b < 256; ++b) {
-            if (hist[pass][b] == (uint32_t)n) {
-                skip = 1;
-                break;
-            }
-        }
-        if (skip) continue;
-        uint32_t offsets[256];
+    uint64_t *src = a, *dst = b;
+    for (int pass = 0; pass < 3; ++pass) {
+        int shift = 32 + pass * 11;
+        uint32_t *h = hist[pass];
+        if (h[(src[0] >> shift) & 2047u] == (uint32_t)n) continue;
         uint32_t acc = 0;
-        for (int b = 0; b < 256; ++b) {
-            offsets[b] = acc;
-            acc += hist[pass][b];
-        }
+        for (int d = 0; d < 2048; ++d) { uint32_t c = h[d]; h[d] = acc; acc += c; }
         for (int64_t i = 0; i < n; ++i) {
-            uint32_t k = src_k[i];
-            uint32_t bucket = (k >> shift) & 0xFFu;
-            uint32_t pos = offsets[bucket]++;
-            dst_k[pos] = k;
-            dst_i[pos] = src_i[i];
+            uint64_t e = src[i];
+            dst[h[(e >> shift) & 2047u]++] = e;
         }
-        uint32_t *tk = src_k; src_k = dst_k; dst_k = tk;
-        int32_t *ti = src_i; src_i = dst_i; dst_i = ti;
+        uint64_t *t = src; src = dst; dst = t;
     }
-
     int32_t rank = 0;
-    out_ranks[src_i[0]] = 0;
-    uint32_t prev = src_k[0];
-    for (int64_t t = 1; t < n; ++t) {
-        uint32_t cur = src_k[t];
-        if (cur != prev) {
-            ++rank;
-            prev = cur;
-        }
-        out_ranks[src_i[t]] = rank;
+    uint32_t prev = (uint32_t)(src[0] >> 32);
+    for (int64_t t = 0; t < n; ++t) {
+        uint32_t cur = (uint32_t)(src[t] >> 32);
+        rank += (cur != prev);
+        prev = cur;
+        out_ranks[(uint32_t)src[t]] = rank;
     }
     *out_max_rank = rank;
-
-    free(keys_a); free(keys_b); free(idx_a); free(idx_b);
+    free(a); free(b);
     return 0;
 }
 
@@ -489,19 +454,27 @@ int coloc_pair_objects_##SUFFIX(                                               \
         max1[l] = (T)(-INFINITY);                                              \
         max2[l] = (T)(-INFINITY);                                              \
     }                                                                          \
-    /* Pass 1: count, mean, max per object */                                  \
-    for (int64_t k = 0; k < n_pix; ++k) {                                      \
-        int32_t l = labels[k] - 1;                                             \
-        if (l < 0 || l >= n_obj) continue;                                     \
-        T raw1 = first_px[k];                                                  \
-        T raw2 = second_px[k];                                                 \
-        double v1 = (double)raw1;                                              \
-        double v2 = (double)raw2;                                              \
-        cnt[l]++;                                                              \
-        sum1[l] += v1;                                                         \
-        sum2[l] += v2;                                                         \
-        if (raw1 > max1[l]) max1[l] = raw1;                                    \
-        if (raw2 > max2[l]) max2[l] = raw2;                                    \
+    /* Pass 1: count, mean, max per object. Pixels come in raster order, so equal labels form\
+     * runs: accumulate a run in locals (same additions, same order), then store. */\
+    for (int64_t k = 0; k < n_pix;) {                                          \
+        int32_t lb = labels[k];                                                \
+        int64_t ke = k + 1;                                                    \
+        while (ke < n_pix && labels[ke] == lb) ++ke;                           \
+        int32_t l = lb - 1;                                                    \
+        if (l < 0 || l >= n_obj) { k = ke; continue; }                         \
+        double a1 = sum1[l], a2 = sum2[l];                                     \
+        T m1 = max1[l], m2 = max2[l];                                          \
+        cnt[l] += ke - k;                                                      \
+        for (; k < ke; ++k) {                                                  \
+            T raw1 = first_px[k];                                              \
+            T raw2 = second_px[k];                                             \
+            a1 += (double)raw1;                                                \
+            a2 += (double)raw2;                                                \
+            m1 = (raw1 > m1) ? raw1 : m1;                                      \
+            m2 = (raw2 > m2) ? raw2 : m2;                                      \
+        }                                                                      \
+        sum1[l] = a1; sum2[l] = a2;                                            \
+        max1[l] = m1; max2[l] = m2;                                            \
     }                                                                          \
     /* Match NumPy 1.24 (thr/100) * scipy.ndimage.maximum(px) native dtype */  \
     T thr_frac_t = (T)(thr_pct / 100.0);                                       \
@@ -522,60 +495,76 @@ int coloc_pair_objects_##SUFFIX(                                               \
     int any_ct = 0;                                                            \
     int any_fi_gt = 0, any_si_gt = 0, any_comb_c = 0;                          \
     double inv_R = (R_rwc > 0) ? (1.0 / (double)R_rwc) : 0.0;                  \
-    for (int64_t k = 0; k < n_pix; ++k) {                                      \
-        int32_t l = labels[k] - 1;                                             \
+    /* Match NumPy 1.24 native-dtype scalar comparison semantics */            \
+    const T t_fi_c = (T)thr_fi_c;                                              \
+    const T t_si_c = (T)thr_si_c;                                              \
+    /* Below-threshold pixels add +0.0, which leaves a running sum that starts at +0.0 unchanged,\
+     * so every conditional sum becomes a branch-free select. */               \
+    for (int64_t k = 0; k < n_pix;) {                                          \
+        int32_t lb = labels[k];                                                \
+        int64_t ks = k, ke = k + 1;                                            \
+        while (ke < n_pix && labels[ke] == lb) ++ke;                           \
+        k = ke;                                                                \
+        int32_t l = lb - 1;                                                    \
         if (l < 0 || l >= n_obj) continue;                                     \
-        T raw1 = first_px[k];                                                  \
-        T raw2 = second_px[k];                                                 \
-        double v1 = (double)raw1;                                              \
-        double v2 = (double)raw2;                                              \
         if (do_corr) {                                                         \
-            double d1 = v1 - sum1[l];                                          \
-            double d2 = v2 - sum2[l];                                          \
-            ss1[l] += d1 * d1;                                                 \
-            ss2[l] += d2 * d2;                                                 \
-            s12[l] += d1 * d2;                                                 \
+            double u1 = sum1[l], u2 = sum2[l], q1 = ss1[l], q2 = ss2[l], q12 = s12[l];\
+            for (int64_t i = ks; i < ke; ++i) {                                \
+                double d1 = (double)first_px[i] - u1;                          \
+                double d2 = (double)second_px[i] - u2;                         \
+                q1 += d1 * d1;                                                 \
+                q2 += d2 * d2;                                                 \
+                q12 += d1 * d2;                                                \
+            }                                                                  \
+            ss1[l] = q1; ss2[l] = q2; s12[l] = q12;                            \
         }                                                                      \
         if (need_thr) {                                                        \
-            int a_ge = (raw1 >= max1[l]);                                      \
-            int b_ge = (raw2 >= max2[l]);                                      \
-            if (a_ge) tot_f[l] += v1;                                          \
-            if (b_ge) tot_s[l] += v2;                                          \
-            if (a_ge && b_ge) {                                                \
-                any_ct = 1;                                                    \
-                if (do_manders) {                                              \
-                    sum_f_ct[l] += v1;                                         \
-                    sum_s_ct[l] += v2;                                         \
-                }                                                              \
+            const T h1 = max1[l], h2 = max2[l];                                \
+            double t1 = tot_f[l], t2 = tot_s[l], c1 = sum_f_ct[l], c2 = sum_s_ct[l];\
+            double o11 = ov_ff[l], o22 = ov_ss[l], o12 = ov_fs[l];             \
+            double w1 = rwc_f[l], w2 = rwc_s[l];                               \
+            for (int64_t i = ks; i < ke; ++i) {                                \
+                T raw1 = first_px[i];                                          \
+                T raw2 = second_px[i];                                         \
+                double v1 = (double)raw1, v2 = (double)raw2;                   \
+                int a_ge = (raw1 >= h1), b_ge = (raw2 >= h2), both = a_ge & b_ge;\
+                t1 += a_ge ? v1 : 0.0;                                         \
+                t2 += b_ge ? v2 : 0.0;                                         \
+                double g1 = both ? v1 : 0.0, g2 = both ? v2 : 0.0;             \
+                any_ct |= both;                                                \
+                c1 += g1;                                                      \
+                c2 += g2;                                                      \
+                o11 += g1 * g1;                                                \
+                o22 += g2 * g2;                                                \
+                o12 += g1 * g2;                                                \
                 if (do_rwc) {                                                  \
-                    int32_t d_rank = rank1[k] - rank2[k];                      \
-                    if (d_rank < 0) d_rank = -d_rank;                          \
+                    int32_t d_rank = rank1[i] - rank2[i];                      \
+                    d_rank = (d_rank < 0) ? -d_rank : d_rank;                  \
                     double w = (double)(R_rwc - d_rank) * inv_R;               \
-                    rwc_f[l] += v1 * w;                                        \
-                    rwc_s[l] += v2 * w;                                        \
-                }                                                              \
-                if (do_overlap) {                                              \
-                    ov_ff[l] += v1 * v1;                                       \
-                    ov_ss[l] += v2 * v2;                                       \
-                    ov_fs[l] += v1 * v2;                                       \
+                    w1 += g1 * w;                                              \
+                    w2 += g2 * w;                                              \
                 }                                                              \
             }                                                                  \
+            tot_f[l] = t1; tot_s[l] = t2; sum_f_ct[l] = c1; sum_s_ct[l] = c2;  \
+            ov_ff[l] = o11; ov_ss[l] = o22; ov_fs[l] = o12;                    \
+            rwc_f[l] = w1; rwc_s[l] = w2;                                      \
         }                                                                      \
         if (do_costes) {                                                       \
-            /* Match NumPy 1.24 native-dtype scalar comparison semantics */    \
-            T t_fi_c = (T)thr_fi_c;                                            \
-            T t_si_c = (T)thr_si_c;                                            \
-            int f_gt = (raw1 > t_fi_c);                                        \
-            int s_gt = (raw2 > t_si_c);                                        \
-            if (f_gt) any_fi_gt = 1;                                           \
-            if (s_gt) any_si_gt = 1;                                           \
-            if (raw1 >= t_fi_c) tot_f_c[l] += v1;                              \
-            if (raw2 >= t_si_c) tot_s_c[l] += v2;                              \
-            if (f_gt && s_gt) {                                                \
-                any_comb_c = 1;                                                \
-                sum_f_cc[l] += v1;                                             \
-                sum_s_cc[l] += v2;                                             \
+            double t1 = tot_f_c[l], t2 = tot_s_c[l], c1 = sum_f_cc[l], c2 = sum_s_cc[l];\
+            for (int64_t i = ks; i < ke; ++i) {                                \
+                T raw1 = first_px[i];                                          \
+                T raw2 = second_px[i];                                         \
+                double v1 = (double)raw1, v2 = (double)raw2;                   \
+                int f_gt = (raw1 > t_fi_c), s_gt = (raw2 > t_si_c), both = f_gt & s_gt;\
+                any_fi_gt |= f_gt;                                             \
+                any_si_gt |= s_gt;                                             \
+                any_comb_c |= both;                                            \
+                t1 += (raw1 >= t_fi_c) ? v1 : 0.0;                             \
+                t2 += (raw2 >= t_si_c) ? v2 : 0.0;                             \
+                c1 += both ? v1 : 0.0;                                         \
+                c2 += both ? v2 : 0.0;                                         \
             }                                                                  \
+            tot_f_c[l] = t1; tot_s_c[l] = t2; sum_f_cc[l] = c1; sum_s_cc[l] = c2;\
         }                                                                      \
     }                                                                          \
     /* Finalize per-object results matching CP 4.2.8 exact semantics */        \
@@ -1983,7 +1972,202 @@ int measure_object_intensity_2d_##SUFFIX(                                      \
     return any_max_tie;                                                        \
 }
 
-DEFINE_MEASURE_INTENSITY_2D(f32, float)
+
+/* i-th smallest (0-based) of fabs((double)v[k] - med) over ascending v[0..n-1]: the values left of med, read
+ * backwards, and those right of it are two ascending sequences, so select from the two by bisection. */
+static double kth_absdev_sorted_f32(const float *v, int32_t n, int32_t split, double med, int32_t i) {
+    int32_t nl = split, nr = n - split, want = i + 1;
+    int32_t lo = (want > nr) ? want - nr : 0, hi = (want < nl) ? want : nl;
+#define DEV_L(k) fabs((double)v[split - 1 - (k)] - med)
+#define DEV_R(k) fabs((double)v[split + (k)] - med)
+    while (lo < hi) {
+        int32_t a = lo + ((hi - lo) >> 1), b = want - a; /* a from the left, b from the right */
+        if (b > 0 && a < nl && DEV_L(a) < DEV_R(b - 1)) lo = a + 1;
+        else hi = a;
+    }
+    int32_t a = lo, b = want - lo;
+    double r = -INFINITY;
+    if (a > 0) r = DEV_L(a - 1);
+    if (b > 0 && DEV_R(b - 1) > r) r = DEV_R(b - 1);
+#undef DEV_L
+#undef DEV_R
+    return r;
+}
+
+static inline double quantile_sorted_f32(const float *v, int32_t n, double frac) {
+    double qidx = (double)n * frac;
+    int32_t qi = (int32_t)floor(qidx);
+    double qf = qidx - (double)qi;
+    if (qi >= n - 1) return (double)v[n - 1];
+    if (qf == 0.0) return (double)v[qi];
+    return (double)v[qi] * (1.0 - qf) + (double)v[qi + 1] * qf;
+}
+
+/* float32 version of the kernel above: the quantiles and the MAD come from one radix sort of the object's pixels
+ * instead of four quickselects. Order statistics are unique values, and the interpolation is the same expression.
+ * Sums run over the pixels in the same order; the integer coordinate sums are exact. */
+int measure_object_intensity_2d_f32(
+    const float *img_flat,
+    int32_t W,
+    int32_t n_obj,
+    const int32_t *obj_indptr,
+    const int32_t *obj_pix_idx,
+    const int32_t *edge_indptr,
+    const int32_t *edge_pix_idx,
+    double *out_mat /* shape (19, n_obj) */
+) {
+    if (n_obj <= 0) return 0;
+    int32_t max_area = 1;
+    for (int32_t l = 0; l < n_obj; ++l) {
+        int32_t a = obj_indptr[l + 1] - obj_indptr[l];
+        if (a > max_area) max_area = a;
+    }
+    float *v0 = (float *)malloc((size_t)max_area * sizeof(float));
+    float *v1 = (float *)malloc((size_t)max_area * sizeof(float));
+    uint32_t *k0 = (uint32_t *)malloc((size_t)max_area * sizeof(uint32_t));
+    uint32_t *k1 = (uint32_t *)malloc((size_t)max_area * sizeof(uint32_t));
+    if (!v0 || !v1 || !k0 || !k1) { free(v0); free(v1); free(k0); free(k1); return -1; }
+    memset(out_mat, 0, (size_t)19 * (size_t)n_obj * sizeof(double));
+    int any_max_tie = 0;
+    for (int32_t l = 0; l < n_obj; ++l) {
+        int32_t os = obj_indptr[l], oe = obj_indptr[l + 1];
+        int32_t cnt = 0;
+        double sum_v = 0.0, sum_ix = 0.0, sum_iy = 0.0;
+        int64_t sum_x = 0, sum_y = 0;
+        float vmin = INFINITY, vmax = -INFINITY;
+        int32_t best_p = 0, max_ties = 0;
+        int32_t y = (oe > os) ? obj_pix_idx[os] / W : 0;
+        int32_t row0 = y * W;
+        for (int32_t k = os; k < oe; ++k) {
+            int32_t pidx = obj_pix_idx[k];
+            if ((uint32_t)(pidx - row0) >= (uint32_t)W) {
+                y = pidx / W;
+                row0 = y * W;
+            }
+            float f = img_flat[pidx];
+            if (!isfinite(f)) continue;
+            int32_t x = pidx - row0;
+            double v = (double)f;
+            v0[cnt++] = f;
+            sum_v += v;
+            vmin = (f < vmin) ? f : vmin;
+            if (f > vmax) { vmax = f; best_p = pidx; max_ties = 1; }
+            else if (f == vmax) { max_ties++; }
+            sum_x += x;
+            sum_y += y;
+            sum_ix += (double)x * v;
+            sum_iy += (double)y * v;
+        }
+        if (max_ties > 1) any_max_tie = 1;
+        if (cnt > 0) {
+            double mean_v = sum_v / (double)cnt;
+            double ssq = 0.0;
+            for (int32_t i = 0; i < cnt; ++i) {
+                double d = (double)v0[i] - mean_v;
+                ssq += d * d;
+            }
+            double std_v = sqrt(ssq / (double)cnt);
+            double cm_x = (double)sum_x / (double)cnt;
+            double cm_y = (double)sum_y / (double)cnt;
+            double cmi_x = sum_ix / sum_v;
+            double cmi_y = sum_iy / sum_v;
+            double dx = cm_x - cmi_x;
+            double dy = cm_y - cmi_y;
+
+            /* sort: LSD radix on (key - min key), 3 digits sized to the object's key range */
+            uint32_t kmin = f32_to_sortable_u32(vmin), range = f32_to_sortable_u32(vmax);
+            for (int32_t i = 0; i < cnt; ++i) { /* -0.0 sorts below 0.0, so the extremes come from the keys */
+                uint32_t key = f32_to_sortable_u32(v0[i]);
+                k0[i] = key;
+                if (key < kmin) kmin = key;
+                if (key > range) range = key;
+            }
+            range -= kmin;
+            int bits = range ? 32 - __builtin_clz(range) : 0;
+            int digit = (bits + 2) / 3;
+            if (digit < 1) digit = 1;
+            uint32_t hist[3][2048];
+            uint32_t nb = 1u << digit, mask = nb - 1u;
+            for (int q = 0; q < 3; ++q) memset(hist[q], 0, nb * sizeof(uint32_t));
+            for (int32_t i = 0; i < cnt; ++i) {
+                uint32_t key = k0[i] - kmin;
+                k0[i] = key;
+                hist[0][key & mask]++;
+                hist[1][(key >> digit) & mask]++;
+                hist[2][(key >> (2 * digit)) & mask]++;
+            }
+            uint32_t *ks = k0, *kd = k1;
+            for (int q = 0; q < 3; ++q) {
+                int sh = q * digit;
+                uint32_t *h = hist[q], acc = 0;
+                if (h[(ks[0] >> sh) & mask] == (uint32_t)cnt) continue;
+                for (uint32_t b = 0; b < nb; ++b) { uint32_t c = h[b]; h[b] = acc; acc += c; }
+                for (int32_t i = 0; i < cnt; ++i) {
+                    uint32_t key = ks[i];
+                    kd[h[(key >> sh) & mask]++] = key;
+                }
+                uint32_t *t = ks; ks = kd; kd = t;
+            }
+            for (int32_t i = 0; i < cnt; ++i) {
+                uint32_t u = ks[i] + kmin;
+                u = (u & 0x80000000u) ? (u ^ 0x80000000u) : ~u;
+                memcpy(&v1[i], &u, sizeof(float));
+            }
+
+            double med = quantile_sorted_f32(v1, cnt, 0.50);
+            int32_t split = 0, hi = cnt; /* first index with value > med */
+            while (split < hi) {
+                int32_t m = split + ((hi - split) >> 1);
+                if ((double)v1[m] <= med) split = m + 1; else hi = m;
+            }
+            double mq = (double)cnt * 0.50;
+            int32_t mi = (int32_t)floor(mq);
+            double mf = mq - (double)mi, mad;
+            if (mi >= cnt - 1) mad = kth_absdev_sorted_f32(v1, cnt, split, med, cnt - 1);
+            else if (mf == 0.0) mad = kth_absdev_sorted_f32(v1, cnt, split, med, mi);
+            else mad = kth_absdev_sorted_f32(v1, cnt, split, med, mi) * (1.0 - mf)
+                     + kth_absdev_sorted_f32(v1, cnt, split, med, mi + 1) * mf;
+
+            out_mat[0 * n_obj + l] = sum_v;
+            out_mat[1 * n_obj + l] = mean_v;
+            out_mat[2 * n_obj + l] = std_v;
+            out_mat[3 * n_obj + l] = (double)vmin;
+            out_mat[4 * n_obj + l] = (double)vmax;
+            out_mat[10 * n_obj + l] = sqrt(dx * dx + dy * dy);
+            out_mat[11 * n_obj + l] = quantile_sorted_f32(v1, cnt, 0.25);
+            out_mat[12 * n_obj + l] = med;
+            out_mat[13 * n_obj + l] = mad;
+            out_mat[14 * n_obj + l] = quantile_sorted_f32(v1, cnt, 0.75);
+            out_mat[15 * n_obj + l] = cmi_x;
+            out_mat[16 * n_obj + l] = cmi_y;
+            out_mat[17 * n_obj + l] = (double)(best_p % W);
+            out_mat[18 * n_obj + l] = (double)(best_p / W);
+        }
+        int32_t es = edge_indptr[l], ee = edge_indptr[l + 1];
+        if (ee > es) {
+            double esum = 0.0, emin = INFINITY, emax = -INFINITY;
+            for (int32_t k = es; k < ee; ++k) {
+                double v = (double)img_flat[edge_pix_idx[k]];
+                esum += v;
+                if (v < emin) emin = v;
+                if (v > emax) emax = v;
+            }
+            double emean = esum / (double)(ee - es);
+            double essq = 0.0;
+            for (int32_t k = es; k < ee; ++k) {
+                double d = (double)img_flat[edge_pix_idx[k]] - emean;
+                essq += d * d;
+            }
+            out_mat[5 * n_obj + l] = esum;
+            out_mat[6 * n_obj + l] = emean;
+            out_mat[7 * n_obj + l] = sqrt(essq / (double)(ee - es));
+            out_mat[8 * n_obj + l] = emin;
+            out_mat[9 * n_obj + l] = emax;
+        }
+    }
+    free(v0); free(v1); free(k0); free(k1);
+    return any_max_tie;
+}
 DEFINE_MEASURE_INTENSITY_2D(f64, double)
 
 /* --------------------------------------------------------------------------
@@ -2362,6 +2546,38 @@ int neighbors_overlap_2d_i32(
         return -1;
     }
 
+    /* When objects are their own neighbors, a non-outline pixel whose whole search disk carries its own label adds
+     * nothing. run[i] = equal-label pixels up to and including i along the row; hw[dy] = disk half-width. */
+    int32_t dmax = -1;
+    int32_t *run = NULL, *hw = NULL;
+    if (neighbors_are_objects && !is_dist1_self &&
+        (labels == neighbor_labels || memcmp(labels, neighbor_labels, (size_t)H * (size_t)W * sizeof(int32_t)) == 0)) {
+        dmax = 0;
+        for (int32_t k = 0; k < n_strel; ++k) {
+            int32_t ady = strel_dy[k] < 0 ? -strel_dy[k] : strel_dy[k];
+            if (ady > dmax) dmax = ady;
+        }
+        run = (int32_t *)malloc((size_t)H * (size_t)W * sizeof(int32_t));
+        hw = (int32_t *)calloc((size_t)(2 * dmax + 1), sizeof(int32_t));
+        if (!run || !hw) {
+            free(run); free(hw); free(adj_bits); free(lbl_to_act);
+            return -1;
+        }
+        for (int32_t k = 0; k < n_strel; ++k) {
+            int32_t adx = strel_dx[k] < 0 ? -strel_dx[k] : strel_dx[k];
+            if (adx > hw[strel_dy[k] + dmax]) hw[strel_dy[k] + dmax] = adx;
+        }
+        for (int32_t y = 0; y < H; ++y) {
+            const int32_t *lr = labels + (size_t)y * (size_t)W;
+            int32_t *rr = run + (size_t)y * (size_t)W;
+            int32_t c = 0;
+            for (int32_t x = 0; x < W; ++x) {
+                c = (x > 0 && lr[x] == lr[x - 1]) ? c + 1 : 1;
+                rr[x] = c;
+            }
+        }
+    }
+
     for (int32_t y = 0; y < H; ++y) {
         size_t yw = (size_t)y * (size_t)W;
         const int32_t *lrow = labels + yw;
@@ -2373,6 +2589,19 @@ int neighbors_overlap_2d_i32(
             if (act < 0) continue;
 
             int is_out = (orow[x] == L);
+            if (dmax >= 0 && !is_out) {
+                int uniform = 1;
+                for (int32_t dy = -dmax; dy <= dmax; ++dy) {
+                    int32_t ny = y + dy;
+                    if ((uint32_t)ny >= (uint32_t)H) continue;
+                    int32_t h = hw[dy + dmax];
+                    int32_t xr = (x + h < W) ? x + h : W - 1;
+                    int32_t xl = (x - h > 0) ? x - h : 0;
+                    size_t e = (size_t)ny * (size_t)W + (size_t)xr;
+                    if (labels[e] != L || run[e] < xr - xl + 1) { uniform = 0; break; }
+                }
+                if (uniform) continue;
+            }
 
             /* 1. Neighbor count & edge detection via symmetric strel_disk(distance) */
             if (!is_dist1_self || is_out) {
@@ -2439,6 +2668,8 @@ int neighbors_overlap_2d_i32(
         out_neighbor_counts[L - 1] = (double)nc;
     }
 
+    free(run);
+    free(hw);
     free(adj_bits);
     free(lbl_to_act);
     *out_n_edges = n_edges;
@@ -2550,6 +2781,146 @@ int64_t haralick_build_obj_csr_2d(
     return total_fg;
 }
 
+/* compute_haralick_13_from_sparse for a symmetric matrix given as unordered pairs in first-touch order.
+ * Entry t stands for code (i, j) followed by (j, i), each with count cnt[t]; for i == j it is the single diagonal
+ * entry with count 2 * cnt[t]. Every sum receives the same terms in the same order as the entry-by-entry version. */
+static void compute_haralick_13_from_pairs(
+    const uint16_t *code,
+    const int32_t *cnt,
+    int32_t n_pairs,
+    int32_t maxv,
+    int64_t T,
+    double *out13
+) {
+    double px[256], log2_px[256], px_plus_y[512], px_minus_y[256];
+    memset(px, 0, (size_t)maxv * sizeof(double));
+    memset(px_plus_y, 0, (size_t)(2 * maxv) * sizeof(double));
+    memset(px_minus_y, 0, (size_t)maxv * sizeof(double));
+
+    double dT = (double)T;
+    /* cnt / T and p * log2(p) depend only on the count: compute them once for the common small counts */
+    double p_small[64], plogp_small[64];
+    uint64_t have = 0;
+    double f0_asm = 0.0, f4_idm = 0.0, f8_ent = 0.0, sum_ij_p = 0.0;
+    for (int32_t t = 0; t < n_pairs; ++t) {
+        int32_t i = code[t] >> 8, j = code[t] & 0xFF;
+        int32_t c = (i == j) ? 2 * cnt[t] : cnt[t];
+        double p, plogp;
+        if (c < 64) {
+            if (!((have >> c) & 1u)) {
+                double q = (double)c / dT;
+                p_small[c] = q;
+                plogp_small[c] = q * log2(q);
+                have |= (uint64_t)1 << c;
+            }
+            p = p_small[c];
+            plogp = plogp_small[c];
+        } else {
+            p = (double)c / dT;
+            plogp = p * log2(p);
+        }
+        int32_t diff = (i > j) ? i - j : j - i;
+        double pp = p * p;
+        double idm = p / (1.0 + (double)(diff * diff));
+        double ijp = (double)(i * j) * p;
+        px[i] += p;
+        px_plus_y[i + j] += p;
+        px_minus_y[diff] += p;
+        f0_asm += pp;
+        f4_idm += idm;
+        f8_ent -= plogp;
+        sum_ij_p += ijp;
+        if (i != j) {
+            px[j] += p;
+            px_plus_y[i + j] += p;
+            px_minus_y[diff] += p;
+            f0_asm += pp;
+            f4_idm += idm;
+            f8_ent -= plogp;
+            sum_ij_p += ijp;
+        }
+    }
+
+    double ux = 0.0, ux2 = 0.0, HX = 0.0;
+    for (int32_t i = 0; i < maxv; ++i) {
+        double pi = px[i];
+        if (pi > 0.0) {
+            ux += pi * (double)i;
+            ux2 += pi * (double)(i * i);
+            double l2 = log2(pi);
+            log2_px[i] = l2;
+            HX -= pi * l2;
+        } else {
+            log2_px[i] = 0.0;
+        }
+    }
+    double vx = ux2 - ux * ux;
+    double sx = (vx > 0.0) ? sqrt(vx) : 0.0;
+
+    double f1_con = 0.0, f10_dent = 0.0, sum_dm = 0.0, sum_dm2 = 0.0;
+    for (int32_t k = 0; k < maxv; ++k) {
+        double pk = px_minus_y[k];
+        sum_dm += pk;
+        sum_dm2 += pk * pk;
+        if (pk > 0.0) {
+            f1_con += (double)(k * k) * pk;
+            f10_dent -= pk * log2(pk);
+        }
+    }
+    double mean_dm = sum_dm / (double)maxv;
+    double f9_dvar = (sum_dm2 / (double)maxv) - mean_dm * mean_dm;
+
+    double f5_savg = 0.0, sum_tk2_p = 0.0, f7_sent = 0.0;
+    for (int32_t k = 0; k < 2 * maxv; ++k) {
+        double pk = px_plus_y[k];
+        if (pk > 0.0) {
+            f5_savg += (double)k * pk;
+            sum_tk2_p += (double)(k * k) * pk;
+            f7_sent -= pk * log2(pk);
+        }
+    }
+    double f6_svar = sum_tk2_p - f5_savg * f5_savg;
+
+    double HXY1 = 0.0;
+    for (int32_t t = 0; t < n_pairs; ++t) {
+        int32_t i = code[t] >> 8, j = code[t] & 0xFF;
+        int32_t c = (i == j) ? 2 * cnt[t] : cnt[t];
+        double p = (c < 64) ? p_small[c] : (double)c / dT;
+        double term = p * (log2_px[i] + log2_px[j]);
+        HXY1 -= term;
+        if (i != j) HXY1 -= term;
+    }
+    double HXY2 = 2.0 * HX;
+
+    double f2_corr = (sx == 0.0) ? 1.0 : ((1.0 / sx / sx) * (sum_ij_p - ux * ux));
+    double f11_im1 = (HX == 0.0) ? (f8_ent - HXY1) : ((f8_ent - HXY1) / HX);
+    double arg12 = 1.0 - exp(-2.0 * (HXY2 - f8_ent));
+    double f12_im2 = (arg12 > 0.0) ? sqrt(arg12) : 0.0;
+
+    const double f[13] = {f0_asm, f1_con, f2_corr, vx, f4_idm, f5_savg, f6_svar, f7_sent, f8_ent, f9_dvar, f10_dent,
+                          f11_im1, f12_im2};
+    for (int k = 0; k < 13; ++k) out13[k] = isfinite(f[k]) ? f[k] : 0.0;
+}
+
+/* Pair keys for one pixel run: key = min << 8 | max (< 256 when either value is 0).
+ * May read a/b and write key up to 31 elements past the run; every buffer is padded for that. */
+static inline void pair_keys_u8(const uint8_t *a, const uint8_t *b, int32_t n, uint16_t *key) {
+#ifdef __AVX2__
+    for (int32_t i = 0; i < n; i += 32) {
+        __m256i x = _mm256_loadu_si256((const __m256i *)(a + i)), y = _mm256_loadu_si256((const __m256i *)(b + i));
+        __m256i lo = _mm256_permute4x64_epi64(_mm256_min_epu8(x, y), 0xD8);
+        __m256i hi = _mm256_permute4x64_epi64(_mm256_max_epu8(x, y), 0xD8);
+        _mm256_storeu_si256((__m256i *)(key + i), _mm256_unpacklo_epi8(hi, lo));
+        _mm256_storeu_si256((__m256i *)(key + i + 16), _mm256_unpackhi_epi8(hi, lo));
+    }
+#else
+    for (int32_t i = 0; i < n; ++i) {
+        uint8_t x = a[i], y = b[i], lo = (x < y) ? x : y, hi = (x < y) ? y : x;
+        key[i] = (uint16_t)(((uint16_t)lo << 8) | hi);
+    }
+#endif
+}
+
 int haralick_objects_csr_2d_u8(
     const uint8_t *img_u8,
     const int32_t *labels,
@@ -2564,67 +2935,105 @@ int haralick_objects_csr_2d_u8(
     int32_t n_scales,
     double *out_feats /* shape (n_scales, 4, 13, n_unique) */
 ) {
+    (void)labels; (void)unique_labels;
     if (n_unique <= 0 || n_scales <= 0) return 0;
-    int32_t *cmat = (int32_t *)calloc(65536, sizeof(int32_t));
-    int32_t *touched = (int32_t *)malloc(65536 * sizeof(int32_t));
-    if (!cmat || !touched) { free(cmat); free(touched); return -1; }
+    int32_t dmax = 0, max_px = 0;
+    for (int32_t si = 0; si < n_scales; ++si) {
+        if (scales[si] < 0) return -1;
+        if (scales[si] > dmax) dmax = scales[si];
+    }
+    if (dmax > H && dmax > W) dmax = (H > W) ? H : W; /* larger offsets never land in the image */
+    for (int32_t u = 0; u < n_unique; ++u) {
+        int32_t k = obj_off[u + 1] - obj_off[u];
+        if (k > max_px) max_px = k;
+    }
+    /* Each object is copied into a zero-filled patch with a dmax margin. A zero neighbor then means "outside the
+     * object, outside the image, or gray level 0", which are exactly the pairs that are skipped, so no bounds or
+     * label checks are needed. The symmetric matrix is counted as unordered pairs, in 4 interleaved sub-histograms
+     * (neighboring pixels often hit the same cell). Counting backwards leaves each pair's first occurrence in
+     * `pos`; its order and orientation fix the order in which the two matrix entries are summed. */
+    size_t patch_cap = ((size_t)H + (size_t)dmax) * ((size_t)W + 2 * (size_t)dmax);
+    int32_t (*cm)[4] = (int32_t (*)[4])calloc(65536, sizeof(*cm));
+    int32_t *pos = (int32_t *)malloc(65536 * sizeof(int32_t));
+    int32_t *first = (int32_t *)malloc(65538 * sizeof(int32_t));
+    uint16_t *touched = (uint16_t *)malloc(65538 * sizeof(uint16_t));
+    int32_t *pair_cnt = (int32_t *)malloc(65538 * sizeof(int32_t));
+    uint8_t *patch = (uint8_t *)calloc(patch_cap + 64, 1);
+    int32_t *off = (int32_t *)malloc(((size_t)max_px + 1) * sizeof(int32_t));
+    int32_t *run_o = (int32_t *)malloc(((size_t)max_px + 1) * sizeof(int32_t));
+    int32_t *run_n = (int32_t *)malloc(((size_t)max_px + 1) * sizeof(int32_t));
+    uint16_t *key = (uint16_t *)malloc(((size_t)max_px + 64) * sizeof(uint16_t));
+    int rc = -1;
+    if (!cm || !pos || !first || !touched || !pair_cnt || !patch || !off || !run_o || !run_n || !key) goto done;
 
     size_t total_out = (size_t)n_scales * 4 * 13 * (size_t)n_unique;
     memset(out_feats, 0, total_out * sizeof(double));
 
     for (int32_t u = 0; u < n_unique; ++u) {
-        int32_t lbl = unique_labels[u];
         int32_t p_start = obj_off[u];
         int32_t p_end = obj_off[u + 1];
         if (p_end <= p_start) continue;
 
+        int32_t r0 = px_r[p_start], c0 = W, c1 = 0; /* CSR pixels are in raster order */
+        for (int32_t p = p_start; p < p_end; ++p) {
+            if (px_c[p] < c0) c0 = px_c[p];
+            if (px_c[p] > c1) c1 = px_c[p];
+        }
+        int32_t stride = (c1 - c0 + 1) + 2 * dmax;
+        int32_t n_px = p_end - p_start, n_run = 0, prev = -2;
         uint8_t mv = 0;
         for (int32_t p = p_start; p < p_end; ++p) {
             uint8_t v = img_u8[(int64_t)px_r[p] * W + px_c[p]];
             if (v > mv) mv = v;
+            int32_t o = (px_r[p] - r0) * stride + (px_c[p] - c0) + dmax;
+            patch[o] = v;
+            off[p - p_start] = o;
+            if (o != prev + 1) { run_o[n_run] = o; run_n[n_run++] = 0; }
+            run_n[n_run - 1]++;
+            prev = o;
         }
-        if (mv == 0) continue;
-        int32_t maxv = (int32_t)mv + 1;
 
-        for (int32_t si = 0; si < n_scales; ++si) {
+        for (int32_t si = 0; si < n_scales && mv > 0; ++si) {
             int32_t d = scales[si];
             const int32_t drs[4] = {0, d, d, d};
             const int32_t dcs[4] = {d, d, 0, -d};
             double tmp_feats[4][13];
-            int all_ok = 1;
+            int all_ok = (d <= dmax);
 
-            for (int dir = 0; dir < 4; ++dir) {
-                int32_t dr = drs[dir];
-                int32_t dc = dcs[dir];
+            for (int dir = 0; dir < 4 && all_ok; ++dir) {
+                int64_t delta = (int64_t)drs[dir] * stride + dcs[dir];
+                int32_t m = 0;
+                for (int32_t q = 0; q < n_run; ++q) {
+                    pair_keys_u8(patch + run_o[q], patch + run_o[q] + delta, run_n[q], key + m);
+                    m += run_n[q];
+                }
+                for (int32_t t = n_px - 1; t >= 0; --t) {
+                    uint32_t k = key[t];
+                    cm[k][t & 3]++;
+                    pos[k] = t;
+                }
+                int32_t n_first = 0;
+                for (int32_t t = 0; t < n_px; ++t) {
+                    first[n_first] = t;
+                    n_first += (pos[key[t]] == t);
+                }
                 int32_t n_touch = 0;
                 int64_t T = 0;
-
-                for (int32_t p = p_start; p < p_end; ++p) {
-                    uint8_t a = img_u8[(int64_t)px_r[p] * W + px_c[p]];
-                    if (a == 0) continue;
-                    int32_t r2 = px_r[p] + dr;
-                    int32_t c2 = px_c[p] + dc;
-                    if (r2 >= H || c2 < 0 || c2 >= W) continue;
-                    int64_t idx2 = (int64_t)r2 * W + c2;
-                    if (labels[idx2] != lbl) continue;
-                    uint8_t b = img_u8[idx2];
-                    if (b == 0) continue;
-                    int32_t c1_idx = ((int32_t)a << 8) | (int32_t)b;
-                    if (cmat[c1_idx] == 0) touched[n_touch++] = c1_idx;
-                    cmat[c1_idx]++;
-                    int32_t c2_idx = ((int32_t)b << 8) | (int32_t)a;
-                    if (cmat[c2_idx] == 0) touched[n_touch++] = c2_idx;
-                    cmat[c2_idx]++;
-                    T += 2;
+                for (int32_t t = 0; t < n_first; ++t) {
+                    uint32_t k = key[first[t]];
+                    int32_t c = cm[k][0] + cm[k][1] + cm[k][2] + cm[k][3];
+                    memset(cm[k], 0, sizeof(cm[k]));
+                    if (k < 256) continue; /* one side is 0 or outside */
+                    int32_t o = off[first[t]];
+                    touched[n_touch] = (uint16_t)(((uint16_t)patch[o] << 8) | patch[o + delta]);
+                    pair_cnt[n_touch++] = c;
+                    T += 2 * (int64_t)c;
                 }
-
                 if (T == 0) {
                     all_ok = 0;
-                    for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
                     break;
                 }
-                compute_haralick_13_from_sparse(cmat, touched, n_touch, maxv, T, tmp_feats[dir]);
-                for (int32_t t = 0; t < n_touch; ++t) cmat[touched[t]] = 0;
+                compute_haralick_13_from_pairs(touched, pair_cnt, n_touch, (int32_t)mv + 1, T, tmp_feats[dir]);
             }
 
             if (all_ok) {
@@ -2636,10 +3045,13 @@ int haralick_objects_csr_2d_u8(
                 }
             }
         }
+        for (int32_t q = 0; q < n_run; ++q) memset(patch + run_o[q], 0, (size_t)run_n[q]);
     }
-    free(cmat);
-    free(touched);
-    return 0;
+    rc = 0;
+done:
+    free(cm); free(pos); free(first); free(touched); free(pair_cnt); free(patch); free(off);
+    free(run_o); free(run_n); free(key);
+    return rc;
 }
 
 typedef struct {
@@ -2687,9 +3099,30 @@ static inline PropNode prop_heap_pop(PropNode *heap, int64_t *sz) {
     return res;
 }
 
+typedef struct {
+    int32_t *v;
+    int64_t n, cap;
+} IdxBucket;
+
+static inline int idx_bucket_push(IdxBucket *b, int32_t x) {
+    if (b->n == b->cap) {
+        int64_t nc = b->cap ? b->cap * 2 : 4096;
+        int32_t *nv = (int32_t *)realloc(b->v, (size_t)nc * sizeof(int32_t));
+        if (!nv) return -1;
+        b->v = nv;
+        b->cap = nc;
+    }
+    b->v[b->n++] = x;
+    return 0;
+}
+
 /* Exact 0-ULP replacement for the ncolors loop of centrosome.propagate(zeros, center_labels, cmask, 1)
  * when center_object_name is None (each label L propagates strictly within labels == L).
- */
+ *
+ * The result is the shortest 8-connected path length (steps 1 and sqrt(2), summed left to right) to a seed of the
+ * same label. Rounded addition is monotone, so that minimum does not depend on the order in which equal or nearby
+ * nodes are settled. Every step is >= 1, so nodes whose distances share an integer part cannot improve each other:
+ * they are settled as a batch, and new distances land at most two integer buckets ahead. */
 int propagate_zero_within_labels_2d(
     const int32_t *labels,
     const int32_t *seed_labels,
@@ -2699,80 +3132,69 @@ int propagate_zero_within_labels_2d(
     double *out_dist
 ) {
     int64_t N = (int64_t)H * (int64_t)W;
-    int64_t n_fg = 0;
-    for (int64_t i = 0; i < N; ++i) {
-        if (labels[i] > 0) ++n_fg;
-    }
-    memset(out_cl, 0, (size_t)N * sizeof(int32_t));
-    for (int64_t i = 0; i < N; ++i) {
-        out_dist[i] = (labels[i] > 0) ? -1.0 : 0.0;
-    }
-    if (n_fg == 0) return 0;
-
-    double *best_d = (double *)malloc((size_t)N * sizeof(double));
-    uint8_t *settled = (uint8_t *)calloc((size_t)N, sizeof(uint8_t));
-    int64_t heap_cap = n_fg * 3 + 16;
-    PropNode *heap = (PropNode *)malloc((size_t)heap_cap * sizeof(PropNode));
-    if (!best_d || !settled || !heap) {
-        free(best_d); free(settled); free(heap);
-        return -1;
-    }
-    for (int64_t i = 0; i < N; ++i) best_d[i] = INFINITY;
-
-    int64_t hsz = 0;
+    if (N <= 0) return 0;
+    int64_t PW = (int64_t)W + 2, PN = PW * ((int64_t)H + 2);
+    if (PN > INT32_MAX) return -1;
+    /* lab: label with a zero border; set to 0 once a pixel is settled */
+    int32_t *lab = (int32_t *)calloc((size_t)PN, sizeof(int32_t));
+    double *best = (double *)malloc((size_t)PN * sizeof(double));
+    IdxBucket bk[3] = {{NULL, 0, 0}, {NULL, 0, 0}, {NULL, 0, 0}};
+    int rc = -1;
+    if (!lab || !best) goto done;
+    for (int64_t i = 0; i < PN; ++i) best[i] = INFINITY;
     for (int32_t y = 0; y < H; ++y) {
-        int64_t base = (int64_t)y * W;
+        const int32_t *lr = labels + (int64_t)y * W, *sr = seed_labels + (int64_t)y * W;
+        int64_t po = ((int64_t)y + 1) * PW + 1;
         for (int32_t x = 0; x < W; ++x) {
-            int64_t idx = base + x;
-            int32_t sl = seed_labels[idx];
-            if (sl > 0 && labels[idx] == sl) {
-                best_d[idx] = 0.0;
-                out_cl[idx] = sl;
-                out_dist[idx] = 0.0;
-                PropNode nd = {0.0, sl, y, x};
-                prop_heap_push(heap, &hsz, nd);
+            int32_t l = lr[x];
+            if (l <= 0) continue;
+            lab[po + x] = l;
+            if (sr[x] == l) {
+                best[po + x] = 0.0;
+                if (idx_bucket_push(&bk[0], (int32_t)(po + x)) != 0) goto done;
             }
         }
     }
 
     const double SQRT2 = 1.41421356237309504880;
-    while (hsz > 0) {
-        PropNode cur = prop_heap_pop(heap, &hsz);
-        int64_t idx = (int64_t)cur.y * W + cur.x;
-        if (settled[idx]) continue;
-        settled[idx] = 1;
-        out_cl[idx] = cur.label;
-        out_dist[idx] = cur.dist;
-
-        for (int32_t dy = -1; dy <= 1; ++dy) {
-            int32_t ny = cur.y + dy;
-            if ((uint32_t)ny >= (uint32_t)H) continue;
-            for (int32_t dx = -1; dx <= 1; ++dx) {
-                if (dy == 0 && dx == 0) continue;
-                int32_t nx = cur.x + dx;
-                if ((uint32_t)nx >= (uint32_t)W) continue;
-                int64_t nidx = (int64_t)ny * W + nx;
-                if (settled[nidx] || labels[nidx] != cur.label) continue;
-                double ndist = cur.dist + ((dy != 0 && dx != 0) ? SQRT2 : 1.0);
-                if (ndist < best_d[nidx]) {
-                    best_d[nidx] = ndist;
-                    if (hsz >= heap_cap) {
-                        heap_cap *= 2;
-                        PropNode *nh = (PropNode *)realloc(heap, (size_t)heap_cap * sizeof(PropNode));
-                        if (!nh) { free(best_d); free(settled); free(heap); return -1; }
-                        heap = nh;
-                    }
-                    PropNode nxt = {ndist, cur.label, ny, nx};
-                    prop_heap_push(heap, &hsz, nxt);
+    const int64_t nb_off[8] = {-PW - 1, -PW, -PW + 1, -1, 1, PW - 1, PW, PW + 1};
+    const double nb_w[8] = {SQRT2, 1.0, SQRT2, 1.0, 1.0, SQRT2, 1.0, SQRT2};
+    for (int64_t level = 0; bk[0].n + bk[1].n + bk[2].n > 0; ++level) {
+        IdxBucket *cur = &bk[level % 3];
+        for (int64_t t = 0; t < cur->n; ++t) {
+            int32_t idx = cur->v[t];
+            int32_t l = lab[idx];
+            if (l == 0) continue; /* already settled from a shorter entry */
+            lab[idx] = 0;
+            double d = best[idx];
+            for (int k = 0; k < 8; ++k) {
+                int64_t ni = idx + nb_off[k];
+                if (lab[ni] != l) continue;
+                double nd = d + nb_w[k];
+                if (nd < best[ni]) {
+                    best[ni] = nd;
+                    if (idx_bucket_push(&bk[(int64_t)nd % 3], (int32_t)ni) != 0) goto done;
                 }
             }
         }
+        cur->n = 0;
     }
 
-    free(best_d);
-    free(settled);
-    free(heap);
-    return 0;
+    for (int32_t y = 0; y < H; ++y) {
+        const int32_t *lr = labels + (int64_t)y * W;
+        const double *br = best + ((int64_t)y + 1) * PW + 1;
+        int32_t *cr = out_cl + (int64_t)y * W;
+        double *dr = out_dist + (int64_t)y * W;
+        for (int32_t x = 0; x < W; ++x) {
+            int reached = br[x] != INFINITY;
+            cr[x] = reached ? lr[x] : 0;
+            dr[x] = reached ? br[x] : (lr[x] > 0 ? -1.0 : 0.0);
+        }
+    }
+    rc = 0;
+done:
+    free(lab); free(best); free(bk[0].v); free(bk[1].v); free(bk[2].v);
+    return rc;
 }
 
 /* Exact 0-ULP replacement for centrosome.propagate(zeros, seed_labels, mask, 1) */
@@ -4057,6 +4479,113 @@ static void bilinear_resample_2d_exact_f32(
     }
 }
 
+/* Max-tree of `mask` (4-connected) for repeated grayscale reconstructions under one mask.
+ * order[k]: pixels by decreasing mask value; par[k]: rank of the parent (par[k] > k, or k for a root); lev[k]: value.
+ * Returns 0, or -1 when mask has NaN (the caller then uses vincent_reconstruct_4conn_f32). */
+static int maxtree_build_4conn_f32(
+    const float *mask, int32_t H, int32_t W,
+    int32_t *order, int32_t *par, float *lev,
+    int32_t *rank, int32_t *zpar, uint64_t *ka, uint64_t *kb
+) {
+    int32_t N = H * W;
+    uint32_t hist[3][2048];
+    memset(hist, 0, sizeof(hist));
+    for (int32_t i = 0; i < N; ++i) {
+        if (isnan(mask[i])) return -1;
+        uint32_t k = ~f32_to_sortable_u32(mask[i]); /* descending */
+        ka[i] = ((uint64_t)k << 32) | (uint32_t)i;
+        hist[0][k & 2047u]++;
+        hist[1][(k >> 11) & 2047u]++;
+        hist[2][k >> 22]++;
+    }
+    uint64_t *src = ka, *dst = kb;
+    for (int pass = 0; pass < 3; ++pass) {
+        int sh = 32 + 11 * pass;
+        uint32_t *h = hist[pass], acc = 0;
+        if (h[(src[0] >> sh) & 2047u] == (uint32_t)N) continue;
+        for (int d = 0; d < 2048; ++d) { uint32_t c = h[d]; h[d] = acc; acc += c; }
+        for (int32_t i = 0; i < N; ++i) {
+            uint64_t e = src[i];
+            dst[h[(e >> sh) & 2047u]++] = e;
+        }
+        uint64_t *t = src; src = dst; dst = t;
+    }
+    for (int32_t k = 0; k < N; ++k) {
+        int32_t p = (int32_t)(uint32_t)src[k];
+        order[k] = p;
+        lev[k] = mask[p];
+    }
+    /* Union-find over pixels, by size; zpar < 0 marks a set root holding -(size). top[root] is the rank of the set's
+     * lowest node so far, which is the one that gets the new parent. A neighbor counts once it has been processed. */
+    int32_t *top = rank; /* rank[] is only needed for the "processed" test, which zpar == 0 encodes instead */
+    memset(zpar, 0, (size_t)N * sizeof(int32_t));
+    for (int32_t k = 0; k < N; ++k) {
+        int32_t p = order[k], c = p % W;
+        int32_t nb[4], n = 0;
+        if (p >= W) nb[n++] = p - W;
+        if (p < N - W) nb[n++] = p + W;
+        if (c > 0) nb[n++] = p - 1;
+        if (c + 1 < W) nb[n++] = p + 1;
+        par[k] = k;
+        zpar[p] = -1;
+        top[p] = k;
+        int32_t root = p;
+        for (int32_t j = 0; j < n; ++j) {
+            int32_t q = nb[j];
+            if (zpar[q] == 0) continue;
+            while (zpar[q] > 0) { /* links are stored as pixel + 1 */
+                int32_t u = zpar[q] - 1;
+                if (zpar[u] > 0) zpar[q] = zpar[u];
+                q = u;
+            }
+            if (q == root) continue;
+            par[top[q]] = k;
+            if (zpar[q] < zpar[root]) { int32_t u = q; q = root; root = u; }
+            zpar[root] += zpar[q];
+            zpar[q] = root + 1;
+            top[root] = k;
+        }
+    }
+    return 0;
+}
+
+/* Reconstruction by dilation of `marker` under the tree's mask: a pixel's value is the maximum over its ancestors A
+ * (itself included) of min(level(A), max marker in A's component). Only selections of input values, so it equals the
+ * unique fixed point that vincent_reconstruct_4conn_f32 computes. m is scratch (N). */
+static void maxtree_reconstruct_f32(
+    const float *marker, int32_t N, const int32_t *order, const int32_t *par, const float *lev, float *m, float *out
+) {
+    for (int32_t k = 0; k < N; ++k) m[k] = marker[order[k]];
+    for (int32_t k = 0; k < N; ++k) {
+        int32_t q = par[k];
+        float v = m[k], u = m[q];
+        m[q] = (v > u) ? v : u;
+    }
+    for (int32_t k = N - 1; k >= 0; --k) {
+        float v = m[k], t = lev[k], u = (par[k] == k) ? -INFINITY : m[par[k]];
+        v = (v < t) ? v : t;
+        v = (u > v) ? u : v;
+        m[k] = v;
+        out[order[k]] = v;
+    }
+}
+
+/* dst = min over the 4-neighborhood (and the pixel itself), ignoring neighbors outside the image */
+static void erode_cross_f32(const float *restrict src, float *restrict dst, int32_t H, int32_t W) {
+    for (int32_t r = 0; r < H; ++r) {
+        const float *c = src + (int64_t)r * W;
+        const float *u = (r > 0) ? c - W : c, *d = (r + 1 < H) ? c + W : c;
+        float *o = dst + (int64_t)r * W;
+        for (int32_t x = 0; x < W; ++x) {
+            float m = c[x];
+            m = (u[x] < m) ? u[x] : m;
+            o[x] = (d[x] < m) ? d[x] : m;
+        }
+        for (int32_t x = 1; x < W; ++x) o[x] = (c[x - 1] < o[x]) ? c[x - 1] : o[x];
+        for (int32_t x = 0; x + 1 < W; ++x) o[x] = (c[x + 1] < o[x]) ? c[x + 1] : o[x];
+    }
+}
+
 /* Full C99 batched MeasureGranularity pipeline (0-ULP match to gpu_granularity_full_batch_f32 & stock CP 4.2.8) */
 int c99_granularity_full_batch_f32(
     const float *imgs_full,   /* (C, H, W) */
@@ -4102,10 +4631,14 @@ int c99_granularity_full_batch_f32(
     float *back_up = (float *)malloc(n_sub_1 * sizeof(float));
     int32_t *q_buf = (int32_t *)malloc((n_sub_1 + 2) * sizeof(int32_t));
     uint8_t *inq_buf = (uint8_t *)malloc(n_sub_1);
+    int32_t *tree_i = (int32_t *)malloc(4 * n_sub_1 * sizeof(int32_t)); /* order, par, rank, zpar */
+    float *tree_f = (float *)malloc(2 * n_sub_1 * sizeof(float));        /* lev, scratch */
+    uint64_t *tree_k = (uint64_t *)malloc(2 * n_sub_1 * sizeof(uint64_t));
 
-    if (!sub_raw || !mask_img || !ero_a || !ero_b || !rec || !back_a || !back_b || !back_up || !q_buf || !inq_buf) {
+    if (!tree_i || !tree_f || !tree_k || !sub_raw || !mask_img || !ero_a || !ero_b || !rec || !back_a || !back_b || !back_up || !q_buf || !inq_buf) {
         free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
         free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+        free(tree_i); free(tree_f); free(tree_k);
         return -1;
     }
 
@@ -4127,6 +4660,7 @@ int c99_granularity_full_batch_f32(
             disk_rank_filter_f32(back_b, back_h, back_w, radius, dx_table, 1, back_a) != 0) {
             free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
             free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+        free(tree_i); free(tree_f); free(tree_k);
             return -1;
         }
 
@@ -4152,23 +4686,20 @@ int c99_granularity_full_batch_f32(
         }
         out_start_means[c] = s_init * inv_n_sub;
 
+        /* The mask is the same for every step: build its max-tree once, then each reconstruction is two linear passes */
+        int has_tree = maxtree_build_4conn_f32(mask_img, sub_h, sub_w, tree_i, tree_i + n_sub_1, tree_f,
+                                               tree_i + 2 * n_sub_1, tree_i + 3 * n_sub_1, tree_k, tree_k + n_sub_1) == 0;
+
         for (int32_t step = 0; step < ng; ++step) {
-            for (int32_t r = 0; r < sub_h; ++r) {
-                int32_t ro = r * sub_w;
-                for (int32_t x = 0; x < sub_w; ++x) {
-                    int32_t idx = ro + x;
-                    float m = ero_a[idx];
-                    if (r > 0 && ero_a[idx - sub_w] < m) m = ero_a[idx - sub_w];
-                    if (r + 1 < sub_h && ero_a[idx + sub_w] < m) m = ero_a[idx + sub_w];
-                    if (x > 0 && ero_a[idx - 1] < m) m = ero_a[idx - 1];
-                    if (x + 1 < sub_w && ero_a[idx + 1] < m) m = ero_a[idx + 1];
-                    ero_b[idx] = m;
-                    rec[idx] = m;
-                }
-            }
+            erode_cross_f32(ero_a, ero_b, sub_h, sub_w);
             float *swp = ero_a; ero_a = ero_b; ero_b = swp;
 
-            vincent_reconstruct_4conn_f32(rec, mask_img, sub_h, sub_w, q_buf, inq_buf);
+            if (has_tree) {
+                maxtree_reconstruct_f32(ero_a, (int32_t)n_sub_1, tree_i, tree_i + n_sub_1, tree_f, tree_f + n_sub_1, rec);
+            } else {
+                memcpy(rec, ero_a, n_sub_1 * sizeof(float));
+                vincent_reconstruct_4conn_f32(rec, mask_img, sub_h, sub_w, q_buf, inq_buf);
+            }
 
             double s_step = 0.0;
             for (size_t i = 0; i < n_sub_1; ++i) {
@@ -4196,6 +4727,7 @@ int c99_granularity_full_batch_f32(
 
     free(sub_raw); free(mask_img); free(ero_a); free(ero_b); free(rec);
     free(back_a); free(back_b); free(back_up); free(q_buf); free(inq_buf);
+        free(tree_i); free(tree_f); free(tree_k);
     return 0;
 }
 
@@ -5164,4 +5696,271 @@ int otsu_runs_f64(const double *y, const int64_t *cnt, int64_t k, int64_t n, int
         free(buf);
         return 0;
     }
+}
+
+/* --------------------------------------------------------------------------
+ * 16. scipy.ndimage._measurements._select (per-label min/max and their positions), replicated exactly.
+ *
+ *  SciPy argsorts the whole image and lets the last (first) sorted element of a label win, so among tied extremes
+ *  the winner depends on NumPy's introsort. Labels whose extreme is unique need no sort. For the rest, the kernel
+ *  replays NumPy 1.24's aquicksort (median of 3, larger side pushed, insertion sort at <= 16 elements) and skips partitions
+ *  whose value range contains no tied extreme: partitions are disjoint, so skipping one changes no other.
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    double v;
+    int64_t i;
+} sel_item;
+
+#define SEL_SWAP(a, b) do { sel_item t_ = (a); (a) = (b); (b) = t_; } while (0)
+
+static int cmp_f64_asc(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* 1 if a marked value lies in [lo, hi] */
+static inline int sel_has_mark(const double *mk, int64_t n, double lo, double hi) {
+    int64_t a = 0, b = n;
+    while (a < b) {
+        int64_t m = (a + b) >> 1;
+        if (mk[m] < lo) a = m + 1; else b = m;
+    }
+    return a < n && mk[a] <= hi;
+}
+
+static int sel_replay_quicksort(sel_item *s, int64_t num, const double *mk, int64_t n_mk) {
+    sel_item *pl = s, *pr = s + num - 1;
+    struct { sel_item *l, *r; int depth; double lo, hi; } stack[128];
+    int sp = 0;
+    int cdepth = (num > 0) ? (63 - __builtin_clzll((unsigned long long)num)) * 2 : 0;
+    double lo = -INFINITY, hi = INFINITY;
+    for (;;) {
+        if (cdepth < 0) return -1; /* NumPy switches to heapsort: leave it to NumPy */
+        int skip = !sel_has_mark(mk, n_mk, lo, hi);
+        while (!skip && (pr - pl) > 15) {
+            sel_item *pm = pl + ((pr - pl) >> 1);
+            if (pm->v < pl->v) SEL_SWAP(*pm, *pl);
+            if (pr->v < pm->v) SEL_SWAP(*pr, *pm);
+            if (pm->v < pl->v) SEL_SWAP(*pm, *pl);
+            double vp = pm->v;
+            sel_item *pi = pl, *pj = pr - 1;
+            SEL_SWAP(*pm, *pj);
+            for (;;) {
+                do { ++pi; } while (pi->v < vp);
+                do { --pj; } while (vp < pj->v);
+                if (pi >= pj) break;
+                SEL_SWAP(*pi, *pj);
+            }
+            SEL_SWAP(*pi, *(pr - 1));
+            --cdepth;
+            if (sp >= 128) return -1;
+            stack[sp].depth = cdepth;
+            if (pi - pl < pr - pi) {
+                stack[sp].l = pi + 1; stack[sp].r = pr; stack[sp].lo = vp; stack[sp].hi = hi;
+                pr = pi - 1;
+                hi = vp;
+            } else {
+                stack[sp].l = pl; stack[sp].r = pi - 1; stack[sp].lo = lo; stack[sp].hi = vp;
+                pl = pi + 1;
+                lo = vp;
+            }
+            ++sp;
+            skip = !sel_has_mark(mk, n_mk, lo, hi);
+        }
+        if (!skip) {
+            for (sel_item *pi = pl + 1; pi <= pr; ++pi) {
+                sel_item x = *pi, *pj = pi;
+                while (pj > pl && x.v < (pj - 1)->v) { *pj = *(pj - 1); --pj; }
+                *pj = x;
+            }
+        }
+        if (sp == 0) return 0;
+        --sp;
+        pl = stack[sp].l; pr = stack[sp].r; cdepth = stack[sp].depth; lo = stack[sp].lo; hi = stack[sp].hi;
+    }
+}
+
+/* labels in 0..nlab-1. need[L] != 0: positions are wanted for label L. minpos/maxpos may be NULL.
+ * mins/maxs/minpos/maxpos have nlab entries, preset by the caller to the value for absent labels.
+ * Returns 0, or -1 (NaN, -0.0, heapsort depth, or allocation failure): use SciPy. */
+int nd_select_labels_f64(const double *v, const int32_t *labels, int64_t n, int64_t nlab, const uint8_t *need,
+                         double *mins, double *maxs, int64_t *minpos, int64_t *maxpos) {
+    int rc = -1;
+    int64_t want_pos = (minpos || maxpos) ? nlab : 1;
+    double *lo = (double *)malloc((size_t)nlab * sizeof(double));
+    double *hi = (double *)malloc((size_t)nlab * sizeof(double));
+    int64_t *plo = (int64_t *)malloc((size_t)want_pos * sizeof(int64_t));
+    int64_t *phi = (int64_t *)malloc((size_t)want_pos * sizeof(int64_t));
+    uint8_t *tie = (uint8_t *)calloc((size_t)nlab, 1); /* bit 0: tied min, bit 1: tied max */
+    double *mk = (double *)malloc((size_t)(2 * nlab) * sizeof(double));
+    sel_item *s = NULL;
+    if (!lo || !hi || !plo || !phi || !tie || !mk) goto done;
+    for (int64_t l = 0; l < nlab; ++l) { lo[l] = INFINITY; hi[l] = -INFINITY; }
+    int bad = 0;
+    if (minpos || maxpos) {
+        for (int64_t l = 0; l < nlab; ++l) plo[l] = phi[l] = -1;
+        for (int64_t k = 0; k < n; ++k) {
+            double x = v[k];
+            int32_t l = labels[k];
+            bad |= (x != x) | (x == 0.0 && signbit(x));
+            if (x < lo[l] || plo[l] < 0) { lo[l] = x; plo[l] = k; tie[l] &= 2; }
+            else if (x == lo[l]) tie[l] |= 1;
+            if (x > hi[l] || phi[l] < 0) { hi[l] = x; phi[l] = k; tie[l] &= 1; }
+            else if (x == hi[l]) tie[l] |= 2;
+        }
+    } else {
+        uint8_t *present = tie;
+        for (int64_t k = 0; k < n; ++k) {
+            double x = v[k];
+            int32_t l = labels[k];
+            bad |= (x != x) | (x == 0.0 && signbit(x));
+            lo[l] = (x < lo[l]) ? x : lo[l];
+            hi[l] = (x > hi[l]) ? x : hi[l];
+            present[l] = 1;
+        }
+        if (bad) goto done;
+        for (int64_t l = 0; l < nlab; ++l) {
+            if (!present[l]) continue;
+            if (mins) mins[l] = lo[l];
+            if (maxs) maxs[l] = hi[l];
+        }
+        rc = 0;
+        goto done;
+    }
+    if (bad) goto done;
+    int64_t n_mk = 0;
+    for (int64_t l = 0; l < nlab; ++l) {
+        if (phi[l] < 0) { tie[l] = 0; continue; }
+        if (mins) mins[l] = lo[l];
+        if (maxs) maxs[l] = hi[l];
+        if (minpos) minpos[l] = plo[l];
+        if (maxpos) maxpos[l] = phi[l];
+        if (!need[l]) { tie[l] = 0; continue; }
+        if (!minpos) tie[l] &= 2;
+        if (!maxpos) tie[l] &= 1;
+        if (tie[l] & 1) mk[n_mk++] = lo[l];
+        if (tie[l] & 2) mk[n_mk++] = hi[l];
+    }
+    if (n_mk > 0) {
+        qsort(mk, (size_t)n_mk, sizeof(double), cmp_f64_asc);
+        s = (sel_item *)malloc((size_t)n * sizeof(sel_item));
+        if (!s) goto done;
+        for (int64_t k = 0; k < n; ++k) { s[k].v = v[k]; s[k].i = k; }
+        if (sel_replay_quicksort(s, n, mk, n_mk) != 0) goto done;
+        for (int64_t k = 0; k < n; ++k) {
+            int32_t l = labels[s[k].i];
+            if ((tie[l] & 2) && s[k].v == hi[l]) maxpos[l] = s[k].i; /* last one wins */
+        }
+        for (int64_t k = n - 1; minpos && k >= 0; --k) {
+            int32_t l = labels[s[k].i];
+            if ((tie[l] & 1) && s[k].v == lo[l]) minpos[l] = s[k].i; /* first one wins */
+        }
+    }
+    rc = 0;
+done:
+    free(lo); free(hi); free(plo); free(phi); free(tie); free(mk); free(s);
+    return rc;
+}
+
+/* --------------------------------------------------------------------------
+ * 17. scipy.ndimage.correlate1d on 2-D float images with symmetric weights, replicated exactly: each output is
+ *     x[0]*w[0] + (x[-r]+x[r])*w[-r] + ... + (x[-1]+x[1])*w[-1], added in that order in double precision.
+ *     Several outputs are computed side by side; no output's own additions are reordered.
+ * -------------------------------------------------------------------------- */
+#define CORR_LANES 16
+
+/* x points at the first of CORR_LANES centers; elements x[t + j*stride] hold offset j. fw[-j] = weight at offset -j */
+static inline void corr_sym_block(const double *x, int64_t stride, const double *fw, int64_t r, double *out) {
+#ifdef __AVX2__
+    const __m256d w0 = _mm256_set1_pd(fw[0]);
+    __m256d a0 = _mm256_mul_pd(_mm256_loadu_pd(x), w0), a1 = _mm256_mul_pd(_mm256_loadu_pd(x + 4), w0);
+    __m256d a2 = _mm256_mul_pd(_mm256_loadu_pd(x + 8), w0), a3 = _mm256_mul_pd(_mm256_loadu_pd(x + 12), w0);
+    for (int64_t j = r; j >= 1; --j) {
+        const double *m = x - j * stride, *p = x + j * stride;
+        const __m256d w = _mm256_set1_pd(fw[-j]);
+        a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_add_pd(_mm256_loadu_pd(m), _mm256_loadu_pd(p)), w));
+        a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_add_pd(_mm256_loadu_pd(m + 4), _mm256_loadu_pd(p + 4)), w));
+        a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_add_pd(_mm256_loadu_pd(m + 8), _mm256_loadu_pd(p + 8)), w));
+        a3 = _mm256_add_pd(a3, _mm256_mul_pd(_mm256_add_pd(_mm256_loadu_pd(m + 12), _mm256_loadu_pd(p + 12)), w));
+    }
+    _mm256_storeu_pd(out, a0); _mm256_storeu_pd(out + 4, a1);
+    _mm256_storeu_pd(out + 8, a2); _mm256_storeu_pd(out + 12, a3);
+#else
+    for (int t = 0; t < CORR_LANES; ++t) {
+        double a = x[t] * fw[0];
+        for (int64_t j = r; j >= 1; --j) a += (x[t - j * stride] + x[t + j * stride]) * fw[-j];
+        out[t] = a;
+    }
+#endif
+}
+
+/* source index for position i outside 0..n-1, or -1 for the constant value. SciPy codes: 0 nearest, 2 reflect, 4 constant */
+static inline int64_t corr_ext_index(int64_t i, int64_t n, int mode) {
+    if (i >= 0 && i < n) return i;
+    if (mode == 4) return -1;
+    if (mode == 0) return i < 0 ? 0 : n - 1;
+    int64_t p = 2 * n;
+    i %= p;
+    if (i < 0) i += p;
+    return i < n ? i : p - 1 - i;
+}
+
+/* in/out: is_f32 flags select float32 or float64 storage. `in` and `out` may be the same array. */
+int correlate1d_sym_2d(const void *in, int in_f32, int64_t H, int64_t W, int axis, const double *weights, int64_t nw,
+                       int mode, double cval, void *out, int out_f32) {
+    if (H <= 0 || W <= 0 || nw < 1 || !(nw & 1) || (mode != 0 && mode != 2 && mode != 4)) return -1;
+    const int64_t r = nw / 2;
+    const double *fw = weights + r;
+    for (int64_t j = 1; j <= r; ++j)
+        if (!(fabs(fw[j] - fw[-j]) <= 2.220446049250313e-16)) return -1;
+#define CORR_GET(idx) (in_f32 ? (double)((const float *)in)[idx] : ((const double *)in)[idx])
+#define CORR_PUT(idx, val) do { if (out_f32) ((float *)out)[idx] = (float)(val); else ((double *)out)[idx] = (val); } while (0)
+    double res[CORR_LANES];
+    if (axis == 1) {
+        double *line = (double *)malloc((size_t)(W + 2 * r + CORR_LANES) * sizeof(double));
+        if (!line) return -1;
+        for (int64_t k = W + 2 * r; k < W + 2 * r + CORR_LANES; ++k) line[k] = 0.0;
+        for (int64_t y = 0; y < H; ++y) {
+            const int64_t base = y * W;
+            for (int64_t x = 0; x < W; ++x) line[r + x] = CORR_GET(base + x);
+            for (int64_t k = 1; k <= r; ++k) {
+                int64_t a = corr_ext_index(-k, W, mode), b = corr_ext_index(W - 1 + k, W, mode);
+                line[r - k] = a < 0 ? cval : line[r + a];
+                line[r + W - 1 + k] = b < 0 ? cval : line[r + b];
+            }
+            for (int64_t x = 0; x < W; x += CORR_LANES) {
+                corr_sym_block(line + r + x, 1, fw, r, res);
+                int64_t m = (W - x < CORR_LANES) ? W - x : CORR_LANES;
+                for (int64_t t = 0; t < m; ++t) CORR_PUT(base + x + t, res[t]);
+            }
+        }
+        free(line);
+    } else {
+        double *cols = (double *)malloc((size_t)(H + 2 * r) * CORR_LANES * sizeof(double));
+        if (!cols) return -1;
+        for (int64_t x = 0; x < W; x += CORR_LANES) {
+            int64_t m = (W - x < CORR_LANES) ? W - x : CORR_LANES;
+            for (int64_t y = 0; y < H; ++y) {
+                double *c = cols + (r + y) * CORR_LANES;
+                for (int64_t t = 0; t < m; ++t) c[t] = CORR_GET(y * W + x + t);
+                for (int64_t t = m; t < CORR_LANES; ++t) c[t] = 0.0;
+            }
+            for (int64_t k = 1; k <= r; ++k) {
+                for (int side = 0; side < 2; ++side) {
+                    int64_t at = side ? H - 1 + k : -k, a = corr_ext_index(at, H, mode);
+                    double *c = cols + (r + at) * CORR_LANES;
+                    if (a < 0) for (int64_t t = 0; t < CORR_LANES; ++t) c[t] = cval;
+                    else memcpy(c, cols + (r + a) * CORR_LANES, CORR_LANES * sizeof(double));
+                }
+            }
+            for (int64_t y = 0; y < H; ++y) {
+                corr_sym_block(cols + (r + y) * CORR_LANES, CORR_LANES, fw, r, res);
+                for (int64_t t = 0; t < m; ++t) CORR_PUT(y * W + x + t, res[t]);
+            }
+        }
+        free(cols);
+    }
+#undef CORR_GET
+#undef CORR_PUT
+    return 0;
 }

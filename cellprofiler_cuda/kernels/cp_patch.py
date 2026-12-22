@@ -195,6 +195,13 @@ def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:
     lib.median_f32_exact.restype = ctypes.c_int
     lib.watershed_raveled_exact.argtypes = [c_vp, c_vp, ctypes.c_int64, c_vp, ctypes.c_int64, c_vp, c_vp, ctypes.c_int64]
     lib.watershed_raveled_exact.restype = ctypes.c_int
+    lib.nd_select_labels_f64.argtypes = [c_vp, c_vp, ctypes.c_int64, ctypes.c_int64, c_vp, c_vp, c_vp, c_vp, c_vp]
+    lib.nd_select_labels_f64.restype = ctypes.c_int
+    lib.correlate1d_sym_2d.argtypes = [
+        c_vp, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, c_vp, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_double, c_vp, ctypes.c_int,
+    ]
+    lib.correlate1d_sym_2d.restype = ctypes.c_int
     lib.otsu_sorted_runs_f32.argtypes = [c_vp, ctypes.c_int64, c_vp, c_vp, c_vp]
     lib.otsu_sorted_runs_f32.restype = ctypes.c_int64
     lib.otsu_runs_f64.argtypes = [c_vp, c_vp, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, c_vp]
@@ -3916,6 +3923,91 @@ def _patch_centrosome_otsu(lib: ctypes.CDLL) -> None:
     cth.get_otsu_threshold = fast_get_otsu_threshold
 
 
+def _patch_scipy_ndimage(lib: ctypes.CDLL) -> None:
+    """Exact C paths for two scipy.ndimage 1.9 internals used all over CellProfiler and centrosome.
+
+    `_measurements._select` (minimum/maximum/extrema and their positions per label) argsorts the whole image; ties
+    between equal extremes are resolved by NumPy 1.24's introsort, which the C kernel replays. `_filters.correlate1d`
+    (every Gaussian filter) with symmetric weights keeps SciPy's order of additions. Anything else (medians, scalar or
+    missing index, NaN, -0.0, 3-D, other dtypes or border modes) goes to SciPy.
+    """
+    import scipy
+    import scipy.ndimage._filters as flt
+    import scipy.ndimage._measurements as mea
+
+    if not scipy.__version__.startswith("1.9.") or getattr(mea._select, "_cp_cuda_exact", False):
+        return
+    orig_select, orig_corr = mea._select, flt.correlate1d
+    replay_ok = np.__version__.startswith("1.24.")
+
+    def _select(input, labels=None, index=None, find_min=False, find_max=False,
+                find_min_positions=False, find_max_positions=False, find_median=False):
+        find_pos = find_min_positions or find_max_positions
+        if (
+            not find_median and labels is not None and index is not None and not np.isscalar(index)
+            and type(input) is np.ndarray and type(labels) is np.ndarray and input.dtype.char in "fd"
+            and labels.dtype.kind in "iu" and labels.dtype.isnative and input.shape == labels.shape
+            and 0 < input.size < 2 ** 31 and (replay_ok or not find_pos)
+        ):
+            lmax = int(labels.max())
+            if lmax <= labels.size and (labels.dtype.kind == "u" or int(labels.min()) >= 0):
+                idxs = np.asanyarray(index, np.int_).copy()
+                found = (idxs >= 0) & (idxs <= lmax)
+                idxs[~found] = lmax + 1
+                nlab = lmax + 2
+                v = np.ascontiguousarray(input, dtype=np.float64)
+                lb = np.ascontiguousarray(labels, dtype=np.int32)
+                need = np.zeros(nlab, np.uint8)
+                need[idxs] = 1
+                mins, maxs = np.zeros(nlab), np.zeros(nlab)
+                minpos = np.zeros(nlab, np.int64) if find_min_positions else None
+                maxpos = np.zeros(nlab, np.int64) if find_max_positions else None
+                if lib.nd_select_labels_f64(
+                    v.ctypes.data, lb.ctypes.data, v.size, nlab, need.ctypes.data, mins.ctypes.data, maxs.ctypes.data,
+                    minpos.ctypes.data if find_min_positions else None,
+                    maxpos.ctypes.data if find_max_positions else None,
+                ) == 0:
+                    result = []
+                    if find_min:
+                        result += [mins.astype(input.dtype)[idxs]]
+                    if find_min_positions:
+                        result += [minpos[idxs]]
+                    if find_max:
+                        result += [maxs.astype(input.dtype)[idxs]]
+                    if find_max_positions:
+                        result += [maxpos[idxs]]
+                    return result
+        return orig_select(input, labels, index, find_min, find_max, find_min_positions, find_max_positions, find_median)
+
+    def correlate1d(input, weights, axis=-1, output=None, mode="reflect", cval=0.0, origin=0):
+        code = {"nearest": 0, "reflect": 2, "grid-mirror": 2, "constant": 4}.get(mode) if isinstance(mode, str) else None
+        if (
+            code is not None and origin == 0 and type(input) is np.ndarray and input.ndim == 2 and input.size > 0
+            and input.dtype.char in "fd" and input.dtype.isnative and input.flags.c_contiguous
+            and axis in (0, 1, -1, -2)
+            and (output is None or (
+                type(output) is np.ndarray and output.shape == input.shape and output.dtype.char in "fd"
+                and output.dtype.isnative and output.flags.c_contiguous and output.flags.writeable
+                and (output is input or not np.may_share_memory(output, input))))
+        ):
+            w = np.asarray(weights)
+            if w.ndim == 1 and w.size % 2 == 1 and w.dtype.kind in "fiu":
+                w = np.ascontiguousarray(w, dtype=np.float64)
+                out = np.empty_like(input) if output is None else output
+                if lib.correlate1d_sym_2d(
+                    input.ctypes.data, int(input.dtype.char == "f"), input.shape[0], input.shape[1], axis % 2,
+                    w.ctypes.data, w.size, code, float(cval), out.ctypes.data, int(out.dtype.char == "f"),
+                ) == 0:
+                    return out
+        return orig_corr(input, weights, axis, output, mode, cval, origin)
+
+    _select._cp_cuda_exact = True
+    correlate1d.__doc__ = orig_corr.__doc__
+    mea._select = _select
+    flt.correlate1d = correlate1d
+    scipy.ndimage.correlate1d = correlate1d
+
+
 def _patch_skimage_watershed(lib: ctypes.CDLL) -> None:
     """Replace scikit-image 0.18's Cython watershed_raveled with an exact C replica (same binary heap and
     (value, age) ordering, so identical labels including ties between equal-valued markers). Only the plain
@@ -3982,5 +4074,6 @@ def apply_cp_accel_patches(
     _patch_object_relations(lib)
     _patch_skimage_watershed(lib)
     _patch_centrosome_otsu(lib)
+    _patch_scipy_ndimage(lib)
     _PATCHED = True
     return lib

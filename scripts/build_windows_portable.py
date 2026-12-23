@@ -61,7 +61,6 @@ PINNED_CP429_DEPS = [
     "Jinja2>=2.11.2",
     "joblib>=0.13",
     "prokaryote==2.4.4",
-    "python-bioformats==4.1.0",
     "requests>=2.22",
     "sentry-sdk==0.18.0",
     "six",
@@ -180,10 +179,10 @@ def build_bundle(repo_root: Path, output_zip: Path, *, skip_self_test: bool = Fa
         # 3. Install pinned CellProfiler 4.2.9 stack + cellprofiler-fast (with bundled Windows DLL)
         _run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip", "setuptools<70", "wheel"], env=build_env)
         _run([str(py_exe), "-m", "pip", "install", *PINNED_CP429_DEPS], env=build_env)
-        # Compile python-javabridge against host JDK + MSVC; wxPython & mysqlclient are not needed headless
+        # Compile python-javabridge against pinned NumPy 1.24.4 + host JDK + MSVC (no build isolation -> avoids NumPy 2.x)
         _run([str(py_exe), "-m", "pip", "install", "cython<3"], env=build_env)
         _run([str(py_exe), "-m", "pip", "install", "--no-build-isolation", "python-javabridge==4.0.3"], env=build_env)
-        _run([str(py_exe), "-m", "pip", "install", "--no-deps", "cellprofiler-core==4.2.9", "cellprofiler==4.2.9"], env=build_env)
+        _run([str(py_exe), "-m", "pip", "install", "--no-deps", "python-bioformats==4.1.0", "cellprofiler-core==4.2.9", "cellprofiler==4.2.9"], env=build_env)
         _run([str(py_exe), "-m", "pip", "install", "--no-deps", str(repo_root)], env=build_env)
 
         _write_launchers(bundle)

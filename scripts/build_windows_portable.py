@@ -57,6 +57,7 @@ PINNED_CP429_DEPS = [
     "imageio>=2.5,<2.35",
     "boto3>=1.12.28",
     "docutils==0.15.2",
+    "future>=0.18.2",
     "inflect<7,>=2.1",
     "Jinja2>=2.11.2",
     "joblib>=0.13",

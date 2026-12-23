@@ -86,6 +86,11 @@ def _write_launchers(bundle_root: Path) -> None:
         'Set sh = CreateObject("WScript.Shell")\n'
         'Set fso = CreateObject("Scripting.FileSystemObject")\n'
         'here = fso.GetParentFolderName(WScript.ScriptFullName)\n'
+        'Set env = sh.Environment("PROCESS")\n'
+        'env("JAVA_HOME") = here & "\\jre"\n'
+        'env("CP_JAVA_HOME") = here & "\\jre"\n'
+        'env("JDK_HOME") = here & "\\jre"\n'
+        'env("PATH") = here & "\\jre\\bin;" & here & "\\jre\\bin\\server;" & here & "\\python;" & env("PATH")\n'
         'pyw = here & "\\python\\pythonw.exe"\n'
         'sh.Run """" & pyw & """ -m cellprofiler_fast.gui", 0, False\n',
         encoding="utf-8",
@@ -95,6 +100,8 @@ def _write_launchers(bundle_root: Path) -> None:
         "setlocal\r\n"
         'set "HERE=%~dp0"\r\n'
         'set "JAVA_HOME=%HERE%jre"\r\n'
+        'set "CP_JAVA_HOME=%HERE%jre"\r\n'
+        'set "JDK_HOME=%HERE%jre"\r\n'
         'set "PATH=%HERE%jre\\bin;%HERE%jre\\bin\\server;%HERE%python;%HERE%python\\Scripts;%PATH%"\r\n'
         'start "" "%HERE%python\\pythonw.exe" -m cellprofiler_fast.gui\r\n',
         encoding="utf-8",
@@ -104,6 +111,8 @@ def _write_launchers(bundle_root: Path) -> None:
         "setlocal\r\n"
         'set "HERE=%~dp0"\r\n'
         'set "JAVA_HOME=%HERE%jre"\r\n'
+        'set "CP_JAVA_HOME=%HERE%jre"\r\n'
+        'set "JDK_HOME=%HERE%jre"\r\n'
         'set "PATH=%HERE%jre\\bin;%HERE%jre\\bin\\server;%HERE%python;%HERE%python\\Scripts;%PATH%"\r\n'
         '"%HERE%python\\python.exe" -m cellprofiler_fast.cli %*\r\n',
         encoding="utf-8",

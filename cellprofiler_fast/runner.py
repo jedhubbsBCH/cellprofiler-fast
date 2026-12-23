@@ -1353,18 +1353,28 @@ def _local_cp_env() -> Dict[str, str]:
         env.setdefault("MPLCONFIGDIR", str(mpl_dir))
         # Auto-wire portable OpenJDK bundled alongside Python inside cellprofiler-fast-win64.zip
         py_dir = Path(_local_cp_python()).resolve().parent
+        bundled_jre: Optional[Path] = None
         for cand_base in (py_dir, py_dir.parent):
             for jname in ("jre", "jdk", "Library"):
                 jdir = cand_base / jname
                 if (jdir / "bin" / "server" / "jvm.dll").is_file() or (jdir / "bin" / "java.exe").is_file():
-                    env.setdefault("JAVA_HOME", str(jdir))
-                    j_bins = [str(jdir / "bin")]
-                    if (jdir / "bin" / "server").is_dir():
-                        j_bins.append(str(jdir / "bin" / "server"))
-                    env["PATH"] = os.pathsep.join(j_bins + [env.get("PATH", "")])
+                    bundled_jre = jdir
                     break
-            if "JAVA_HOME" in env:
+            if bundled_jre is not None:
                 break
+        if bundled_jre is not None:
+            jstr = str(bundled_jre)
+            env["JAVA_HOME"] = jstr
+            env["CP_JAVA_HOME"] = jstr
+            env["JDK_HOME"] = jstr
+            j_bins = [str(bundled_jre / "bin")]
+            if (bundled_jre / "bin" / "server").is_dir():
+                j_bins.append(str(bundled_jre / "bin" / "server"))
+            env["PATH"] = os.pathsep.join(j_bins + [env.get("PATH", "")])
+        elif env.get("JAVA_HOME"):
+            # python-javabridge's find_jdk() on Windows checks JDK_HOME (ignoring JAVA_HOME)
+            env.setdefault("JDK_HOME", env["JAVA_HOME"])
+            env.setdefault("CP_JAVA_HOME", env["JAVA_HOME"])
     else:
         env["HOME"] = "/tmp"
         env["MPLCONFIGDIR"] = "/tmp/mpl"

@@ -200,9 +200,9 @@ def build_bundle(repo_root: Path, output_zip: Path, *, skip_self_test: bool = Fa
             ]
         )
 
-        # 4. Self-test inside the portable bundle (no Docker, no system Python)
+        # 4. Self-test inside the portable bundle (no Docker, no system Python, cwd=bundle so site-packages is imported)
         if not skip_self_test:
-            _run([str(py_exe), "-m", "cellprofiler_fast.cli", "info"], env=env)
+            _run([str(py_exe), "-m", "cellprofiler_fast.cli", "info"], env=env, cwd=bundle)
             _run(
                 [
                     str(py_exe),
@@ -212,6 +212,7 @@ def build_bundle(repo_root: Path, output_zip: Path, *, skip_self_test: bool = Fa
                     "print('WIN_DLL_LOADED_OK=', lib._name)",
                 ],
                 env=env,
+                cwd=bundle,
             )
 
         # 5. Trim caches and package into zip

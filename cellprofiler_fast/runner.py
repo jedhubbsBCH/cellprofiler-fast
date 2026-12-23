@@ -109,8 +109,8 @@ def _user_cache_dir(*, create: bool = True) -> Path:
 
 
 def c99_source_hash() -> str:
-    """Return 12-hex SHA-256 digest of `_cp_kernels.c` for cross-version cache isolation."""
-    return hashlib.sha256(CP_ACCEL_SRC.read_bytes()).hexdigest()[:12]
+    """Return 12-hex SHA-256 digest of `_cp_kernels.c` (LF-normalized) for cross-platform cache isolation."""
+    return hashlib.sha256(CP_ACCEL_SRC.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
 
 
 def prebuilt_c99_so_path() -> Path:

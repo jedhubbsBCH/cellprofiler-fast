@@ -54,7 +54,7 @@ def _default_so_path() -> Path:
     ext = "dll" if is_win else "so"
     plat_dir = "win_amd64" if is_win else "linux_x86_64"
     if c_src.is_file():
-        h = hashlib.sha256(c_src.read_bytes()).hexdigest()[:12]
+        h = hashlib.sha256(c_src.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
         prebuilt = kdir / "prebuilt" / plat_dir / f"_cp_kernels_cp428_{h}.{ext}"
         if prebuilt.is_file():
             return prebuilt

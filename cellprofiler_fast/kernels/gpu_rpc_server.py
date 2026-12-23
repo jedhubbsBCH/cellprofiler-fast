@@ -53,8 +53,8 @@ _CUDA_COMPILE_LOCK = threading.Lock()
 
 
 def cuda_source_hash() -> str:
-    """Return 12-hex SHA-256 digest of `_cp_cuda_kernels.cu` for cross-version cache isolation."""
-    return hashlib.sha256(CUDA_SRC.read_bytes()).hexdigest()[:12]
+    """Return 12-hex SHA-256 digest of `_cp_cuda_kernels.cu` (LF-normalized) for cross-platform cache isolation."""
+    return hashlib.sha256(CUDA_SRC.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
 
 
 def prebuilt_cuda_so_path() -> Path:

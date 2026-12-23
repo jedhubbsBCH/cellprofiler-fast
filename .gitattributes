@@ -1,0 +1,13 @@
+* text=auto
+*.c text eol=lf
+*.cu text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.cppipe text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.bat text eol=crlf
+*.vbs text eol=crlf
+*.so binary
+*.dll binary

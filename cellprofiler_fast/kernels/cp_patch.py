@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -49,12 +50,15 @@ def _default_so_path() -> Path:
         return Path(env_path)
     kdir = Path(__file__).resolve().parent
     c_src = kdir / "_cp_kernels.c"
+    is_win = sys.platform == "win32"
+    ext = "dll" if is_win else "so"
+    plat_dir = "win_amd64" if is_win else "linux_x86_64"
     if c_src.is_file():
         h = hashlib.sha256(c_src.read_bytes()).hexdigest()[:12]
-        prebuilt = kdir / "prebuilt" / "linux_x86_64" / f"_cp_kernels_cp428_{h}.so"
+        prebuilt = kdir / "prebuilt" / plat_dir / f"_cp_kernels_cp428_{h}.{ext}"
         if prebuilt.is_file():
             return prebuilt
-    return kdir / "_cp_kernels_cp428.so"
+    return kdir / f"_cp_kernels_cp428.{ext}"
 
 
 def load_cp_kernels(so_path: Optional[Path] = None) -> ctypes.CDLL:

@@ -57,6 +57,14 @@ cp4-fast plate --input-dir /path/to/plate/Images --output-dir /path/to/results
 
 This finds the wells, sites and channels, computes the illumination maps, and runs the analysis. It writes merged `Image.csv`, `Cells.csv`, `Nuclei.csv` and `Cytoplasm.csv` files plus Parquet copies.
 
+**Point-and-click desktop window (no command line):**
+
+```bash
+cp4-fast-gui          # or: cp4-fast gui
+```
+
+Pick an Images folder, keep the bundled JUMP pipeline (or pick a custom `.cppipe`), pick an Output folder, and click **Run Plate**. On Windows, the package also bundles a prebuilt x64 C99 DLL (`_cp_kernels_cp428_*.dll`), `spawn` worker-pool support, and a portable zero-Docker zip builder (`scripts/build_windows_portable.py`).
+
 **Your own pipelines:**
 
 ```bash

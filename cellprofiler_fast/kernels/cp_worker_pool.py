@@ -33,6 +33,28 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
+def _mp_start_method() -> str:
+    """Return 'spawn' on Windows (or when CP_FAST_MP_START=spawn), else 'fork' on POSIX."""
+    override = os.environ.get("CP_FAST_MP_START", "").strip().lower()
+    if override in ("spawn", "fork", "forkserver"):
+        return override
+    if sys.platform == "win32" or "fork" not in mp.get_all_start_methods():
+        return "spawn"
+    return "fork"
+
+
+def _close_memmap(mm: object) -> None:
+    """Flush and release underlying mmap handle so Windows permits immediate temp-dir cleanup."""
+    try:
+        if hasattr(mm, "flush"):
+            mm.flush()  # type: ignore[attr-defined]
+        raw_mm = getattr(mm, "_mmap", None)
+        if raw_mm is not None:
+            raw_mm.close()
+    except Exception:
+        pass
+
+
 def _set_single_thread_env() -> None:
     for var in (
         "OMP_NUM_THREADS",
@@ -85,8 +107,8 @@ def _illum_resize_worker(
         return len(indexed_rows)
     finally:
         for mm in mmaps.values():
-            mm.flush()
-            del mm
+            _close_memmap(mm)
+        mmaps.clear()
 
 
 def run_illumination_mapreduce(
@@ -422,7 +444,7 @@ def run_illumination_mapreduce(
         if len(tasks) == 1:
             total_count = _illum_resize_worker(tasks[0])
         else:
-            ctx = mp.get_context("fork")
+            ctx = mp.get_context(_mp_start_method())
             with ctx.Pool(processes=len(tasks)) as pool:
                 for cnt in pool.map(_illum_resize_worker, tasks):
                     total_count += cnt
@@ -490,6 +512,7 @@ def run_illumination_mapreduce(
                         else:
                             skimage.io.imsave(str(out_path), pixels, **save_kwargs)
             finally:
+                _close_memmap(tiles)
                 del tiles
     finally:
         shutil.rmtree(mmap_dir, ignore_errors=True)
@@ -575,8 +598,19 @@ def _analysis_worker_loop(
     task_q: "mp.Queue[Optional[int]]",
     result_q: "mp.Queue[Tuple[int, int, float, Optional[str], List[str]]]",
     done_counter: object = None,
+    worker_cfg: Optional[Tuple[str, List[str], List[List[str]], str, bool, str]] = None,
 ) -> None:
     """Persistent worker loop: pulls 1 FOV index at a time, runs CP pipeline, streams into shard_{worker_id:03d}."""
+    global _WORKER_PIPE_PATH, _WORKER_HEADER, _WORKER_ROWS, _WORKER_STAGE_DIR, _WORKER_ACCEL, _WORKER_GPU_SOCKET
+    if worker_cfg is not None:
+        (
+            _WORKER_PIPE_PATH,
+            _WORKER_HEADER,
+            _WORKER_ROWS,
+            _WORKER_STAGE_DIR,
+            _WORKER_ACCEL,
+            _WORKER_GPU_SOCKET,
+        ) = worker_cfg
     _set_single_thread_env()
     import cellprofiler_core.preferences as cpprefs
     cpprefs.set_headless()
@@ -877,15 +911,17 @@ def run_analysis_pool(
     global _WORKER_PIPE_PATH, _WORKER_HEADER, _WORKER_ROWS, _WORKER_STAGE_DIR, _WORKER_ACCEL, _WORKER_GPU_SOCKET
 
     _set_single_thread_env()
-    # Pre-import CellProfiler modules once before fork so all 48 workers share read-only pages via COW!
-    import cellprofiler_core.preferences as cpprefs
-    cpprefs.set_headless()
-    import cellprofiler_core.pipeline  # noqa: F401
-    import cellprofiler_core.modules  # noqa: F401
-    import cellprofiler.modules  # noqa: F401
-    if accelerated:
-        from cellprofiler_fast.kernels.cp_patch import apply_cp_accel_patches
-        apply_cp_accel_patches(enable_fast_tiff=True)
+    start_method = _mp_start_method()
+    if start_method == "fork":
+        # Pre-import CellProfiler modules once before fork so all workers share read-only pages via COW!
+        import cellprofiler_core.preferences as cpprefs
+        cpprefs.set_headless()
+        import cellprofiler_core.pipeline  # noqa: F401
+        import cellprofiler_core.modules  # noqa: F401
+        import cellprofiler.modules  # noqa: F401
+        if accelerated:
+            from cellprofiler_fast.kernels.cp_patch import apply_cp_accel_patches
+            apply_cp_accel_patches(enable_fast_tiff=True)
 
     with open(load_data_csv, "r", encoding="utf-8", newline="") as fh:
         reader = csv.reader(fh)
@@ -904,9 +940,14 @@ def run_analysis_pool(
     _WORKER_STAGE_DIR = str(stage_dir.resolve())
     _WORKER_ACCEL = bool(accelerated)
     _WORKER_GPU_SOCKET = str(gpu_socket)
+    worker_cfg = (
+        None
+        if start_method == "fork"
+        else (_WORKER_PIPE_PATH, _WORKER_HEADER, _WORKER_ROWS, _WORKER_STAGE_DIR, _WORKER_ACCEL, _WORKER_GPU_SOCKET)
+    )
 
     t0 = time.perf_counter()
-    ctx = mp.get_context("fork")
+    ctx = mp.get_context(start_method)
     task_q: "mp.Queue[Optional[int]]" = ctx.Queue()
     result_q: "mp.Queue[Tuple[int, int, float, Optional[str], List[str]]]" = ctx.Queue()
     done_counter = ctx.Value("i", 0)
@@ -917,11 +958,11 @@ def run_analysis_pool(
         task_q.put(None)
 
     print(
-        f"[cp_accel] Starting CellProfiler 4.2.8 analysis: {n_fovs} FOVs across {eff_workers} workers",
+        f"[cp_accel] Starting CellProfiler 4.2 analysis: {n_fovs} FOVs across {eff_workers} workers ({start_method})",
         flush=True,
     )
     procs = [
-        ctx.Process(target=_analysis_worker_loop, args=(wid, task_q, result_q, done_counter))
+        ctx.Process(target=_analysis_worker_loop, args=(wid, task_q, result_q, done_counter, worker_cfg))
         for wid in range(eff_workers)
     ]
     for p in procs:

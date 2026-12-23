@@ -16,6 +16,7 @@ from .parity import verify_csv_directories_parity
 from .runner import (
     CP_DOCKER_IMAGE,
     ensure_cp_accel_so,
+    has_usable_prebuilt_c99_dll,
     has_usable_prebuilt_c99_so,
     resolve_container_backend,
     resolve_gpu_device,
@@ -77,6 +78,7 @@ def _cmd_info() -> int:
         "container_backend": {"kind": runtime_kind, "binary": runtime_bin},
         "default_backend": auto_gpu,
         "prebuilt_c99_ready": has_usable_prebuilt_c99_so(),
+        "prebuilt_c99_win_dll_ready": has_usable_prebuilt_c99_dll(),
         "prebuilt_cuda_fatbinary_ready": has_usable_prebuilt_cuda_so(for_container=is_windows()),
         "cpu_fallback_ready": True,
         "bundled_presets": ["jump-5ch"],
@@ -183,9 +185,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     # 8. Info
     sub.add_parser("info", help="Display detected CPU/RAM worker budget, NVIDIA GPUs, and nvcc targets.")
 
+    # 9. Desktop GUI launcher
+    sub.add_parser("gui", help="Launch the point-and-click desktop window (no command line needed).")
+
     args = parser.parse_args(argv)
     if args.cmd == "info":
         return _cmd_info()
+
+    if args.cmd == "gui":
+        from .gui import launch_gui
+        return launch_gui()
 
     if args.cmd == "compile":
         c_so = ensure_cp_accel_so(force=args.force, backend=args.backend)

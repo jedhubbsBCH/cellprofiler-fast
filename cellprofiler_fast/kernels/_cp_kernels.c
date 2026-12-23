@@ -4767,7 +4767,7 @@ int64_t extract_ijv_2d_i32(
  * under 1e17. If the fraction is within 0.02 of one half (or the scaled value within 1 of a power of ten), or v is
  * subnormal, or long double is not the x87 format, snprintf decides. */
 static int format_g17(double v, char *out) {
-#if defined(__x86_64__) && defined(__LDBL_MANT_DIG__) && (__LDBL_MANT_DIG__ == 64)
+#if defined(__x86_64__) && !defined(_WIN32) && defined(__LDBL_MANT_DIG__) && (__LDBL_MANT_DIG__ == 64)
     static long double p10[640]; /* 10^(k - 310) */
     static int ready = 0;
     if (!ready) {

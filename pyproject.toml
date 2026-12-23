@@ -55,6 +55,7 @@ Issues = "https://github.com/jedhubbsBCH/cellprofiler-fast/issues"
 
 [project.scripts]
 cp4-fast = "cellprofiler_fast.cli:main"
+cp4-fast-gui = "cellprofiler_fast.gui:main"
 cellprofiler-fast = "cellprofiler_fast.cli:main"
 
 [tool.setuptools.packages.find]
@@ -63,4 +64,5 @@ include = ["cellprofiler_fast*"]
 [tool.setuptools.package-data]
 "cellprofiler_fast.kernels" = ["*.c", "*.cu"]
 "cellprofiler_fast.kernels.prebuilt.linux_x86_64" = ["*.so"]
+"cellprofiler_fast.kernels.prebuilt.win_amd64" = ["*.dll"]
 "cellprofiler_fast.pipelines" = ["*.cppipe"]

@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -40,6 +41,7 @@ from .runtime_resources import (
     get_mp_context,
     is_windows,
     make_stage_dir,
+    resolve_local_cp_python,
     select_workers_for_plate,
     to_container_path,
     use_local_cellprofiler,
@@ -51,6 +53,7 @@ CP_LOCAL_PYTHON = Path(os.environ.get("CP_LOCAL_PYTHON", "/opt/venv/bin/python3"
 PKG_DIR = Path(__file__).resolve().parent
 KERNELS_DIR = PKG_DIR / "kernels"
 PREBUILT_LINUX_X86_64_DIR = KERNELS_DIR / "prebuilt" / "linux_x86_64"
+PREBUILT_WIN_AMD64_DIR = KERNELS_DIR / "prebuilt" / "win_amd64"
 PIPELINES_DIR = PKG_DIR / "pipelines"
 CP_ACCEL_SRC = KERNELS_DIR / "_cp_kernels.c"
 CP_ACCEL_SO = KERNELS_DIR / "_cp_kernels_cp428.so"
@@ -115,9 +118,29 @@ def prebuilt_c99_so_path() -> Path:
     return PREBUILT_LINUX_X86_64_DIR / f"_cp_kernels_cp428_{c99_source_hash()}.so"
 
 
+def prebuilt_c99_dll_path() -> Path:
+    """Return packaged portable `-march=haswell` native Windows x64 C99 `.dll` path for current `.c` hash."""
+    return PREBUILT_WIN_AMD64_DIR / f"_cp_kernels_cp428_{c99_source_hash()}.dll"
+
+
 def has_usable_prebuilt_c99_so() -> bool:
     """Return True if a hash-matched precompiled x86_64 container C99 `.so` is bundled."""
     return platform.machine().lower() in ("x86_64", "amd64") and prebuilt_c99_so_path().is_file()
+
+
+def has_usable_prebuilt_c99_dll() -> bool:
+    """Return True if a hash-matched precompiled Windows x64 C99 `.dll` is bundled."""
+    return platform.machine().lower() in ("x86_64", "amd64") and prebuilt_c99_dll_path().is_file()
+
+
+def _local_cp_python() -> str:
+    """Return the Python executable to invoke when running under `backend='local'`."""
+    resolved = resolve_local_cp_python()
+    if resolved is not None:
+        return str(resolved)
+    if CP_LOCAL_PYTHON.is_file():
+        return str(CP_LOCAL_PYTHON)
+    return sys.executable
 
 
 @contextlib.contextmanager
@@ -297,16 +320,20 @@ def ensure_docker_image() -> None:
     _DOCKER_IMAGE_VERIFIED = True
 
 
-def _resolve_c99_so_target(force: bool = False) -> Path:
-    """Return hash-verified target path for `_cp_kernels_cp428_<sha12>.so`."""
+def _resolve_c99_so_target(force: bool = False, *, windows_native: bool = False) -> Path:
+    """Return hash-verified target path for `_cp_kernels_cp428_<sha12>.{so,dll}`."""
     h = c99_source_hash()
-    cache_so = _user_cache_dir(create=False) / f"_cp_kernels_cp428_{h}.so"
+    ext = "dll" if windows_native else "so"
+    cache_so = _user_cache_dir(create=False) / f"_cp_kernels_cp428_{h}.{ext}"
     if not force:
         if cache_so.is_file():
             return cache_so
-        if has_usable_prebuilt_c99_so():
+        if windows_native:
+            if has_usable_prebuilt_c99_dll():
+                return prebuilt_c99_dll_path()
+        elif has_usable_prebuilt_c99_so():
             return prebuilt_c99_so_path()
-    return _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.so"
+    return _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.{ext}"
 
 _MODULE_HEADER_RE = re.compile(r"^([A-Za-z0-9_]+):\[module_num:(\d+)\|(.*)\]\s*$")
 
@@ -1058,23 +1085,35 @@ def _validate_load_data_against_cppipe(
 
 
 def ensure_cp_accel_so(force: bool = False, *, backend: str = "auto") -> Path:
-    """Return prebuilt or cached `_cp_kernels_cp428_<sha12>.so`, compiling inside CP 4.2.8 if needed."""
+    """Return prebuilt or cached `_cp_kernels_cp428_<sha12>.{so,dll}`, compiling if needed."""
     h = c99_source_hash()
+    windows_native = False
+    if is_windows():
+        try:
+            resolved_kind, _ = resolve_container_backend(backend)
+            windows_native = resolved_kind == "local"
+        except RuntimeError:
+            windows_native = False
+
     if not force:
-        target_so = _resolve_c99_so_target(force=False)
+        target_so = _resolve_c99_so_target(force=False, windows_native=windows_native)
         if target_so.is_file():
             return target_so
 
     lock_file = _user_cache_dir(create=True) / f".compile_c99_{h}.lock"
     with _file_lock(lock_file, _C99_COMPILE_LOCK):
         if not force:
-            target_so = _resolve_c99_so_target(force=False)
+            target_so = _resolve_c99_so_target(force=False, windows_native=windows_native)
             if target_so.is_file():
                 return target_so
-        target_so = _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.so"
+        ext = "dll" if windows_native else "so"
+        target_so = _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.{ext}"
 
         kind, bin_path, sif_path = ensure_container_runtime(backend)
-        tmp_so = target_so.parent / f"._cp_kernels_cp428_{h}_{os.getpid()}_{uuid.uuid4().hex[:8]}.so"
+        windows_native = is_windows() and kind == "local"
+        ext = "dll" if windows_native else "so"
+        target_so = _user_cache_dir(create=True) / f"_cp_kernels_cp428_{h}.{ext}"
+        tmp_so = target_so.parent / f"._cp_kernels_cp428_{h}_{os.getpid()}_{uuid.uuid4().hex[:8]}.{ext}"
         march = os.environ.get("CP_ACCEL_MARCH", "haswell").strip()
         extra_cflags = [tok for tok in os.environ.get("CP_ACCEL_EXTRA_CFLAGS", "").split() if tok]
         arch_flags = [f"-march={march}", *extra_cflags]
@@ -1082,10 +1121,18 @@ def ensure_cp_accel_so(force: bool = False, *, backend: str = "auto") -> Path:
             arch_flags.append("-mno-avx512f")
 
         if kind == "local":
-            cmd = [
-                "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
-                "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
-            ]
+            if windows_native:
+                cmd = [
+                    "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
+                    "-D__USE_MINGW_ANSI_STDIO=1", "-Wall", "-Wextra", "-shared",
+                    "-static-libgcc", "-Wl,--export-all-symbols",
+                    "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
+                ]
+            else:
+                cmd = [
+                    "gcc", "-O3", *arch_flags, "-ffp-contract=off", "-fno-math-errno",
+                    "-Wall", "-Wextra", "-shared", "-fPIC", "-o", str(tmp_so), str(CP_ACCEL_SRC), "-lm",
+                ]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         elif kind == "apptainer":
             assert bin_path is not None and sif_path is not None
@@ -1291,19 +1338,39 @@ _MALLOC_DOCKER_FLAGS = [x for k, v in _MALLOC_ENV.items() for x in ("-e", f"{k}=
 
 def _local_cp_env() -> Dict[str, str]:
     env = dict(os.environ)
-    env["HOME"] = "/tmp"
-    env["MPLCONFIGDIR"] = "/tmp/mpl"
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["NUMEXPR_NUM_THREADS"] = "1"
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONUNBUFFERED"] = "1"
-    env.update(_MALLOC_ENV)
     pkg_parent = str(PKG_DIR.parent.resolve())
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{pkg_parent}:{existing_pp}" if existing_pp else pkg_parent
-    env["PATH"] = f"/opt/venv/bin:{env.get('PATH', '')}"
+    env["PYTHONPATH"] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+    if is_windows():
+        mpl_dir = Path(tempfile.gettempdir()) / "cp4_fast_mpl"
+        mpl_dir.mkdir(parents=True, exist_ok=True)
+        env.setdefault("MPLCONFIGDIR", str(mpl_dir))
+        # Auto-wire portable OpenJDK bundled alongside Python inside cellprofiler-fast-win64.zip
+        py_dir = Path(_local_cp_python()).resolve().parent
+        for cand_base in (py_dir, py_dir.parent):
+            for jname in ("jre", "jdk", "Library"):
+                jdir = cand_base / jname
+                if (jdir / "bin" / "server" / "jvm.dll").is_file() or (jdir / "bin" / "java.exe").is_file():
+                    env.setdefault("JAVA_HOME", str(jdir))
+                    j_bins = [str(jdir / "bin")]
+                    if (jdir / "bin" / "server").is_dir():
+                        j_bins.append(str(jdir / "bin" / "server"))
+                    env["PATH"] = os.pathsep.join(j_bins + [env.get("PATH", "")])
+                    break
+            if "JAVA_HOME" in env:
+                break
+    else:
+        env["HOME"] = "/tmp"
+        env["MPLCONFIGDIR"] = "/tmp/mpl"
+        env.update(_MALLOC_ENV)
+        if Path("/opt/venv/bin").is_dir():
+            env["PATH"] = f"/opt/venv/bin:{env.get('PATH', '')}"
     return env
 
 
@@ -1502,7 +1569,7 @@ def run_stock_cellprofiler_container(
     kind, bin_path, sif_path = ensure_container_runtime(backend)
     if kind == "local":
         cmd = [
-            str(CP_LOCAL_PYTHON), "-c", _STOCK_CP_BOOTSTRAP, "-c", "-r",
+            _local_cp_python(), "-c", _STOCK_CP_BOOTSTRAP, "-c", "-r",
             "-p", str(cppipe_path.resolve()),
             "--data-file", str(load_data_csv.resolve()),
             "-o", str(out_dir.resolve()),
@@ -2686,7 +2753,7 @@ def run_illumination(
             )
         elif kind == "local":
             cmd = [
-                str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
+                _local_cp_python(), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
                 "illumination",
                 "--cppipe", str(runtime_pipe),
                 "--load-data-csv", str(container_csv),
@@ -2922,7 +2989,7 @@ def run_analysis(
                     env_loc = _local_cp_env()
                     env_loc["CP_ACCEL_SO"] = str(c99_so_path.resolve())
                     cmd = [
-                        str(CP_LOCAL_PYTHON), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
+                        _local_cp_python(), "-u", str(CP_WORKER_POOL_SCRIPT.resolve()),
                         "analysis",
                         "--cppipe", str(runtime_pipe),
                         "--load-data-csv", str(full_csv),

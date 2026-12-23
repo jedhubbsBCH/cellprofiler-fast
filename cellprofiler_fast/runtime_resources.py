@@ -140,17 +140,46 @@ def in_docker_container() -> bool:
     return False
 
 
+def resolve_local_cp_python() -> Optional[Path]:
+    """Locate a local Python executable that has `cellprofiler` and `cellprofiler_core` installed.
+
+    Resolution order:
+      1. `CP_LOCAL_PYTHON` env override (if it exists on disk).
+      2. In-container `/opt/venv/bin/python3` when `/opt/venv/bin/cellprofiler` is present.
+      3. Current `sys.executable` when `cellprofiler` and `cellprofiler_core` are importable
+         (for portable Windows/macOS bundles and local conda/pip installs without Docker).
+    """
+    env_py = os.environ.get("CP_LOCAL_PYTHON", "").strip()
+    if env_py:
+        p = Path(env_py)
+        if p.is_file():
+            return p
+    cp_py = Path("/opt/venv/bin/python3")
+    cp_bin = Path(os.environ.get("CP_LOCAL_BIN", "/opt/venv/bin/cellprofiler"))
+    if cp_py.is_file() and cp_bin.is_file():
+        return cp_py
+    try:
+        import importlib.util
+
+        if (
+            importlib.util.find_spec("cellprofiler_core") is not None
+            and importlib.util.find_spec("cellprofiler") is not None
+        ):
+            return Path(sys.executable)
+    except Exception:
+        pass
+    return None
+
+
 def use_local_cellprofiler() -> bool:
-    """Return True when CellProfiler 4.2.8 should be executed locally (in-container `/opt/venv`)
-    rather than shelling out to a sibling `docker run` container."""
+    """Return True when CellProfiler 4.2.8/4.2.9 should be executed locally (in-container `/opt/venv`
+    or a native Python environment with `cellprofiler` installed) rather than shelling out to Docker."""
     mode = os.environ.get("CP_EXECUTION_MODE", "auto").strip().lower()
     if mode == "local":
         return True
     if mode == "docker":
         return False
-    cp_py = Path(os.environ.get("CP_LOCAL_PYTHON", "/opt/venv/bin/python3"))
-    cp_bin = Path(os.environ.get("CP_LOCAL_BIN", "/opt/venv/bin/cellprofiler"))
-    return cp_py.is_file() and cp_bin.is_file()
+    return resolve_local_cp_python() is not None
 
 
 def cgroup_memory_limit_gb() -> Optional[float]:

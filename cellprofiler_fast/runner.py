@@ -1499,8 +1499,8 @@ def _coerce_load_data_df(load_data: Union[Path, str, pd.DataFrame]) -> pd.DataFr
     return _read_load_data_csv(p)
 
 
-def _write_container_load_data_csv(df: pd.DataFrame, dst_csv: Path) -> None:
-    if is_windows():
+def _write_container_load_data_csv(df: pd.DataFrame, dst_csv: Path, *, backend_kind: str = "docker") -> None:
+    if is_windows() and backend_kind != "local":
         out_df = df.copy()
         for col in out_df.columns:
             if col.startswith("PathName_"):
@@ -2749,7 +2749,7 @@ def run_illumination(
     stage_dir, staging_mode = make_stage_dir("illum", "run", fallback_parent=output_dir.parent, budget=budget)
     try:
         container_csv = stage_dir / "load_data_illum.csv"
-        _write_container_load_data_csv(ld_df, container_csv)
+        _write_container_load_data_csv(ld_df, container_csv, backend_kind=kind)
         runtime_pipe = prepare_runtime_cppipe(
             cppipe, stage_dir / "illum_runtime.cppipe", disable_outlines=False, disable_image_quality=False
         )
@@ -2972,7 +2972,7 @@ def run_analysis(
         if accelerated:
             c99_so_path = ensure_cp_accel_so(backend=kind)
             full_csv = stage_dir / "load_data_full.csv"
-            _write_container_load_data_csv(ld_df, full_csv)
+            _write_container_load_data_csv(ld_df, full_csv, backend_kind=kind)
             in_container_gpu_env = os.environ.get("CP_FAST_IN_CONTAINER_GPU", "").strip().lower() in (
                 "1",
                 "true",
@@ -3187,7 +3187,7 @@ def run_analysis(
                     continue
                 shard_ld = ld_df.iloc[idxs].reset_index(drop=True)
                 csv_p = stage_dir / f"load_data_shard_{sid:03d}.csv"
-                _write_container_load_data_csv(shard_ld, csv_p)
+                _write_container_load_data_csv(shard_ld, csv_p, backend_kind=kind)
                 shard_out = stage_dir / f"shard_{sid:03d}"
                 shard_out.mkdir(parents=True, exist_ok=True)
                 shard_tasks.append((csv_p, shard_out))

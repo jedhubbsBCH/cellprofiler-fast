@@ -13,7 +13,6 @@ from PIL import Image
 import pytest
 
 import cellprofiler_fast.gui as gui_mod
-import cellprofiler_fast.kernels.cp_patch as cp_patch_mod
 import cellprofiler_fast.runner as runner_mod
 import cellprofiler_fast.runtime_resources as rr_mod
 from cellprofiler_fast.parity import verify_csv_directories_parity
@@ -95,7 +94,7 @@ def test_prebuilt_windows_x64_dll_exports_and_system_only_imports():
     non_sys = {d for d in imports if d.lower() not in {"kernel32.dll", "msvcrt.dll", "ucrtbase.dll"}}
     assert not non_sys, f"Unexpected non-system DLL dependencies: {sorted(non_sys)}"
 
-    patch_src = Path(cp_patch_mod.__file__).read_text(encoding="utf-8")
+    patch_src = (runner_mod.KERNELS_DIR / "cp_patch.py").read_text(encoding="utf-8")
     expected_syms = set(re.findall(r"\blib\.([a-zA-Z_][a-zA-Z0-9_]*)\b", patch_src))
     for m in re.finditer(r'getattr\(lib,\s*f"([^"]+)"\)', patch_src):
         pat = m.group(1)

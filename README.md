@@ -7,7 +7,7 @@ Run CellProfiler 4.2.8¹ pipelines about 17× faster than stock CellProfiler on 
 
 If a pipeline isn't supported, `--stock` runs ordinary CellProfiler 4.2.8 through the same commands, so trying it costs nothing.
 
-> Independent project. Not affiliated with or endorsed by the Broad Institute or the CellProfiler team. Version 0.2.0.
+> Independent project. Not affiliated with or endorsed by the Broad Institute or the CellProfiler team. Version 0.3.0.
 
 ---
 
@@ -32,18 +32,28 @@ Two defaults differ from running the `.cppipe` yourself:
 
 ## Install
 
+### Windows (portable zip — no Docker, no Python/Java install, no admin rights)
+
+1. Download **`cellprofiler-fast-win64.zip`** from the [latest GitHub Release](https://github.com/jedhubbsBCH/cellprofiler-fast/releases/latest).
+2. Right-click → **Extract All…** to any folder you can write to (for example `Documents\cellprofiler-fast`).
+3. Double-click **`cellprofiler-fast.bat`** (or **`cellprofiler-fast.vbs`**) to open the desktop launcher, pick your Images folder and Output folder, and click **Run Plate** — or run `cp4-fast.bat` from Command Prompt / PowerShell.
+
+The portable bundle ships standalone Python 3.9, a portable OpenJDK 11 JRE, CellProfiler `4.2.9`, and the prebuilt Windows x64 C99 kernel DLL (`_cp_kernels_cp428_*.dll`), verified against stock CellProfiler `4.2.9` on Windows x64 (`0 / 4,652` failed columns, max abs diff `6.9 × 10⁻⁶`).
+
+### Linux / macOS / HPC (`pip install`)
+
 Requirements:
 
-- **Linux x86-64** with **Docker**. This is the tested setup. Apptainer/Singularity (HPC), Windows 11 with Docker Desktop, and macOS (CPU mode) have code paths but have not been benchmarked yet.
+- **Linux x86-64** with **Docker** (primary benchmarked setup). Apptainer/Singularity (HPC), Windows 11 with Docker Desktop, and macOS (CPU mode) are also supported.
 - **Python 3.9 or newer** on the host.
-- **Optional:** an NVIDIA GPU and driver. The CUDA kernels ship inside the package, so no CUDA Toolkit is needed. Without a GPU, everything runs in CPU mode, which already gives most of the speedup.
+- **Optional:** an NVIDIA GPU and driver. The CUDA kernels ship inside the package, so no CUDA Toolkit is needed.
 
 ```bash
 pip install cellprofiler-fast
 cp4-fast info        # shows detected CPUs, GPUs, container runtime, and worker count
 ```
 
-The first run pulls the `cellprofiler/cellprofiler:4.2.8` image (default). CellProfiler `4.2.9` is also verified (46/46 tests pass): set `CP_FAST_DOCKER_IMAGE=cellprofiler/cellprofiler:4.2.9`.
+The first containerized run pulls `cellprofiler/cellprofiler:4.2.8` (default). CellProfiler `4.2.9` is also verified (`46/46` tests pass): set `CP_FAST_DOCKER_IMAGE=cellprofiler/cellprofiler:4.2.9`.
 
 ---
 
@@ -188,7 +198,7 @@ The bundled CUDA library is built for compute capability 7.5–12.0:
 
 - **Pipelines that combine image sets within a group run unaccelerated.** `--stock` handles them. `MakeProjection`, `TrackObjects`, `Tile` across cycles, `CorrectIlluminationCalculate` "All: Across cycles" and per-group `SaveImages` give identical results whether groups share a CellProfiler run, so they still use every core, split at group boundaries. `CorrectIlluminationCalculate` "All: First cycle", `RescaleIntensity` with all-images ranges, and `UntangleWorms` training give different results when groups share a run, so they run as one CellProfiler process.
 - **GUI-style input modules aren't supported yet.** Pipelines that use Images / Metadata / NamesAndTypes / Groups fail at run time with an unclear error; convert them to LoadData as described above.
-- **Only CellProfiler 4.2.8** is supported.
+- **CellProfiler 4.2.8 and 4.2.9** are supported (`4.2.8` default container, `4.2.9` via `CP_FAST_DOCKER_IMAGE=cellprofiler/cellprofiler:4.2.9` and bundled in `cellprofiler-fast-win64.zip`).
 - **2D images only** in the accelerated path.
 - **Benchmarks:** one workstation, two datasets. Throughput on other hardware, especially with fewer CPU cores, will differ.
 
@@ -230,7 +240,7 @@ The suite runs stock and accelerated CellProfiler side by side on synthetic and 
 
 ## Citing and license
 
-If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Zenodo DOI (`10.5281/zenodo.25525681` for all versions; `10.5281/zenodo.25526660` for `v0.2.0`), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
+If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Zenodo concept DOI (`10.5281/zenodo.25525681`, resolving to the latest version), GitHub's **"Cite this repository"** button (backed by [CITATION.cff](CITATION.cff)), or the BibTeX entry below:
 
 ```bibtex
 @software{hubbs_2026_cellprofiler_fast,
@@ -238,7 +248,7 @@ If you use cellprofiler-fast, please cite CellProfiler¹ and this software via Z
   title        = {{cellprofiler-fast: Drop-in C99 and Optional CUDA Accelerator for CellProfiler 4.2.8}},
   year         = {2026},
   month        = dec,
-  version      = {v0.2.0},
+  version      = {v0.3.0},
   publisher    = {Zenodo},
   doi          = {10.5281/zenodo.25525681},
   url          = {https://doi.org/10.5281/zenodo.25525681}

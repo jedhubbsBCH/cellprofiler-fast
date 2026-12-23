@@ -7,29 +7,27 @@ authors:
     given-names: "Jed"
     affiliation: "Boston Children's Hospital"
     orcid: "https://orcid.org/0000-0002-3923-3392"
-version: "0.2.0"
-date-released: "2026-12-22"
+version: "0.3.0"
+date-released: "2026-12-23"
 doi: "10.5281/zenodo.25525681"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.25525681"
     description: "Zenodo concept DOI (resolves to all versions)"
-  - type: doi
-    value: "10.5281/zenodo.25526660"
-    description: "Zenodo version DOI for v0.2.0"
 license: "MIT"
 repository-code: "https://github.com/jedhubbsBCH/cellprofiler-fast"
 url: "https://github.com/jedhubbsBCH/cellprofiler-fast"
 abstract: >-
-  Drop-in C99, in-RAM HDF5, and optional CUDA accelerator for CellProfiler 4.2.8
-  high-content imaging pipelines (.cppipe). Runs inside the official
-  cellprofiler/cellprofiler:4.2.8 container with bit-verified numerical parity
-  against stock CellProfiler across all 4,652 measurement columns on the public
-  JUMP-CP cpg0002 Cell Painting benchmark, delivering 17.3x analysis speedup on
-  CPU alone (no GPU required) and 19.5x with an NVIDIA GPU (19.2x CPU and 24.0x
-  GPU on a 1,110-FOV full plate). Includes prebuilt portable Linux x86_64
-  binaries and an in-process vectorized drop-in for pycytominer
-  correlation_threshold.
+  Drop-in C99, in-RAM HDF5, and optional CUDA accelerator for CellProfiler
+  4.2.8/4.2.9 high-content imaging pipelines (.cppipe). Runs inside the
+  official cellprofiler/cellprofiler container on Linux/HPC or natively on
+  Windows x64 via a zero-Docker portable zip bundle with a point-and-click
+  launcher, preserving numerical parity against stock CellProfiler across all
+  4,652 measurement columns on the public JUMP-CP cpg0002 Cell Painting
+  benchmark (17.3x analysis speedup on CPU, 19.5x with an NVIDIA GPU; 19.2x
+  CPU and 24.0x GPU on a 1,110-FOV full plate). Includes prebuilt Linux x86_64
+  and Windows x64 binaries and an in-process vectorized drop-in for
+  pycytominer correlation_threshold.
 keywords:
   - "CellProfiler"
   - "Cell Painting"

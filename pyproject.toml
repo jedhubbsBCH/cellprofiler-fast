@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cellprofiler-fast"
-version = "0.2.0"
-description = "Run CellProfiler 4.2.8 17–19x faster on CPU (no GPU required) and up to 24x with optional CUDA, with bit-verified numerical parity"
+version = "0.3.0"
+description = "Run CellProfiler 4.2.8/4.2.9 pipelines 17-19x faster on CPU and up to 24x with optional CUDA, with verified numerical parity"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

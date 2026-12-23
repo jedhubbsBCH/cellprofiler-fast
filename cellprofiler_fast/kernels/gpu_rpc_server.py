@@ -821,12 +821,20 @@ class _GpuRpcRequestHandler(socketserver.BaseRequestHandler):
                 Path(last_shm_path).unlink(missing_ok=True)
 
 
-class CudaRpcServer(socketserver.ThreadingUnixStreamServer):
+_UNIX_SERVER_BASE = getattr(socketserver, "ThreadingUnixStreamServer", object)
+
+
+class CudaRpcServer(_UNIX_SERVER_BASE):  # type: ignore[misc]
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 128
 
     def __init__(self, socket_path: Path, n_slots: int = 0, gpu_id: Optional[str] = None) -> None:
+        if _UNIX_SERVER_BASE is object:
+            raise RuntimeError(
+                "Host-side Unix-socket CudaRpcServer requires POSIX/Linux "
+                "(use Docker --gpus or native CPU mode on Windows)."
+            )
         self.socket_path = Path(socket_path)
         if self.socket_path.exists():
             self.socket_path.unlink()

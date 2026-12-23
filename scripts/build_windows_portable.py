@@ -156,6 +156,39 @@ def build_bundle(repo_root: Path, output_zip: Path, *, skip_self_test: bool = Fa
         assert len(jre_roots) == 1, f"Unexpected JRE archive layout: {jre_roots}"
         shutil.move(str(jre_roots[0]), str(bundle / "jre"))
 
+        # Preserve host JDK (with include/jni.h + lib/jvm.lib) for compiling python-javabridge
+        build_jdk = ""
+        for cand_env in ("JAVA_HOME_11_X64", "JAVA_HOME"):
+            cand = os.environ.get(cand_env, "").strip()
+            if cand and (Path(cand) / "include" / "jni.h").is_file():
+                build_jdk = cand
+                break
+
+        build_env = dict(os.environ)
+        if build_jdk:
+            build_env["JAVA_HOME"] = build_jdk
+            build_env["JDK_HOME"] = build_jdk
+        build_env["PATH"] = os.pathsep.join(
+            ([str(Path(build_jdk) / "bin")] if build_jdk else [])
+            + [
+                str(bundle / "python"),
+                str(bundle / "python" / "Scripts"),
+                build_env.get("PATH", ""),
+            ]
+        )
+
+        # 3. Install pinned CellProfiler 4.2.9 stack + cellprofiler-fast (with bundled Windows DLL)
+        _run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip", "setuptools<70", "wheel"], env=build_env)
+        _run([str(py_exe), "-m", "pip", "install", *PINNED_CP429_DEPS], env=build_env)
+        # Compile python-javabridge against host JDK + MSVC; wxPython & mysqlclient are not needed headless
+        _run([str(py_exe), "-m", "pip", "install", "cython<3"], env=build_env)
+        _run([str(py_exe), "-m", "pip", "install", "--no-build-isolation", "python-javabridge==4.0.3"], env=build_env)
+        _run([str(py_exe), "-m", "pip", "install", "--no-deps", "cellprofiler-core==4.2.9", "cellprofiler==4.2.9"], env=build_env)
+        _run([str(py_exe), "-m", "pip", "install", "--no-deps", str(repo_root)], env=build_env)
+
+        _write_launchers(bundle)
+
+        # Runtime env uses ONLY the bundled portable JRE (zero dependency on host Java)
         env = dict(os.environ)
         env["JAVA_HOME"] = str(bundle / "jre")
         env["PATH"] = os.pathsep.join(
@@ -167,16 +200,6 @@ def build_bundle(repo_root: Path, output_zip: Path, *, skip_self_test: bool = Fa
                 env.get("PATH", ""),
             ]
         )
-
-        # 3. Install pinned CellProfiler 4.2.9 stack + cellprofiler-fast (with bundled Windows DLL)
-        _run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip", "setuptools<70", "wheel"], env=env)
-        _run([str(py_exe), "-m", "pip", "install", *PINNED_CP429_DEPS], env=env)
-        # python-javabridge compiles cleanly on Windows with JDK + MSVC; wxPython & mysqlclient are not needed headless
-        _run([str(py_exe), "-m", "pip", "install", "--no-build-isolation", "cython<3", "python-javabridge==4.0.3"], env=env)
-        _run([str(py_exe), "-m", "pip", "install", "--no-deps", "cellprofiler-core==4.2.9", "cellprofiler==4.2.9"], env=env)
-        _run([str(py_exe), "-m", "pip", "install", "--no-deps", str(repo_root)], env=env)
-
-        _write_launchers(bundle)
 
         # 4. Self-test inside the portable bundle (no Docker, no system Python)
         if not skip_self_test:

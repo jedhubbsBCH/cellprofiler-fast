@@ -18,6 +18,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "11"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build portable Windows x64 zip (zero Docker, zero admin rights)
         shell: pwsh
         run: |
@@ -31,35 +38,7 @@ jobs:
           $env:JAVA_HOME = "C:\cp4_win_test\cellprofiler-fast\jre"
           $env:PATH = "$env:JAVA_HOME\bin;$env:JAVA_HOME\bin\server;C:\cp4_win_test\cellprofiler-fast\python;$env:PATH"
           & $py -m cellprofiler_fast.cli info
-          & $py -c @"
-          from pathlib import Path
-          import tempfile, numpy as np
-          from PIL import Image
-          import cellprofiler_fast.runner as r
-          from cellprofiler_fast.parity import verify_csv_directories_parity
-
-          with tempfile.TemporaryDirectory() as td:
-              root = Path(td)
-              img_dir = root / "Images"
-              img_dir.mkdir()
-              rng = np.random.default_rng(42)
-              roles = ["DNA", "ER", "RNA", "AGP", "Mito"]
-              yy, xx = np.mgrid[0:200, 0:200]
-              for site in (1, 2):
-                  for ch_i, role in enumerate(roles):
-                      base = 400.0 + 180.0 * np.exp(-((yy - 96)**2 + (xx - 96)**2) / (2 * 65.0**2))
-                      for cx, cy in ((50 + 5 * site, 55), (125, 70 + 4 * site), (85, 135)):
-                          base += (9000.0 + 1500.0 * ch_i) * np.exp(-((yy - cy)**2 + (xx - cx)**2) / (2 * 9.0**2))
-                      img = np.clip(base + rng.normal(0, 25.0, size=base.shape), 0, 65535).astype(np.uint16)
-                      Image.fromarray(img).save(img_dir / f"r01c01f0{site}p01-ch{ch_i + 1}sk1fk1fl1.tiff")
-              out_stock = root / "out_stock"
-              out_fast = root / "out_fast"
-              r.run_plate(img_dir, out_stock, workers=1, gpu="cpu", backend="local", accelerated=False)
-              r.run_plate(img_dir, out_fast, workers=2, gpu="cpu", backend="local", accelerated=True)
-              rep = verify_csv_directories_parity(out_stock, out_fast, abs_tol=1e-4, rel_tol=1e-4)
-              print("WINDOWS_NATIVE_PARITY=", rep)
-              assert rep["passed"], rep
-          "@
+          & $py scripts/verify_windows_portable.py
 
       - uses: actions/upload-artifact@v4
         with:
